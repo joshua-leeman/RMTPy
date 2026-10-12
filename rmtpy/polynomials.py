@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Protocol, cast
 
 import numba
@@ -18,6 +19,21 @@ class OrthogonalPolynomials(Protocol):
         *,
         degree: int,
     ) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]: ...
+
+
+NUM_QUADRATURES_CACHED = 8
+DEFAULT_QUADRATURE_DEGREE = 64
+
+
+@lru_cache(maxsize=NUM_QUADRATURES_CACHED)
+def gaussian_hermite_quadrature(
+    *,
+    degree: int = DEFAULT_QUADRATURE_DEGREE,
+) -> tuple[
+    np.ndarray[tuple[int], np.dtype[np.float64]],
+    np.ndarray[tuple[int], np.dtype[np.float64]],
+]:
+    return np.polynomial.hermite.hermgauss(deg=degree)
 
 
 def chebyshev_polynomial_2_weight(
@@ -62,7 +78,7 @@ def legendre_polynomial_weight(
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
     x = energies / support_radius
 
-    in_support = np.abs(energies) < support_radius
+    in_support = np.abs(energies) <= support_radius
     pdf = np.zeros_like(x, dtype=np.result_type(x, np.float64))
     pdf[in_support] = 1 / (2 * support_radius)
 
