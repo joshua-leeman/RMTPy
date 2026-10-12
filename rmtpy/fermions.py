@@ -12,12 +12,14 @@ from .validators import is_even_number
 type ParityBlockSlice = tuple[slice, slice]
 type MajoranaFermions = tuple[sparse.csr_array, ...]
 type ComplexFermions = tuple[tuple[sparse.csr_array, ...], tuple[sparse.csr_array, ...]]
+
 type QMonomialsIndices = np.ndarray[tuple[int, int, int], np.dtype[np.int32]]
 type QMonomialsDataReal = np.ndarray[tuple[int, int], np.dtype[np.int8]]
 type QMonomialsDataComplex = np.ndarray[tuple[int, int], np.dtype[np.complex64]]
 type QMonomialsDecomposed = tuple[
     QMonomialsIndices, QMonomialsDataReal | QMonomialsDataComplex
 ]
+
 type WidthMatrixDecomposed = tuple[
     np.ndarray[tuple[int, int], np.dtype[np.int32]],
     np.ndarray[tuple[int], np.dtype[np.complex64]],
@@ -162,7 +164,7 @@ def choose_block_slice_from_parity(
     )
 
 
-def build_decomposed_q_monomials(
+def build_decomposed_majorana_monomials(
     *,
     q: int,
     majorana_fermions: MajoranaFermions,
@@ -201,9 +203,9 @@ def build_conjugated_compound_coupling_matrix(
     coupling_strengths: np.ndarray[tuple[int], np.dtype[np.floating]],
     creation_operators: MajoranaFermions,
     vacuum_state: sparse.csr_array,
-    parity_block_slice: ParityBlockSlice,
+    block_slice: ParityBlockSlice,  # | FermionNumberBlockSlice,
     dyson_index: int,
-    charge_conj_unitary: sparse.csr_array,
+    charge_conj_unitary: sparse.csr_array | None = None,
 ) -> sparse.csc_array:
     num_complex_fermions = len(creation_operators)
     num_channels = math.comb(num_complex_fermions, num_free_complex_fermions)
@@ -233,15 +235,18 @@ def build_conjugated_compound_coupling_matrix(
         for index in reversed(indices):
             state = creation_operators[index].dot(state)
 
-        if dyson_index == 1:
+        if dyson_index == 1 and charge_conj_unitary is not None:
             state = cast(sparse.csr_array, state / np.sqrt(2))
             state += charge_conj_unitary.dot(state)
 
-        coupling_matrix_columns.append(state[parity_block_slice[0]])
+        coupling_matrix_columns.append(state[block_slice[0]])
 
     coupling_matrix = sparse.hstack(coupling_matrix_columns, format="csr")
 
     if dyson_index == 4:
+        if charge_conj_unitary is None:
+            raise ValueError("Symplectic channels require charge conjugation.")
+
         coupling_strengths = np.repeat(coupling_strengths[::2], 2)
 
         pauli_1 = sparse.csr_array([[0, 1], [1, 0]])
@@ -249,7 +254,7 @@ def build_conjugated_compound_coupling_matrix(
             sparse.eye_array(num_channels // 2, format="csr"), pauli_1
         )
         coupling_matrix_columns_swapped = coupling_matrix.dot(swap_adjacent_columns)
-        charge_conj_block = charge_conj_unitary[parity_block_slice]
+        charge_conj_block = charge_conj_unitary[block_slice[0], :][:, block_slice[1]]
 
         column_signs = np.ones(num_channels)
         column_signs[1::2] = -1
@@ -345,8 +350,8 @@ class MajoranaFermionBasis:
     def vacuum_state(self) -> sparse.csr_array:
         return build_vacuum_from_complex_fermions(self.complex_fermions)
 
-    def build_decomposed_q_monomials(self, *, q: int) -> QMonomialsDecomposed:
-        return build_decomposed_q_monomials(
+    def build_decomposed_majorana_monomials(self, *, q: int) -> QMonomialsDecomposed:
+        return build_decomposed_majorana_monomials(
             q=q,
             majorana_fermions=self.majorana_fermions,
             parity_block_slice=self.parity_block_slice,
@@ -365,7 +370,7 @@ class MajoranaFermionBasis:
             coupling_strengths=coupling_strengths,
             creation_operators=self.complex_fermions[1],
             vacuum_state=self.vacuum_state,
-            parity_block_slice=self.parity_block_slice,
+            block_slice=self.parity_block_slice,
             dyson_index=dyson_index,
             charge_conj_unitary=self.charge_conj_unitary,
         )
