@@ -5,15 +5,18 @@ from typing import cast
 import numpy as np
 
 
+def is_finite_number(_inst: object, _attr: object, value: float) -> None:
+    if not math.isfinite(value):
+        raise ValueError("Value must be finite.")
+
+
 def to_increasing_energy_grid(
     energies: np.ndarray[tuple[int], np.dtype[np.floating]],
     /,
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
     energies_array = np.array(energies, dtype=np.float64, copy=True, order="C")
     if energies_array.ndim != 1 or energies_array.size < 2:
-        raise ValueError(
-            "`energies` must be a one-dimensional array with at least two entries."
-        )
+        raise ValueError("`energies` must be a 1D array with at least two entries.")
     if not np.all(np.isfinite(energies_array)):
         raise ValueError("`energies` must contain finite values.")
     if np.any(np.diff(energies_array) <= 0.0):
@@ -32,7 +35,7 @@ def to_support_pair(support: Iterable[float], /) -> tuple[float, float]:
     return (float(first), float(second))
 
 
-def validate_even_number(number: int) -> None:
+def _validate_even_number(number: int) -> None:
     if number % 2 != 0:
         raise ValueError("`number` must be an even integer.")
 
@@ -47,7 +50,7 @@ def validate_support(support: Sequence[float]) -> None:
 
 
 def is_even_number(_inst: object, _attr: object, number: int) -> None:
-    validate_even_number(number)
+    _validate_even_number(number)
 
 
 def is_support(_inst: object, _attr: object, support: Sequence[float]) -> None:
