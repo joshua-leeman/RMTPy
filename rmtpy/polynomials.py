@@ -22,6 +22,7 @@ class OrthogonalPolynomials(Protocol):
 
 
 NUM_QUADRATURES_CACHED = 8
+
 DEFAULT_QUADRATURE_DEGREE = 64
 
 
