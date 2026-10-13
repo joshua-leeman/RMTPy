@@ -13,11 +13,10 @@ reports/
 *.slurm
 
 # Complex SYK model
-complex_fermions.py
-csyk_model.py
-csyk_compound.py
-csyk_notes.md
-test_csyk.py
+_complex_fermions.py
+_csyk_model.py
+_csyk_compound.py
+_test_csyk.py
 
 # DotEnv configuration
 .env
