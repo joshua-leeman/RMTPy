@@ -7,6 +7,8 @@ import attrs
 import numba
 import numpy as np
 
+import rmtpy.validators
+
 from ..conversion import RMT_CONVERTER, SourceDict
 from ..fermions import (
     MajoranaFermionBasis,
@@ -22,16 +24,20 @@ from ..polynomials import (
     q_hermite_polynomials,
 )
 from .base_ensemble import RandomMatrixEnsemble
-from .many_body_ensemble import HermitianMatrix, ManyBodyEnsemble, RealSymmetricMatrix
+from .many_body_ensemble import (
+    ComplexHermitianMatrix,
+    ManyBodyEnsemble,
+    RealSymmetricMatrix,
+)
 
-INITIALISM: str = "SYK"
+SYK_INITIALISM: str = "SYK"
 
 NUM_MAJORANAS_LIMIT_BY_Q: dict[int, int] = {2: 32, 4: 32, 6: 26, 8: 24, 10: 22}
 
 
 @numba.njit(boundscheck=False, cache=True, fastmath=True)
 def build_syk_matrix_with_imaginary_prefactor(
-    matrix: HermitianMatrix,
+    matrix: ComplexHermitianMatrix,
     real_dtype: type[np.floating],
     std_dev: float,
     monomials_idxs: QMonomialsIndices,
@@ -51,7 +57,7 @@ def build_syk_matrix_with_imaginary_prefactor(
 
 @numba.njit(boundscheck=False, cache=True, fastmath=True)
 def build_syk_matrix_without_imaginary_prefactor(
-    matrix: RealSymmetricMatrix | HermitianMatrix,
+    matrix: RealSymmetricMatrix | ComplexHermitianMatrix,
     real_dtype: type[np.floating],
     std_dev: float,
     monomials_idxs: QMonomialsIndices,
@@ -69,104 +75,42 @@ def build_syk_matrix_without_imaginary_prefactor(
             matrix[entry_idx] += coefficients[i] * monomials_data[i, j]
 
 
-def _validate_q(num_majoranas: int, q: int) -> None:
-    if q not in NUM_MAJORANAS_LIMIT_BY_Q:
-        raise ValueError(
-            f"`q` must be one of {tuple(NUM_MAJORANAS_LIMIT_BY_Q)}, got {q}."
-        )
-    if num_majoranas > NUM_MAJORANAS_LIMIT_BY_Q[q]:
-        raise ValueError(
-            f"For the SYK q={q} model, `num_majoranas` cannot exceed "
-            + f"{NUM_MAJORANAS_LIMIT_BY_Q[q]} due to memory constraints."
-        )
-    elif q >= num_majoranas:
-        raise ValueError(
-            f"The SYK q-parameter {q} must be less than the number of majorana "
-            + f"fermions, here {num_majoranas}."
-        )
-
-
-def _are_num_majoranas_within_limit(
+def _are_q_and_num_majoranas_allowed(
     syk: SachdevYeKitaevEnsemble,
     _: attrs.Attribute[int],
     q: int,
 ) -> None:
-    _validate_q(syk.num_majoranas, q)
-
-
-def _compute_dyson_index(syk: SachdevYeKitaevEnsemble) -> int:
-    if syk.q == 2:
-        return 0
-
-    return {(0, 0): 1, (0, 4): 4}.get((syk.q % 4, syk.num_majoranas % 8), 2)
-
-
-def _compute_standard_deviation(syk: SachdevYeKitaevEnsemble) -> float:
-    conventional_denominator = cast(int, pow(syk.num_majoranas, (syk.q - 1)))
-    variance_numerical_factor = math.factorial(syk.q - 1) / conventional_denominator
-    return syk.interaction_strength * cast(float, np.sqrt(variance_numerical_factor))
-
-
-def _compute_suppression_factor(syk: SachdevYeKitaevEnsemble) -> float:
-    _validate_q(syk.num_majoranas, syk.q)
-    return sum(
-        ((-1) ** (syk.q - k) / math.comb(syk.num_majoranas, syk.q))
-        * (math.comb(syk.q, k) * math.comb(syk.num_majoranas - syk.q, syk.q - k))
-        for k in range(syk.q + 1)
-    )
-
-
-def _compute_spectral_radius(syk: SachdevYeKitaevEnsemble) -> float:
-    radius_numerical_factor = math.comb(syk.num_majoranas, syk.q) / (1 - syk.suppression)
-    return (2 * syk.std_dev) * cast(float, np.sqrt(radius_numerical_factor))
-
-
-def _create_majorana_fermion_basis(syk: SachdevYeKitaevEnsemble) -> MajoranaFermionBasis:
-    return MajoranaFermionBasis(
-        num_majoranas=syk.num_majoranas,
-        in_real_basis=syk.dyson_index == 1,
-        is_even_parity=syk.is_even_parity,
-    )
+    if q not in NUM_MAJORANAS_LIMIT_BY_Q:
+        raise ValueError(
+            f"`q` must be one of {tuple(NUM_MAJORANAS_LIMIT_BY_Q)}, got {q}."
+        )
+    if syk.num_majoranas > NUM_MAJORANAS_LIMIT_BY_Q[q]:
+        raise ValueError(
+            f"For the SYK q={q} model, `num_majoranas` cannot exceed "
+            + f"{NUM_MAJORANAS_LIMIT_BY_Q[q]} due to memory constraints."
+        )
+    elif q >= syk.num_majoranas:
+        raise ValueError(
+            f"The SYK q-parameter {q} must be less than the number of majorana "
+            + f"fermions, here {syk.num_majoranas}."
+        )
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
-    initialism: ClassVar[str] = INITIALISM
+    initialism: ClassVar[str] = SYK_INITIALISM
 
     q: int = attrs.field(
-        converter=int,
-        validator=_are_num_majoranas_within_limit,
+        validator=(
+            attrs.validators.instance_of(int),
+            attrs.validators.gt(0),
+            rmtpy.validators.is_even_number,
+            _are_q_and_num_majoranas_allowed,
+        ),
     )
     is_even_parity: bool = attrs.field(
         default=True,
         converter=attrs.converters.to_bool,
-    )
-
-    suppression: float = attrs.field(
-        default=attrs.Factory(_compute_suppression_factor, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    std_dev: float = attrs.field(
-        default=attrs.Factory(_compute_standard_deviation, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    spectral_radius: float = attrs.field(
-        default=attrs.Factory(_compute_spectral_radius, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    dyson_index: int = attrs.field(
-        default=attrs.Factory(_compute_dyson_index, takes_self=True),
-        init=False,
-        repr=False,
-    )
-
-    majorana_fermion_basis: MajoranaFermionBasis = attrs.field(
-        default=attrs.Factory(_create_majorana_fermion_basis, takes_self=True),
-        init=False,
-        repr=False,
     )
 
     @classmethod
@@ -177,21 +121,44 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
     ) -> SachdevYeKitaevEnsemble:
         return RMT_CONVERTER.structure(src, cls)
 
-    @property
-    @override
-    def latex_name(self) -> str:
-        parity = "even" if self.is_even_parity else "odd"
-        return (
-            rf"{{\text{{{type(self).initialism}}}}}_{{q = {self.q}}}"
-            rf"^\text{{{parity}}}"
-            rf"(N_\text{{m}} = {{{self.num_majoranas}}})"
+    @cached_property
+    def suppression(self) -> float:
+        return sum(
+            ((-1) ** (self.q - k) / math.comb(self.num_majoranas, self.q))
+            * (math.comb(self.q, k) * math.comb(self.num_majoranas - self.q, self.q - k))
+            for k in range(self.q + 1)
         )
+
+    @cached_property
+    def std_dev(self) -> float:
+        conventional_denominator = cast(int, self.num_majoranas ** (self.q - 1))
+        variance_factor = math.factorial(self.q - 1) / conventional_denominator
+        return self.interaction_strength * cast(float, np.sqrt(variance_factor))
+
+    @cached_property
+    def majorana_fermion_basis(self) -> MajoranaFermionBasis:
+        return MajoranaFermionBasis(
+            num_majoranas=self.num_majoranas,
+            in_real_basis=self.dyson_index == 1,
+            is_even_parity=self.is_even_parity,
+        )
+
+    @cached_property
+    def _decomposed_q_monomials(self) -> QMonomialsDecomposed:
+        return self.majorana_fermion_basis.build_decomposed_majorana_monomials(q=self.q)
+
+    @cached_property
+    def _build_matrix(self) -> Callable[..., None]:
+        if self.q % 4 == 2:
+            return build_syk_matrix_with_imaginary_prefactor
+        else:
+            return build_syk_matrix_without_imaginary_prefactor
 
     @property
     @override
-    def token_name(self) -> str:
-        parity = "even" if self.is_even_parity else "odd"
-        return f"{super().token_name}_{self.q}_{parity}"
+    def spectral_radius(self) -> float:
+        radius_factor = math.comb(self.num_majoranas, self.q) / (1 - self.suppression)
+        return 2 * self.std_dev * cast(float, np.sqrt(radius_factor))
 
     @property
     @override
@@ -207,23 +174,36 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
             eta=self.suppression,
         )
 
-    @cached_property
-    def _decomposed_q_monomials(self) -> QMonomialsDecomposed:
-        return self.majorana_fermion_basis.build_decomposed_majorana_monomials(q=self.q)
+    @property
+    @override
+    def latex_name(self) -> str:
+        parity = "even" if self.is_even_parity else "odd"
+        return (
+            rf"{{\text{{{type(self).initialism}}}}}_{{q = {self.q}}}"
+            rf"^\text{{{parity}}}"
+            rf"(N_\text{{m}} = {{{self.num_majoranas}}})"
+        )
 
-    @cached_property
-    def _build_matrix(self) -> Callable[..., None]:
-        if self.q % 4 == 2:
-            return build_syk_matrix_with_imaginary_prefactor
-        else:
-            return build_syk_matrix_without_imaginary_prefactor
+    @property
+    @override
+    def dyson_index(self) -> int:
+        if self.q == 2:
+            return 0
+
+        return {(0, 0): 1, (0, 4): 4}.get((self.q % 4, self.num_majoranas % 8), 2)
+
+    @property
+    @override
+    def token_name(self) -> str:
+        parity = "even" if self.is_even_parity else "odd"
+        return f"{super().token_name}_{self.q}_{parity}"
 
     @override
     def generate_matrix(
         self,
         *,
         use_complex_dtype: bool = False,
-    ) -> RealSymmetricMatrix | HermitianMatrix:
+    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
         matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
         self._build_matrix(
             matrix,
@@ -241,7 +221,7 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
         realizs: int,
         *,
         use_complex_dtype: bool = False,
-    ) -> Iterator[RealSymmetricMatrix | HermitianMatrix]:
+    ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
         matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
         for _ in range(realizs):
             self._build_matrix(
