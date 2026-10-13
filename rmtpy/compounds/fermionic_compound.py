@@ -8,7 +8,7 @@ import numpy as np
 from scipy.sparse import csc_array
 
 from ..ensembles.many_body_ensemble import (
-    HermitianMatrix,
+    ComplexHermitianMatrix,
     OrthogonalMatrix,
     UnitaryMatrix,
 )
@@ -29,7 +29,9 @@ class FermionicCompoundEnsemble(CompoundEnsemble):
         )
 
     @override
-    def _add_width_matrix_to_hamiltonian(self, hamiltonian: HermitianMatrix) -> None:
+    def _add_width_matrix_to_hamiltonian(
+        self, hamiltonian: ComplexHermitianMatrix
+    ) -> None:
         width_matrix_idxs, width_matrix_data = self.decomposed_width_matrix
         row_idxs = np.asarray(width_matrix_idxs[0], dtype=np.int32)
         col_idxs = np.asarray(width_matrix_idxs[1], dtype=np.int32)
@@ -43,6 +45,6 @@ class FermionicCompoundEnsemble(CompoundEnsemble):
         rotated_conjugated_coupling_matrix = self.conjugated_coupling_matrix @ eigvecs
         rotated_coupling_matrix = np.conjugate(
             rotated_conjugated_coupling_matrix.T,
-            out=eigvecs[:, : self.num_channels],
+            out=eigvecs[:, : self.num_open_channels],
         )
         return rotated_coupling_matrix, np.transpose(rotated_conjugated_coupling_matrix)
