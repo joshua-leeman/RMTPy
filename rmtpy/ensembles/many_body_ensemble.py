@@ -9,10 +9,7 @@ import scipy.linalg
 
 from ..conversion import RMT_CONVERTER, SourceDict
 from ..density import MAX_POLYNOMIAL_DEGREE, DensityModel, Support
-from ..polynomials import (
-    FloatFunction,
-    OrthonormalPolynomials,
-)
+from ..polynomials import FloatFunction, OrthonormalPolynomials
 from ..universal import (
     connected_bulk_sff,
     eigval_degeneracy,
@@ -24,35 +21,19 @@ from ..validators import is_even_number
 from .base_ensemble import RandomMatrixEnsemble
 
 type RealSymmetricMatrix = np.ndarray[tuple[int, int], np.dtype[np.floating]]
-type HermitianMatrix = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
+type ComplexHermitianMatrix = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
 type RealEigenvalues = np.ndarray[tuple[int], np.dtype[np.floating]]
 type OrthogonalMatrix = np.ndarray[tuple[int, int], np.dtype[np.floating]]
 type UnitaryMatrix = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
 
-DYSON_INDEX: int = 0
+NUMBER_OF_MAJORANAS_MIN: int = 4
+NUMBER_OF_MAJORANAS_MAX: int = 32
+NUMBER_OF_MAJORANAS_METADATA: dict[str, str] = {"dir_name": "Nm"}
 
-NUM_MAJORANAS_MIN: int = 4
-NUM_MAJORANAS_MAX: int = 32
-NUM_MAJORANAS_METADATA: dict[str, str] = {
-    "dir_name": "Nm",
-}
+DEFAULT_INTERACTION_STRENGTH: float = 1.0
+INTERACTION_STRENGTH_METADATA: dict[str, str] = {"dir_name": "J"}
 
-INTERACTION_STRENGTH: float = 1.0
-INTERACTION_STRENGTH_METADATA: dict[str, str] = {
-    "dir_name": "J",
-}
-
-MAX_SPECTRAL_POLYNOMIAL_DEGREE_METADATA: dict[str, str] = {
-    "dir_name": "max_polydeg",
-}
-
-
-def _compute_dimension(mbe: ManyBodyEnsemble) -> int:
-    return cast(int, pow(2, mbe.num_majoranas // 2 - 1))
-
-
-def _compute_spectral_radius(mbe: ManyBodyEnsemble) -> float:
-    return mbe.num_majoranas * mbe.interaction_strength
+MAX_POLYNOMIAL_DEGREE_METADATA: dict[str, str] = {"dir_name": "max_polydeg"}
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
@@ -60,14 +41,14 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     num_majoranas: int = attrs.field(
         validator=(
             attrs.validators.instance_of(int),
-            attrs.validators.ge(NUM_MAJORANAS_MIN),
-            attrs.validators.le(NUM_MAJORANAS_MAX),
+            attrs.validators.ge(NUMBER_OF_MAJORANAS_MIN),
+            attrs.validators.le(NUMBER_OF_MAJORANAS_MAX),
             is_even_number,
         ),
-        metadata=NUM_MAJORANAS_METADATA,
+        metadata=NUMBER_OF_MAJORANAS_METADATA,
     )
     interaction_strength: float = attrs.field(
-        default=INTERACTION_STRENGTH,
+        default=DEFAULT_INTERACTION_STRENGTH,
         converter=float,
         validator=attrs.validators.gt(0.0),
         metadata=INTERACTION_STRENGTH_METADATA,
@@ -76,45 +57,13 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         default=MAX_POLYNOMIAL_DEGREE,
         converter=int,
         validator=attrs.validators.ge(0),
-        metadata=MAX_SPECTRAL_POLYNOMIAL_DEGREE_METADATA,
-    )
-
-    dyson_index: int = attrs.field(
-        default=DYSON_INDEX,
-        init=False,
-        repr=False,
-    )
-    dimension: int = attrs.field(
-        default=attrs.Factory(_compute_dimension, takes_self=True),
-        init=False,
-    )
-    spectral_radius: float = attrs.field(
-        default=attrs.Factory(_compute_spectral_radius, takes_self=True),
-        init=False,
-        repr=False,
+        metadata=MAX_POLYNOMIAL_DEGREE_METADATA,
     )
 
     @classmethod
     @override
     def create(cls, src: SourceDict | RandomMatrixEnsemble) -> ManyBodyEnsemble:
         return RMT_CONVERTER.structure(src, cls)
-
-    @property
-    def eigval_degeneracy(self) -> int:
-        return eigval_degeneracy(dyson_index=self.dyson_index)
-
-    @property
-    def universality_class(self) -> str | None:
-        return universality_class(dyson_index=self.dyson_index)
-
-    @property
-    @override
-    def latex_name(self) -> str:
-        return rf"{{{super().latex_name}}}(N_\text{{m}} = {{{self.num_majoranas}}})"
-
-    @property
-    def spectral_support(self) -> Support:
-        return -self.spectral_radius, self.spectral_radius
 
     @cached_property
     def spectral_density(self) -> DensityModel:
@@ -127,6 +76,18 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         )
 
     @property
+    def dimension(self) -> int:
+        return cast(int, 2 ** (self.num_majoranas // 2 - 1))
+
+    @property
+    def spectral_radius(self) -> float:
+        return self.num_majoranas * self.interaction_strength
+
+    @property
+    def spectral_support(self) -> Support:
+        return -self.spectral_radius, self.spectral_radius
+
+    @property
     def orthonormal_polynomials(self) -> OrthonormalPolynomials:
         raise NotImplementedError()
 
@@ -134,12 +95,29 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     def polynomial_weight(self) -> FloatFunction:
         raise NotImplementedError()
 
+    @property
+    def eigval_degeneracy(self) -> int:
+        return eigval_degeneracy(dyson_index=self.dyson_index)
+
+    @property
+    def dyson_index(self) -> int:
+        raise NotImplementedError()
+
+    @property
+    def universality_class(self) -> str | None:
+        return universality_class(dyson_index=self.dyson_index)
+
+    @property
+    @override
+    def latex_name(self) -> str:
+        return rf"{{{super().latex_name}}}(N_\text{{m}} = {{{self.num_majoranas}}})"
+
     @abstractmethod
     def generate_matrix(
         self,
         *,
         use_complex_dtype: bool = False,
-    ) -> RealSymmetricMatrix | HermitianMatrix:
+    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
         raise NotImplementedError()
 
     @abstractmethod
@@ -148,7 +126,7 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         realizs: int,
         *,
         use_complex_dtype: bool = False,
-    ) -> Iterator[RealSymmetricMatrix | HermitianMatrix]:
+    ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
         raise NotImplementedError()
 
     def eigsys_stream(
@@ -184,12 +162,12 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         widths: np.ndarray[tuple[int], np.dtype[np.floating]],
         /,
         *,
-        num_channels: int = 1,
+        num_open_channels: int = 1,
     ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
         return porter_thomas_distribution(
             widths,
             dyson_index=self.dyson_index,
-            num_channels=num_channels,
+            num_open_channels=num_open_channels,
         )
 
     def wigner_surmise(
@@ -213,7 +191,9 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
             gaussian_window_width=gaussian_window_width,
         )
 
-    def _allocate_empty_complex_hermitian_memory_for_matrix(self) -> HermitianMatrix:
+    def _allocate_empty_complex_hermitian_memory_for_matrix(
+        self,
+    ) -> ComplexHermitianMatrix:
         return np.empty((self.dimension, self.dimension), self.complex_dtype, order="F")
 
     def _allocate_empty_real_symmetric_memory_for_matrix(self) -> RealSymmetricMatrix:
@@ -222,7 +202,7 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     def _allocate_empty_memory_for_matrix(
         self,
         use_complex_dtype: bool,
-    ) -> RealSymmetricMatrix | HermitianMatrix:
+    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
         if use_complex_dtype or self.dyson_index != 1:
             return self._allocate_empty_complex_hermitian_memory_for_matrix()
         else:
