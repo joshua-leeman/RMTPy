@@ -36,9 +36,9 @@ def porter_thomas_distribution(
     /,
     *,
     dyson_index: int,
-    num_channels: int,
+    num_open_channels: int,
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    real_dof = num_channels if dyson_index == 1 else 2 * num_channels
+    real_dof = num_open_channels if dyson_index == 1 else 2 * num_open_channels
     coeff = cast(int, (real_dof / 2) ** (real_dof / 2) / gamma(real_dof / 2))
     return coeff * widths ** (real_dof / 2 - 1) * np.exp(-real_dof * widths / 2)
 
@@ -100,12 +100,12 @@ def time_delay_pdf(
     times: np.ndarray[tuple[int], np.dtype[np.floating]],
     /,
     *,
-    num_channels: int,
+    num_open_channels: int,
     heisenberg_time: float,
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
     taus = times / heisenberg_time
-    tau_plus = cast(float, (3 + np.sqrt(8)) / num_channels)
-    tau_minus = cast(float, (3 - np.sqrt(8)) / num_channels)
+    tau_plus = cast(float, (3 + np.sqrt(8)) / num_open_channels)
+    tau_minus = cast(float, (3 - np.sqrt(8)) / num_open_channels)
 
     pdf = np.zeros_like(times, dtype=np.result_type(times.dtype, np.float64))
 
