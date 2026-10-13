@@ -12,6 +12,13 @@ reports/
 .rmtpy-slurm.toml
 *.slurm
 
+# Complex SYK model
+complex_fermions.py
+csyk_model.py
+csyk_compound.py
+csyk_notes.md
+test_csyk.py
+
 # DotEnv configuration
 .env
 .venv
