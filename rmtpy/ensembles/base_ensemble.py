@@ -1,6 +1,6 @@
-import ast
 import inspect
 from collections.abc import Callable, Sequence
+from functools import cached_property
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -26,32 +26,9 @@ type SeedLike = (
     | Sequence[int]
 )
 
-DTYPE: np.dtype[np.generic] = np.dtype("complex128")
+DEFAULT_DTYPE: np.dtype[np.complex128] = np.dtype("complex128")
 
-DIMENSION_METADATA: dict[str, str] = {
-    "dir_name": "dim",
-    "latex_name": "D",
-}
-
-REGISTRY: dict[str, type[attrs.AttrsInstance]] = {}
-
-
-def _compute_complex_dtype(ensemble: RandomMatrixEnsemble) -> np.dtype[np.complex128]:
-    return np.dtype(ensemble.dtype.char.upper())
-
-
-def _compute_real_dtype(ensemble: RandomMatrixEnsemble) -> np.dtype[np.float64]:
-    return np.dtype(ensemble.dtype.char.lower())
-
-
-def _compute_seed(seed: str | SeedLike) -> SeedLike:
-    return ast.literal_eval(seed) if isinstance(seed, str) else seed
-
-
-def _build_random_number_generator(
-    ensemble: RandomMatrixEnsemble,
-) -> np.random.Generator:
-    return np.random.default_rng(ensemble.seed)
+ENSEMBLE_REGISTRY: dict[str, type[attrs.AttrsInstance]] = {}
 
 
 def _structure_hook_for_ensemble(
@@ -62,7 +39,7 @@ def _structure_hook_for_ensemble(
         return source
 
     if isinstance(source, dict):
-        ensemble_dict = canonicalize_source_dict(source, registry=REGISTRY)
+        ensemble_dict = canonicalize_source_dict(source, registry=ENSEMBLE_REGISTRY)
 
         ensemble_type = ensemble_dict["type"]
         if not isinstance(ensemble_type, str):
@@ -72,7 +49,7 @@ def _structure_hook_for_ensemble(
         if not isinstance(parameters, dict):
             raise TypeError("Configuration `parameters` must be a dictionary.")
 
-        ensemble_cls = REGISTRY[to_key_of_registry(ensemble_type)]
+        ensemble_cls = ENSEMBLE_REGISTRY[to_key_of_registry(ensemble_type)]
 
         ensemble_factory = cast(Callable[..., RandomMatrixEnsemble], ensemble_cls)
         return ensemble_factory(**parameters)
@@ -108,36 +85,12 @@ def _register_ensemble_hooks(
 class RandomMatrixEnsemble:
     initialism: ClassVar[str]
 
-    dimension: int = attrs.field(
-        validator=(
-            attrs.validators.instance_of(int),
-            attrs.validators.gt(0),
-        ),
-        metadata=DIMENSION_METADATA,
-    )
     dtype: np.dtype[np.generic] = attrs.field(
-        default=DTYPE,
+        default=DEFAULT_DTYPE,
         converter=np.dtype,
     )
     seed: SeedLike = attrs.field(
         default=None,
-        converter=_compute_seed,
-    )
-
-    complex_dtype: np.dtype[np.complexfloating] = attrs.field(
-        default=attrs.Factory(_compute_complex_dtype, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    real_dtype: np.dtype[np.floating] = attrs.field(
-        default=attrs.Factory(_compute_real_dtype, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    rng: np.random.Generator = attrs.field(
-        default=attrs.Factory(_build_random_number_generator, takes_self=True),
-        init=False,
-        repr=False,
     )
 
     @classmethod
@@ -145,14 +98,27 @@ class RandomMatrixEnsemble:
         if inspect.isabstract(cls):
             return
 
-        REGISTRY[to_key_of_registry(cls.__name__)] = cls
+        ENSEMBLE_REGISTRY[to_key_of_registry(cls.__name__)] = cls
 
     @classmethod
-    def create(
-        cls,
-        src: SourceDict | RandomMatrixEnsemble,
-    ) -> RandomMatrixEnsemble:
+    def create(cls, src: SourceDict | RandomMatrixEnsemble) -> RandomMatrixEnsemble:
         return RMT_CONVERTER.structure(src, cls)
+
+    @cached_property
+    def rng(self) -> np.random.Generator:
+        return np.random.default_rng(self.seed)
+
+    @property
+    def complex_dtype(self) -> np.dtype[np.complexfloating]:
+        return np.dtype(self.dtype.char.upper())
+
+    @property
+    def real_dtype(self) -> np.dtype[np.floating]:
+        return np.dtype(self.dtype.char.lower())
+
+    @property
+    def rng_state(self) -> dict[str, object]:
+        return dict(self.rng.bit_generator.state)
 
     @property
     def latex_name(self) -> str:
@@ -169,7 +135,3 @@ class RandomMatrixEnsemble:
     @property
     def to_path(self) -> Path:
         return to_path(self, root=Path(self.token_name))
-
-    @property
-    def rng_state(self) -> dict[str, object]:
-        return dict(self.rng.bit_generator.state)
