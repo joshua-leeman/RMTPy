@@ -1,6 +1,6 @@
 import math
 from collections.abc import Callable, Iterator
-from functools import cached_property
+from functools import cached_property, partial
 from typing import ClassVar, cast, override
 
 import attrs
@@ -17,7 +17,7 @@ from ..fermions import (
 )
 from ..polynomials import (
     FloatFunction,
-    OrthogonalPolynomials,
+    OrthonormalPolynomials,
     q_hermite_polynomial_weight,
     q_hermite_polynomials,
 )
@@ -169,6 +169,14 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
         repr=False,
     )
 
+    @classmethod
+    @override
+    def create(
+        cls,
+        src: SourceDict | RandomMatrixEnsemble,
+    ) -> SachdevYeKitaevEnsemble:
+        return RMT_CONVERTER.structure(src, cls)
+
     @property
     @override
     def latex_name(self) -> str:
@@ -185,17 +193,30 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
         parity = "even" if self.is_even_parity else "odd"
         return f"{super().token_name}_{self.q}_{parity}"
 
+    @property
+    @override
+    def orthonormal_polynomials(self) -> OrthonormalPolynomials:
+        return partial(q_hermite_polynomials, eta=self.suppression)
+
+    @property
+    @override
+    def polynomial_weight(self) -> FloatFunction:
+        return partial(
+            q_hermite_polynomial_weight,
+            support_radius=self.spectral_radius,
+            eta=self.suppression,
+        )
+
     @cached_property
     def _decomposed_q_monomials(self) -> QMonomialsDecomposed:
-        return self.majorana_fermion_basis.build_decomposed_q_monomials(q=self.q)
+        return self.majorana_fermion_basis.build_decomposed_majorana_monomials(q=self.q)
 
-    @classmethod
-    @override
-    def create(
-        cls,
-        src: SourceDict | RandomMatrixEnsemble,
-    ) -> SachdevYeKitaevEnsemble:
-        return RMT_CONVERTER.structure(src, cls)
+    @cached_property
+    def _build_matrix(self) -> Callable[..., None]:
+        if self.q % 4 == 2:
+            return build_syk_matrix_with_imaginary_prefactor
+        else:
+            return build_syk_matrix_without_imaginary_prefactor
 
     @override
     def generate_matrix(
@@ -203,13 +224,8 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
         *,
         use_complex_dtype: bool = False,
     ) -> RealSymmetricMatrix | HermitianMatrix:
-        if use_complex_dtype or self.dyson_index != 1:
-            matrix = self._allocate_complex_hermitian_matrix_memory()
-        else:
-            matrix = self._allocate_empty_real_symmetric_matrix_memory()
-
-        build_syk_matrix = self._pick_syk_matrix_builder()
-        build_syk_matrix(
+        matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
+        self._build_matrix(
             matrix,
             self.real_dtype.type,
             self.std_dev,
@@ -226,14 +242,9 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
         *,
         use_complex_dtype: bool = False,
     ) -> Iterator[RealSymmetricMatrix | HermitianMatrix]:
-        if use_complex_dtype or self.dyson_index != 1:
-            matrix = self._allocate_complex_hermitian_matrix_memory()
-        else:
-            matrix = self._allocate_empty_real_symmetric_matrix_memory()
-
-        build_syk_matrix = self._pick_syk_matrix_builder()
+        matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
         for _ in range(realizs):
-            build_syk_matrix(
+            self._build_matrix(
                 matrix,
                 self.real_dtype.type,
                 self.std_dev,
@@ -242,35 +253,3 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
                 self.rng,
             )
             yield matrix
-
-    @override
-    def assign_spectral_polynomials(self) -> OrthogonalPolynomials:
-        def syk_model_spectral_polynomials(
-            x: np.ndarray[tuple[int], np.dtype[np.floating]],
-            /,
-            *,
-            degree: int,
-        ) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
-            return q_hermite_polynomials(x, eta=self.suppression, degree=degree)
-
-        return syk_model_spectral_polynomials
-
-    @override
-    def assign_spectral_weight(self) -> FloatFunction:
-        def syk_model_spectral_weight(
-            energies: np.ndarray[tuple[int], np.dtype[np.floating]],
-            /,
-        ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-            return q_hermite_polynomial_weight(
-                energies,
-                support_radius=self.spectral_radius,
-                eta=self.suppression,
-            )
-
-        return syk_model_spectral_weight
-
-    def _pick_syk_matrix_builder(self) -> Callable[..., None]:
-        if self.q % 4 == 2:
-            return build_syk_matrix_with_imaginary_prefactor
-        else:
-            return build_syk_matrix_without_imaginary_prefactor
