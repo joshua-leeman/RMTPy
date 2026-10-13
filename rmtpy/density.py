@@ -198,6 +198,13 @@ class DensityModel:
         repr=False,
     )
 
+    @cached_property
+    def _weight_cdf_interpolator(self) -> PchipInterpolator:
+        return build_cdf_interpolator_from_pdf(
+            self.polynomial_weight,
+            lerp_pts=np.linspace(*self.plot_range, self.num_lerp_pts),
+        )
+
     @property
     def support_radius(self) -> float:
         return (self.support[1] - self.support[0]) / 2
@@ -207,13 +214,6 @@ class DensityModel:
         center = sum(self.support) / 2
         radius = self.support_scale_factor * self.support_radius
         return center - radius, center + radius
-
-    @cached_property
-    def _weight_cdf_interpolator(self) -> PchipInterpolator:
-        return build_cdf_interpolator_from_pdf(
-            self.polynomial_weight,
-            lerp_pts=np.linspace(*self.plot_range, self.num_lerp_pts),
-        )
 
     def compute_variate_coeffs(
         self,
