@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterator
-from functools import partial
+from functools import cached_property, partial
 from typing import ClassVar, cast, override
 
 import attrs
@@ -16,7 +16,7 @@ from ..polynomials import (
 from ..universal import porter_thomas_distribution
 from .base_ensemble import RandomMatrixEnsemble
 from .many_body_ensemble import (
-    HermitianMatrix,
+    ComplexHermitianMatrix,
     ManyBodyEnsemble,
     OrthogonalMatrix,
     RealEigenvalues,
@@ -29,14 +29,12 @@ from .wigner_dyson_ensemble import (
     WignerDysonEnsemble,
 )
 
-INITIALISM: str = "Poisson"
+POISSON_INITIALISM: str = "Poisson"
 
-DYSON_INDEX: int = 0
+POISSON_DYSON_INDEX: int = 0
 
 EIGVEC_ENSEMBLE_FLAG: str = "GUE"
-EIGVEC_ENSEMBLE_FLAG_METADATA: dict[str, str] = {
-    "dir_name": "eigvecs",
-}
+EIGVEC_ENSEMBLE_FLAG_METADATA: dict[str, str] = {"dir_name": "eigvec_ens"}
 
 
 @numba.njit(boundscheck=False, cache=True, fastmath=True)
@@ -57,49 +55,19 @@ def symmetrize_upper_real_triangle_to_lower(
         matrix[i + 1 :, i] = matrix[i, i + 1 :]
 
 
-def _cast_eigvec_ensemble_fag(flag: str) -> str:
+def _cast_eigvec_ensemble_flag(flag: str) -> str:
     return WIGNER_DYSON_ENSEMBLE_INITIALISMS_BY_NAME.get(flag, flag)
-
-
-def _compute_standard_deviation(poisson: PoissonEnsemble) -> float:
-    return 2 * poisson.spectral_radius
-
-
-def _instantiate_eigvec_ensemble(poisson: PoissonEnsemble) -> WignerDysonEnsemble:
-    ensemble_dict = cast(SourceDict, RMT_CONVERTER.unstructure(poisson))
-    flag = poisson.eigvec_ensemble_flag
-    ensemble_dict["type"] = WIGNER_DYSON_ENSEMBLE_NAMES_BY_INITIALISM[flag]
-    ensemble_parameters = cast(dict[str, object], ensemble_dict["parameters"])
-    ensemble_parameters["seed"] = poisson.rng
-    del ensemble_parameters["eigvec_ensemble_flag"]
-    return RMT_CONVERTER.structure(ensemble_dict, WignerDysonEnsemble)
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class PoissonEnsemble(ManyBodyEnsemble):
-    initialism: ClassVar[str] = INITIALISM
+    initialism: ClassVar[str] = POISSON_INITIALISM
 
     eigvec_ensemble_flag: str = attrs.field(
         default=EIGVEC_ENSEMBLE_FLAG,
-        converter=(str.lower, _cast_eigvec_ensemble_fag),
+        converter=(str.lower, _cast_eigvec_ensemble_flag),
         validator=attrs.validators.in_(WIGNER_DYSON_ENSEMBLE_NAMES_BY_INITIALISM),
         metadata=EIGVEC_ENSEMBLE_FLAG_METADATA,
-    )
-
-    std_dev: float = attrs.field(
-        default=attrs.Factory(_compute_standard_deviation, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    dyson_index: int = attrs.field(
-        default=DYSON_INDEX,
-        init=False,
-        repr=False,
-    )
-    eigvec_ensemble: WignerDysonEnsemble = attrs.field(
-        default=attrs.Factory(_instantiate_eigvec_ensemble, takes_self=True),
-        init=False,
-        repr=False,
     )
 
     @classmethod
@@ -110,6 +78,20 @@ class PoissonEnsemble(ManyBodyEnsemble):
     ) -> PoissonEnsemble:
         return RMT_CONVERTER.structure(src, cls)
 
+    @cached_property
+    def eigvec_ensemble(self) -> WignerDysonEnsemble:
+        ensemble_dict = cast(SourceDict, RMT_CONVERTER.unstructure(self))
+        flag = self.eigvec_ensemble_flag
+        ensemble_dict["type"] = WIGNER_DYSON_ENSEMBLE_NAMES_BY_INITIALISM[flag]
+        ensemble_parameters = cast(dict[str, object], ensemble_dict["parameters"])
+        ensemble_parameters["seed"] = self.rng
+        del ensemble_parameters["eigvec_ensemble_flag"]
+        return RMT_CONVERTER.structure(ensemble_dict, WignerDysonEnsemble)
+
+    @cached_property
+    def std_dev(self) -> float:
+        return 2 * self.spectral_radius
+
     @property
     @override
     def orthonormal_polynomials(self) -> OrthonormalPolynomials:
@@ -119,6 +101,11 @@ class PoissonEnsemble(ManyBodyEnsemble):
     @override
     def polynomial_weight(self) -> FloatFunction:
         return partial(legendre_polynomial_weight, support_radius=self.spectral_radius)
+
+    @property
+    @override
+    def dyson_index(self) -> int:
+        return POISSON_DYSON_INDEX
 
     def generate_eigenvalues(self) -> RealEigenvalues:
         eigvals = self.rng.random(self.dimension, self.real_dtype.type)
@@ -131,7 +118,7 @@ class PoissonEnsemble(ManyBodyEnsemble):
         self,
         *,
         use_complex_dtype: bool = False,
-    ) -> RealSymmetricMatrix | HermitianMatrix:
+    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
         symmetrizer = self._pick_symmetrizer(use_complex_dtype=use_complex_dtype)
 
         lapack_heev = self._pick_lapack_heev(use_complex_dtype=use_complex_dtype)
@@ -165,7 +152,7 @@ class PoissonEnsemble(ManyBodyEnsemble):
         realizs: int,
         *,
         use_complex_dtype: bool = False,
-    ) -> Iterator[RealSymmetricMatrix | HermitianMatrix]:
+    ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
         symmetrizer = self._pick_symmetrizer(use_complex_dtype=use_complex_dtype)
 
         matrix = self.eigvec_ensemble._allocate_empty_memory_for_matrix(use_complex_dtype)
@@ -214,12 +201,12 @@ class PoissonEnsemble(ManyBodyEnsemble):
         widths: np.ndarray[tuple[int], np.dtype[np.floating]],
         /,
         *,
-        num_channels: int = 1,
+        num_open_channels: int = 1,
     ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
         return porter_thomas_distribution(
             widths,
             dyson_index=self.eigvec_ensemble.dyson_index,
-            num_channels=num_channels,
+            num_open_channels=num_open_channels,
         )
 
     @override
