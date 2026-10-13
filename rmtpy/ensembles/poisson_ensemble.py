@@ -1,4 +1,5 @@
 from collections.abc import Callable, Iterator
+from functools import partial
 from typing import ClassVar, cast, override
 
 import attrs
@@ -8,7 +9,7 @@ import numpy as np
 from ..conversion import RMT_CONVERTER, SourceDict
 from ..polynomials import (
     FloatFunction,
-    OrthogonalPolynomials,
+    OrthonormalPolynomials,
     legendre_polynomial_weight,
     legendre_polynomials,
 )
@@ -109,6 +110,22 @@ class PoissonEnsemble(ManyBodyEnsemble):
     ) -> PoissonEnsemble:
         return RMT_CONVERTER.structure(src, cls)
 
+    @property
+    @override
+    def orthonormal_polynomials(self) -> OrthonormalPolynomials:
+        return legendre_polynomials
+
+    @property
+    @override
+    def polynomial_weight(self) -> FloatFunction:
+        return partial(legendre_polynomial_weight, support_radius=self.spectral_radius)
+
+    def generate_eigenvalues(self) -> RealEigenvalues:
+        eigvals = self.rng.random(self.dimension, self.real_dtype.type)
+        eigvals -= 0.5
+        eigvals *= self.std_dev
+        return np.sort(eigvals)
+
     @override
     def generate_matrix(
         self,
@@ -119,8 +136,8 @@ class PoissonEnsemble(ManyBodyEnsemble):
 
         lapack_heev = self._pick_lapack_heev(use_complex_dtype=use_complex_dtype)
 
-        eigvecs, _, _ = cast(
-            tuple[OrthogonalMatrix | UnitaryMatrix, object, object],
+        _, eigvecs, _ = cast(
+            tuple[object, OrthogonalMatrix | UnitaryMatrix, object],
             lapack_heev(
                 self.eigvec_ensemble.generate_matrix(
                     use_complex_dtype=use_complex_dtype,
@@ -131,10 +148,7 @@ class PoissonEnsemble(ManyBodyEnsemble):
         )
         eigvals = self.generate_eigenvalues()
 
-        if use_complex_dtype or self.eigvec_ensemble.dyson_index != 1:
-            matrix = self._allocate_complex_hermitian_matrix_memory()
-        else:
-            matrix = self._allocate_empty_real_symmetric_matrix_memory()
+        matrix = self.eigvec_ensemble._allocate_empty_memory_for_matrix(use_complex_dtype)
         matrix.fill(0.0)
 
         blas_her = self._pick_blas_her(use_complex_dtype=use_complex_dtype)
@@ -154,10 +168,7 @@ class PoissonEnsemble(ManyBodyEnsemble):
     ) -> Iterator[RealSymmetricMatrix | HermitianMatrix]:
         symmetrizer = self._pick_symmetrizer(use_complex_dtype=use_complex_dtype)
 
-        if use_complex_dtype or self.eigvec_ensemble.dyson_index != 1:
-            matrix = self._allocate_complex_hermitian_matrix_memory()
-        else:
-            matrix = self._allocate_empty_real_symmetric_matrix_memory()
+        matrix = self.eigvec_ensemble._allocate_empty_memory_for_matrix(use_complex_dtype)
         matrix.fill(0.0)
 
         blas_her = self._pick_blas_her(use_complex_dtype=use_complex_dtype)
@@ -210,37 +221,6 @@ class PoissonEnsemble(ManyBodyEnsemble):
             dyson_index=self.eigvec_ensemble.dyson_index,
             num_channels=num_channels,
         )
-
-    @override
-    def assign_spectral_polynomials(self) -> OrthogonalPolynomials:
-        def poisson_spectral_polynomials(
-            x: np.ndarray[tuple[int], np.dtype[np.floating]],
-            /,
-            *,
-            degree: int,
-        ) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
-            return legendre_polynomials(x, degree=degree)
-
-        return poisson_spectral_polynomials
-
-    @override
-    def assign_spectral_weight(self) -> FloatFunction:
-        def poisson_spectral_weight(
-            energies: np.ndarray[tuple[int], np.dtype[np.floating]],
-            /,
-        ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-            return legendre_polynomial_weight(
-                energies,
-                support_radius=self.spectral_radius,
-            )
-
-        return poisson_spectral_weight
-
-    def generate_eigenvalues(self) -> RealEigenvalues:
-        eigvals = self.rng.random(self.dimension, self.real_dtype.type)
-        eigvals -= 0.5
-        eigvals *= self.std_dev
-        return np.sort(eigvals)
 
     @override
     def _pick_blas_gemm(self, *, use_complex_dtype: bool = False):
