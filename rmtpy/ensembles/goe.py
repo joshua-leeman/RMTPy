@@ -1,21 +1,22 @@
 from collections.abc import Iterator
+from functools import cached_property
 from typing import ClassVar, cast, override
 
 import attrs
 import numba
 import numpy as np
 
-from .many_body_ensemble import HermitianMatrix, RealSymmetricMatrix
+from .many_body_ensemble import ComplexHermitianMatrix, RealSymmetricMatrix
 from .wigner_dyson_ensemble import WignerDysonEnsemble
 
-INITIALISM: str = "GOE"
+GOE_INITIALISM: str = "GOE"
 
-DYSON_INDEX: int = 1
+GOE_DYSON_INDEX: int = 1
 
 
 @numba.njit(boundscheck=False, cache=True, fastmath=True)
 def build_goe_matrix(
-    matrix: RealSymmetricMatrix | HermitianMatrix,
+    matrix: RealSymmetricMatrix | ComplexHermitianMatrix,
     real_dtype: type[np.floating],
     std_dev: float,
     rng: np.random.Generator,
@@ -27,31 +28,25 @@ def build_goe_matrix(
         matrix[i, i + 1 :] = matrix[i + 1 :, i]
 
 
-def _compute_standard_deviation(goe: GaussianOrthogonalEnsemble) -> float:
-    return goe.spectral_radius / 2 / cast(float, np.sqrt(goe.dimension))
-
-
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class GaussianOrthogonalEnsemble(WignerDysonEnsemble):
-    initialism: ClassVar[str] = INITIALISM
+    initialism: ClassVar[str] = GOE_INITIALISM
 
-    std_dev: float = attrs.field(
-        default=attrs.Factory(_compute_standard_deviation, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    dyson_index: int = attrs.field(
-        default=DYSON_INDEX,
-        init=False,
-        repr=False,
-    )
+    @cached_property
+    def std_dev(self) -> float:
+        return self.spectral_radius / 2 / cast(float, np.sqrt(self.dimension))
+
+    @property
+    @override
+    def dyson_index(self) -> int:
+        return GOE_DYSON_INDEX
 
     @override
     def generate_matrix(
         self,
         *,
         use_complex_dtype: bool = False,
-    ) -> RealSymmetricMatrix | HermitianMatrix:
+    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
         matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
         build_goe_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
         return matrix
@@ -62,7 +57,7 @@ class GaussianOrthogonalEnsemble(WignerDysonEnsemble):
         realizs: int,
         *,
         use_complex_dtype: bool = False,
-    ) -> Iterator[RealSymmetricMatrix | HermitianMatrix]:
+    ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
         matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
         for _ in range(realizs):
             build_goe_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)

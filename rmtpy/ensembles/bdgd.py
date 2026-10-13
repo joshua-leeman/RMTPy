@@ -1,25 +1,26 @@
 from collections.abc import Iterator
+from functools import cached_property
 from typing import ClassVar, cast, override
 
 import attrs
 import numba
 import numpy as np
 
-from .many_body_ensemble import HermitianMatrix
+from .many_body_ensemble import ComplexHermitianMatrix
 from .wigner_dyson_ensemble import WignerDysonEnsemble
 
-INITIALISM: str = "BdGD"
+BDGD_INITIALISM: str = "BdGD"
 
-LATEX_NAME: str = "\\text{{BdG(D)}}"
+BDGD_DYSON_INDEX: int = 2
 
-TOKEN_NAME: str = "BdG_D"
+BDGD_LATEX_NAME: str = "\\text{{BdG(D)}}"
 
-DYSON_INDEX: int = 2
+BDGD_TOKEN_NAME: str = "BdG_D"
 
 
 @numba.njit(boundscheck=False, cache=True, fastmath=True)
 def build_bdgd_matrix(
-    matrix: HermitianMatrix,
+    matrix: ComplexHermitianMatrix,
     real_dtype: type[np.floating],
     std_dev: float,
     rng: np.random.Generator,
@@ -31,41 +32,35 @@ def build_bdgd_matrix(
         matrix[i, i + 1 :] = np.conj(matrix[i + 1 :, i])
 
 
-def _compute_standard_deviation(bdgd: BogoliubovDeGennesDEnsemble) -> float:
-    return bdgd.spectral_radius / 2 / cast(float, np.sqrt(bdgd.dimension))
-
-
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class BogoliubovDeGennesDEnsemble(WignerDysonEnsemble):
-    initialism: ClassVar[str] = INITIALISM
+    initialism: ClassVar[str] = BDGD_INITIALISM
 
-    std_dev: float = attrs.field(
-        default=attrs.Factory(_compute_standard_deviation, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    dyson_index: int = attrs.field(
-        default=DYSON_INDEX,
-        init=False,
-        repr=False,
-    )
+    @cached_property
+    def std_dev(self) -> float:
+        return self.spectral_radius / 2 / cast(float, np.sqrt(self.dimension))
+
+    @property
+    @override
+    def dyson_index(self) -> int:
+        return BDGD_DYSON_INDEX
 
     @property
     @override
     def latex_name(self) -> str:
-        return rf"{{{LATEX_NAME}}}({{{self.num_majoranas}}})"
+        return rf"{{{BDGD_LATEX_NAME}}}({{{self.num_majoranas}}})"
 
     @property
     @override
     def token_name(self) -> str:
-        return TOKEN_NAME
+        return BDGD_TOKEN_NAME
 
     @override
     def generate_matrix(
         self,
         *,
         use_complex_dtype: bool = False,
-    ) -> HermitianMatrix:
+    ) -> ComplexHermitianMatrix:
         matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
         build_bdgd_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
         return matrix
@@ -76,7 +71,7 @@ class BogoliubovDeGennesDEnsemble(WignerDysonEnsemble):
         realizs: int,
         *,
         use_complex_dtype: bool = False,
-    ) -> Iterator[HermitianMatrix]:
+    ) -> Iterator[ComplexHermitianMatrix]:
         matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
         for _ in range(realizs):
             build_bdgd_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)

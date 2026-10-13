@@ -1,21 +1,22 @@
 from collections.abc import Iterator
+from functools import cached_property
 from typing import ClassVar, cast, override
 
 import attrs
 import numba
 import numpy as np
 
-from .many_body_ensemble import HermitianMatrix
+from .many_body_ensemble import ComplexHermitianMatrix
 from .wigner_dyson_ensemble import WignerDysonEnsemble
 
-INITIALISM: str = "GUE"
+GUE_INITIALISM: str = "GUE"
 
-DYSON_INDEX: int = 2
+GUE_DYSON_INDEX: int = 2
 
 
 @numba.njit(boundscheck=False, cache=True, fastmath=True)
 def build_gue_matrix(
-    matrix: HermitianMatrix,
+    matrix: ComplexHermitianMatrix,
     real_dtype: type[np.floating],
     std_dev: float,
     rng: np.random.Generator,
@@ -30,31 +31,25 @@ def build_gue_matrix(
         matrix[i, i + 1 :] = np.conj(matrix[i + 1 :, i])
 
 
-def _compute_standard_deviation(gue: GaussianUnitaryEnsemble) -> float:
-    return gue.spectral_radius / 2 / cast(float, np.sqrt(2 * gue.dimension))
-
-
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class GaussianUnitaryEnsemble(WignerDysonEnsemble):
-    initialism: ClassVar[str] = INITIALISM
+    initialism: ClassVar[str] = GUE_INITIALISM
 
-    std_dev: float = attrs.field(
-        default=attrs.Factory(_compute_standard_deviation, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    dyson_index: int = attrs.field(
-        default=DYSON_INDEX,
-        init=False,
-        repr=False,
-    )
+    @cached_property
+    def std_dev(self) -> float:
+        return self.spectral_radius / 2 / cast(float, np.sqrt(2 * self.dimension))
+
+    @property
+    @override
+    def dyson_index(self) -> int:
+        return GUE_DYSON_INDEX
 
     @override
     def generate_matrix(
         self,
         *,
         use_complex_dtype: bool = False,
-    ) -> HermitianMatrix:
+    ) -> ComplexHermitianMatrix:
         matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
         build_gue_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
         return matrix
@@ -65,7 +60,7 @@ class GaussianUnitaryEnsemble(WignerDysonEnsemble):
         realizs: int,
         *,
         use_complex_dtype: bool = False,
-    ) -> Iterator[HermitianMatrix]:
+    ) -> Iterator[ComplexHermitianMatrix]:
         matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
         for _ in range(realizs):
             build_gue_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
