@@ -63,7 +63,7 @@ def build_majorana_fermions(*, num_majoranas: int) -> MajoranaFermions:
     raise RuntimeError("Failed to construct Majorana fermions: Invalid `num_majoranas`.")
 
 
-def build_charge_conj_unitary_from_majoranas(
+def build_charge_conjugation_unitary_from_majoranas(
     majorana_fermions: MajoranaFermions,
     /,
 ) -> sparse.csr_array:
@@ -79,13 +79,13 @@ def build_charge_conj_unitary_from_majoranas(
 def rotate_majorana_fermions_to_real_basis(
     *,
     majorana_fermions: MajoranaFermions,
-    charge_conj_unitary: sparse.csr_array,
+    charge_conjugation_unitary: sparse.csr_array,
 ) -> MajoranaFermions:
     rotated_majorana_fermions: list[sparse.csr_array] = []
     for majorana_fermion in majorana_fermions:
-        maj_P = majorana_fermion.dot(charge_conj_unitary)
-        P_maj = charge_conj_unitary.dot(majorana_fermion)
-        P_maj_P = charge_conj_unitary.dot(maj_P)
+        maj_P = majorana_fermion.dot(charge_conjugation_unitary)
+        P_maj = charge_conjugation_unitary.dot(majorana_fermion)
+        P_maj_P = charge_conjugation_unitary.dot(maj_P)
         rotated_majorana_fermions.append(
             (majorana_fermion + P_maj_P + 1j * (maj_P - P_maj)) / 2
         )
@@ -137,33 +137,6 @@ def build_vacuum_from_number_of_majoranas(num_majoranas: int, /) -> sparse.csr_a
     return build_vacuum_from_complex_fermions(complex_fermions)
 
 
-def choose_block_slice_from_parity(
-    *,
-    is_even_parity: bool,
-    num_majoranas: int,
-) -> ParityBlockSlice:
-    vacuum_state = build_vacuum_from_number_of_majoranas(num_majoranas)
-    if vacuum_state.count_nonzero() != 1:
-        raise ValueError("Vacuum state must have only one nonzero entry.")
-
-    vacuum_state_norm = cast(float, vacuum_state.multiply(vacuum_state.conj()).sum())
-    if not np.isclose(vacuum_state_norm, 1.0):
-        raise ValueError("Vacuum state must be normalized.")
-
-    parity_sector_dimension = vacuum_state.shape[0] // 2
-    index_of_nonzero_entry = cast(int, vacuum_state.nonzero()[0][0])
-
-    if (index_of_nonzero_entry < parity_sector_dimension) ^ (not is_even_parity):
-        block_starting_idx = 0
-    else:
-        block_starting_idx = parity_sector_dimension
-
-    return (
-        slice(block_starting_idx, block_starting_idx + parity_sector_dimension),
-        slice(block_starting_idx, block_starting_idx + parity_sector_dimension),
-    )
-
-
 def build_decomposed_majorana_monomials(
     *,
     q: int,
@@ -205,7 +178,7 @@ def build_conjugated_compound_coupling_matrix(
     vacuum_state: sparse.csr_array,
     block_slice: ParityBlockSlice,  # | FermionNumberBlockSlice,
     dyson_index: int,
-    charge_conj_unitary: sparse.csr_array | None = None,
+    charge_conjugation_unitary: sparse.csr_array | None = None,
 ) -> sparse.csc_array:
     num_complex_fermions = len(creation_operators)
     num_channels = math.comb(num_complex_fermions, num_free_complex_fermions)
@@ -235,16 +208,16 @@ def build_conjugated_compound_coupling_matrix(
         for index in reversed(indices):
             state = creation_operators[index].dot(state)
 
-        if dyson_index == 1 and charge_conj_unitary is not None:
+        if dyson_index == 1 and charge_conjugation_unitary is not None:
             state = cast(sparse.csr_array, state / np.sqrt(2))
-            state += charge_conj_unitary.dot(state)
+            state += charge_conjugation_unitary.dot(state)
 
         coupling_matrix_columns.append(state[block_slice[0]])
 
     coupling_matrix = sparse.hstack(coupling_matrix_columns, format="csr")
 
     if dyson_index == 4:
-        if charge_conj_unitary is None:
+        if charge_conjugation_unitary is None:
             raise ValueError("Symplectic channels require charge conjugation.")
 
         coupling_strengths = np.repeat(coupling_strengths[::2], 2)
@@ -254,13 +227,13 @@ def build_conjugated_compound_coupling_matrix(
             sparse.eye_array(num_channels // 2, format="csr"), pauli_1
         )
         coupling_matrix_columns_swapped = coupling_matrix.dot(swap_adjacent_columns)
-        charge_conj_block = charge_conj_unitary[block_slice[0], :][:, block_slice[1]]
+        charge_block = charge_conjugation_unitary[block_slice[0], :][:, block_slice[1]]
 
         column_signs = np.ones(num_channels)
         column_signs[1::2] = -1
         coupling_matrix = coupling_matrix.dot(sparse.diags(column_signs, format="csr"))
 
-        coupling_matrix += charge_conj_block.dot(coupling_matrix_columns_swapped)
+        coupling_matrix += charge_block.dot(coupling_matrix_columns_swapped)
         coupling_matrix = cast(sparse.csr_matrix, coupling_matrix / np.sqrt(2))
 
     coupling_matrix = coupling_matrix.multiply(coupling_strengths).tocsr()
@@ -273,9 +246,9 @@ def build_conjugated_compound_coupling_matrix(
 
 def build_decomposed_width_matrix(
     *,
-    coupling_matrix_conj: sparse.csc_array,
+    conjugated_coupling_matrix: sparse.csc_array,
 ) -> WidthMatrixDecomposed:
-    width_matrix = coupling_matrix_conj.transpose() @ coupling_matrix_conj
+    width_matrix = conjugated_coupling_matrix.transpose() @ conjugated_coupling_matrix
     width_matrix_coo = width_matrix.tocoo()
 
     num_nonzeros = len(width_matrix_coo.data)
@@ -321,30 +294,46 @@ class MajoranaFermionBasis:
         majorana_fermions = build_majorana_fermions(num_majoranas=self.num_majoranas)
 
         if self.in_real_basis:
-            charge_conj_unitary = build_charge_conj_unitary_from_majoranas(
+            charge_conjugation_unitary = build_charge_conjugation_unitary_from_majoranas(
                 majorana_fermions
             )
             majorana_fermions = rotate_majorana_fermions_to_real_basis(
                 majorana_fermions=majorana_fermions,
-                charge_conj_unitary=charge_conj_unitary,
+                charge_conjugation_unitary=charge_conjugation_unitary,
             )
 
         return majorana_fermions
-
-    @cached_property
-    def parity_block_slice(self) -> ParityBlockSlice:
-        return choose_block_slice_from_parity(
-            is_even_parity=self.is_even_parity,
-            num_majoranas=self.num_majoranas,
-        )
 
     @cached_property
     def complex_fermions(self) -> ComplexFermions:
         return build_complex_fermions_from_majoranas(self.majorana_fermions)
 
     @cached_property
-    def charge_conj_unitary(self) -> sparse.csr_array:
-        return build_charge_conj_unitary_from_majoranas(self.majorana_fermions)
+    def charge_conjugation_unitary(self) -> sparse.csr_array:
+        return build_charge_conjugation_unitary_from_majoranas(self.majorana_fermions)
+
+    @cached_property
+    def parity_block_slice(self) -> ParityBlockSlice:
+        vacuum_state = build_vacuum_from_number_of_majoranas(self.num_majoranas)
+        if vacuum_state.count_nonzero() != 1:
+            raise ValueError("Vacuum state must have only one nonzero entry.")
+
+        vacuum_state_norm = cast(float, vacuum_state.multiply(vacuum_state.conj()).sum())
+        if not np.isclose(vacuum_state_norm, 1.0):
+            raise ValueError("Vacuum state must be normalized.")
+
+        parity_sector_dimension = vacuum_state.shape[0] // 2
+        index_of_nonzero_entry = cast(int, vacuum_state.nonzero()[0][0])
+
+        if (index_of_nonzero_entry < parity_sector_dimension) ^ (not self.is_even_parity):
+            block_starting_idx = 0
+        else:
+            block_starting_idx = parity_sector_dimension
+
+        return (
+            slice(block_starting_idx, block_starting_idx + parity_sector_dimension),
+            slice(block_starting_idx, block_starting_idx + parity_sector_dimension),
+        )
 
     @cached_property
     def vacuum_state(self) -> sparse.csr_array:
@@ -372,5 +361,5 @@ class MajoranaFermionBasis:
             vacuum_state=self.vacuum_state,
             block_slice=self.parity_block_slice,
             dyson_index=dyson_index,
-            charge_conj_unitary=self.charge_conj_unitary,
+            charge_conjugation_unitary=self.charge_conjugation_unitary,
         )
