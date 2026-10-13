@@ -76,7 +76,7 @@ class GaussianSymplecticEnsemble(WignerDysonEnsemble):
         *,
         use_complex_dtype: bool = False,
     ) -> HermitianMatrix:
-        matrix = self._allocate_complex_hermitian_matrix_memory()
+        matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
         build_gse_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
         return matrix
 
@@ -87,7 +87,7 @@ class GaussianSymplecticEnsemble(WignerDysonEnsemble):
         *,
         use_complex_dtype: bool = False,
     ) -> Iterator[HermitianMatrix]:
-        matrix = self._allocate_complex_hermitian_matrix_memory()
+        matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
         for _ in range(realizs):
             build_gse_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
             yield matrix
