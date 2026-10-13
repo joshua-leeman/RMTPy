@@ -3,8 +3,7 @@ from typing import cast, override
 
 import attrs
 import numpy as np
-import scipy.linalg.blas
-import scipy.linalg.lapack
+import scipy.linalg
 
 from ..ensembles.many_body_ensemble import OrthogonalMatrix, UnitaryMatrix
 from ..ensembles.poisson_ensemble import PoissonEnsemble
@@ -86,9 +85,9 @@ class PoissonCompoundEnsemble(CompoundEnsemble):
 
     def _pick_blas_gemm(self, *, use_complex_dtype: bool = False):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
-        return scipy.linalg.blas.get_blas_funcs("gemm", dtype=matrix_dtype)
+        return scipy.linalg.get_blas_funcs("gemm", dtype=matrix_dtype)
 
     def _pick_lapack_heev(self, *, use_complex_dtype: bool = False):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
         routine = "heev" if np.issubdtype(matrix_dtype, np.complexfloating) else "syev"
-        return scipy.linalg.lapack.get_lapack_funcs(routine, dtype=matrix_dtype)
+        return scipy.linalg.get_lapack_funcs(routine, dtype=matrix_dtype)
