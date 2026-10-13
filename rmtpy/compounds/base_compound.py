@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import inspect
 import math
 from collections.abc import Callable, Iterator, Sequence
@@ -7,7 +9,7 @@ from typing import cast
 
 import attrs
 import numpy as np
-from scipy.linalg import get_lapack_funcs, solve
+import scipy.linalg
 from scipy.special import jn_zeros
 
 from ..conversion import (
@@ -52,13 +54,6 @@ NUM_FREE_COMPLEX_FERMIONS_METADATA: dict[str, str] = {
 REGISTRY: dict[str, type[attrs.AttrsInstance]] = {}
 
 
-def order_compound_fields(
-    _: type[attrs.AttrsInstance],
-    fields: CompoundFields,
-) -> CompoundFields:
-    return sorted(fields, key=lambda field: field.name != "ensemble")
-
-
 def _compute_default_couplings(
     compound: CompoundEnsemble,
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
@@ -94,7 +89,7 @@ def _compute_number_of_open_channels(compound: CompoundEnsemble) -> int:
     )
 
 
-def _is_couplings_array_valid(
+def _validate_couplings_array(
     compound: CompoundEnsemble,
     _: attrs.Attribute[np.ndarray[tuple[int], np.dtype[np.floating]]],
     couplings: np.ndarray[tuple[int], np.dtype[np.floating]],
@@ -119,7 +114,7 @@ def _is_couplings_array_valid(
         )
 
 
-def _is_num_free_fermions_valid(
+def _validate_num_free_fermions(
     compound: CompoundEnsemble,
     _: object,
     num_free_fermions: int,
@@ -133,7 +128,7 @@ def _is_num_free_fermions_valid(
         )
 
 
-def _is_num_channels_valid(
+def _validate_num_channels(
     compound: CompoundEnsemble,
     _: object,
     num_channels: int,
@@ -191,6 +186,26 @@ def _register_compound_hooks(
     return compound_cls
 
 
+def order_compound_fields(
+    _: type[attrs.AttrsInstance],
+    fields: CompoundFields,
+) -> CompoundFields:
+    ordered_fields = [
+        "ensemble",
+        "num_free_complex_fermions",
+        "num_channels",
+        "couplings",
+    ]
+    return sorted(
+        fields,
+        key=lambda field: (
+            ordered_fields.index(field.name)
+            if field.name in ordered_fields
+            else len(ordered_fields)
+        ),
+    )
+
+
 @_register_compound_hooks
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class CompoundEnsemble:
@@ -206,19 +221,19 @@ class CompoundEnsemble:
         converter=int,
         validator=(
             attrs.validators.ge(0),
-            _is_num_free_fermions_valid,
+            _validate_num_free_fermions,
         ),
         metadata=NUM_FREE_COMPLEX_FERMIONS_METADATA,
     )
     num_channels: int = attrs.field(
         default=attrs.Factory(_compute_number_of_open_channels, takes_self=True),
         init=False,
-        validator=_is_num_channels_valid,
+        validator=_validate_num_channels,
     )
     couplings: np.ndarray[tuple[int], np.dtype[np.floating]] = attrs.field(
         default=attrs.Factory(_compute_default_couplings, takes_self=True),
         converter=attrs.Converter(_compute_couplings_array, takes_self=True),
-        validator=_is_couplings_array_valid,
+        validator=_validate_couplings_array,
         repr=False,
     )
 
@@ -255,13 +270,11 @@ class CompoundEnsemble:
         root = Path(self.token_name) / Path(*ensemble_path.parts[1:])
         path = to_path(self, root=root)
 
-        couplings_is_constant_array = np.all(
-            cast(
-                np.ndarray[tuple[int], np.dtype[np.bool_]],
-                self.couplings == self.couplings[0],
-            )
+        couplings_equal_first = cast(
+            np.ndarray[tuple[int], np.dtype[np.bool_]],
+            self.couplings == self.couplings[0],
         )
-        if not couplings_is_constant_array:
+        if not np.all(couplings_equal_first):
             coupling_strengths_id = build_hashed_id(self.couplings)
             return path / f"couplingsID_{coupling_strengths_id}"
 
@@ -280,11 +293,10 @@ class CompoundEnsemble:
     def resonance_density(self) -> DensityModel:
         return DensityModel(
             dimension=self.ensemble.dimension,
-            support=(-self.ensemble.spectral_radius, self.ensemble.spectral_radius),
-            polynomials=self.ensemble.assign_spectral_polynomials(),
+            support=self.ensemble.spectral_support,
             max_polynomial_degree=self.ensemble.max_spectral_polynomial_degree,
-            weight_function=self.ensemble.assign_spectral_weight(),
-            sample_stream=self.resonance_real_parts_stream,
+            orthonormal_polynomials=self.ensemble.orthonormal_polynomials,
+            polynomial_weight=self.ensemble.polynomial_weight,
         )
 
     def generate_effective_hamiltonian(self) -> ComplexHamiltonian:
@@ -318,10 +330,10 @@ class CompoundEnsemble:
         realizs: int,
     ) -> Iterator[np.ndarray[tuple[int, int], np.dtype[np.floating]]]:
         for _, eigvecs in self.ensemble.eigsys_stream(realizs=realizs):
-            rotated_coupling_matrix, rotated_coupling_matrix_conj = (
+            rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
                 self._rotate_coupling_matrix_by_eigvecs(eigvecs)
             )
-            rotated_coupling_matrix *= rotated_coupling_matrix_conj
+            rotated_coupling_matrix *= rotated_conjugated_coupling_matrix
 
             yield np.real(rotated_coupling_matrix)
 
@@ -343,7 +355,7 @@ class CompoundEnsemble:
         )
 
         for eigvals, eigvecs in self.ensemble.eigsys_stream(realizs=realizs):
-            rotated_coupling_matrix, rotated_coupling_matrix_conj = (
+            rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
                 self._rotate_coupling_matrix_by_eigvecs(eigvecs)
             )
 
@@ -352,7 +364,7 @@ class CompoundEnsemble:
 
             _ = np.einsum(
                 "da, nd, db -> nab",
-                rotated_coupling_matrix_conj,
+                rotated_conjugated_coupling_matrix,
                 resolvent,
                 rotated_coupling_matrix,
                 out=reaction_matrix,
@@ -385,7 +397,7 @@ class CompoundEnsemble:
         )
 
         for eigvals, eigvecs in self.ensemble.eigsys_stream(realizs=realizs):
-            rotated_coupling_matrix, rotated_coupling_matrix_conj = (
+            rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
                 self._rotate_coupling_matrix_by_eigvecs(eigvecs)
             )
 
@@ -394,7 +406,7 @@ class CompoundEnsemble:
 
             _ = np.einsum(
                 "da, nd, db -> nab",
-                rotated_coupling_matrix_conj,
+                rotated_conjugated_coupling_matrix,
                 resolvent,
                 rotated_coupling_matrix,
                 out=reaction_matrix,
@@ -406,7 +418,7 @@ class CompoundEnsemble:
 
             _ = np.einsum(
                 "da, nd, db -> nab",
-                rotated_coupling_matrix_conj,
+                rotated_conjugated_coupling_matrix,
                 resolvent,
                 rotated_coupling_matrix,
                 out=reaction_matrix_2,
@@ -438,7 +450,7 @@ class CompoundEnsemble:
             _ = np.conjugate(reaction_matrix.swapaxes(-1, -2), out=numerator)
 
             denominator = reaction_matrix
-            s_matrix = solve(
+            s_matrix = scipy.linalg.solve(
                 denominator,
                 numerator,
                 overwrite_a=True,
@@ -473,7 +485,7 @@ class CompoundEnsemble:
                 reaction_matrix.swapaxes(-1, -2), out=reaction_matrix_adjoint
             )
 
-            left_factor = solve(
+            left_factor = scipy.linalg.solve(
                 reaction_matrix,
                 reaction_matrix_2,
                 overwrite_a=True,
@@ -481,7 +493,7 @@ class CompoundEnsemble:
                 check_finite=False,
             )
 
-            wigner_smith_matrix = solve(
+            wigner_smith_matrix = scipy.linalg.solve(
                 reaction_matrix_adjoint.swapaxes(-1, -2),
                 left_factor.swapaxes(-1, -2),
                 overwrite_a=True,
@@ -532,11 +544,11 @@ class CompoundEnsemble:
         rotated_coupling_matrix *= self.couplings[None, :]
 
         if np.isrealobj(rotated_coupling_matrix):
-            rotated_coupling_matrix_conj = rotated_coupling_matrix
+            rotated_conjugated_coupling_matrix = rotated_coupling_matrix
         else:
-            rotated_coupling_matrix_conj = np.conjugate(rotated_coupling_matrix)
+            rotated_conjugated_coupling_matrix = np.conjugate(rotated_coupling_matrix)
 
-        return rotated_coupling_matrix, rotated_coupling_matrix_conj
+        return rotated_coupling_matrix, rotated_conjugated_coupling_matrix
 
     def _pick_linalg_dtype(self, use_complex_dtype: bool = False) -> np.dtype:
         if use_complex_dtype or self.ensemble.dyson_index != 1:
@@ -546,4 +558,4 @@ class CompoundEnsemble:
 
     def _pick_lapack_geev(self, *, use_complex_dtype: bool = False):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
-        return get_lapack_funcs("geev", dtype=matrix_dtype)
+        return scipy.linalg.get_lapack_funcs("geev", dtype=matrix_dtype)
