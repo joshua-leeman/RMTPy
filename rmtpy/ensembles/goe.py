@@ -52,11 +52,7 @@ class GaussianOrthogonalEnsemble(WignerDysonEnsemble):
         *,
         use_complex_dtype: bool = False,
     ) -> RealSymmetricMatrix | HermitianMatrix:
-        if use_complex_dtype:
-            matrix = self._allocate_complex_hermitian_matrix_memory()
-        else:
-            matrix = self._allocate_empty_real_symmetric_matrix_memory()
-
+        matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
         build_goe_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
         return matrix
 
@@ -67,11 +63,7 @@ class GaussianOrthogonalEnsemble(WignerDysonEnsemble):
         *,
         use_complex_dtype: bool = False,
     ) -> Iterator[RealSymmetricMatrix | HermitianMatrix]:
-        if use_complex_dtype:
-            matrix = self._allocate_complex_hermitian_matrix_memory()
-        else:
-            matrix = self._allocate_empty_real_symmetric_matrix_memory()
-
+        matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
         for _ in range(realizs):
             build_goe_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
             yield matrix
