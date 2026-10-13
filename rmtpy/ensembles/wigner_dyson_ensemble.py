@@ -1,7 +1,7 @@
 import inspect
 from abc import ABC
 from functools import partial
-from typing import ClassVar, override
+from typing import override
 
 import attrs
 
@@ -14,16 +14,12 @@ from ..polynomials import (
 )
 from .many_body_ensemble import ManyBodyEnsemble
 
-INITIALISM: str = "WDE"
-
 WIGNER_DYSON_ENSEMBLE_INITIALISMS_BY_NAME: dict[str, str] = {}
 WIGNER_DYSON_ENSEMBLE_NAMES_BY_INITIALISM: dict[str, str] = {}
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class WignerDysonEnsemble(ManyBodyEnsemble, ABC):
-    initialism: ClassVar[str] = INITIALISM
-
     @classmethod
     @override
     def __attrs_init_subclass__(cls) -> None:

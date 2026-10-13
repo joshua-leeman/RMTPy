@@ -26,8 +26,6 @@ type SeedLike = (
     | Sequence[int]
 )
 
-INITIALISM: str = "RME"
-
 DTYPE: np.dtype[np.generic] = np.dtype("complex128")
 
 DIMENSION_METADATA: dict[str, str] = {
@@ -108,7 +106,7 @@ def _register_ensemble_hooks(
 @_register_ensemble_hooks
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class RandomMatrixEnsemble:
-    initialism: ClassVar[str] = INITIALISM
+    initialism: ClassVar[str]
 
     dimension: int = attrs.field(
         validator=(

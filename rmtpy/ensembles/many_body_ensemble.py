@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from functools import cached_property
-from typing import ClassVar, cast, override
+from typing import cast, override
 
 import attrs
 import numpy as np
@@ -28,8 +28,6 @@ type HermitianMatrix = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
 type RealEigenvalues = np.ndarray[tuple[int], np.dtype[np.floating]]
 type OrthogonalMatrix = np.ndarray[tuple[int, int], np.dtype[np.floating]]
 type UnitaryMatrix = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
-
-INITIALISM: str = "MBE"
 
 DYSON_INDEX: int = 0
 
@@ -59,8 +57,6 @@ def _compute_spectral_radius(mbe: ManyBodyEnsemble) -> float:
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
-    initialism: ClassVar[str] = INITIALISM
-
     num_majoranas: int = attrs.field(
         validator=(
             attrs.validators.instance_of(int),
