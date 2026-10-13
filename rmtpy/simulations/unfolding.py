@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from functools import cached_property
 from typing import cast
 
 import attrs
@@ -13,12 +13,6 @@ from ..density import (
     unfold_widths_with_cdf,
 )
 from ..polynomials import FloatFunction
-
-type CDF = FloatFunction
-
-
-def normalize_degrees(degrees: Iterable[int], /) -> tuple[int, ...]:
-    return tuple(sorted(int(degree) for degree in degrees))
 
 
 def unfold_values(
@@ -47,34 +41,13 @@ def unfold_widths(
     )
 
 
-def _build_input_grid(
+def _is_max_degree_within_limit(
     factory: TruncatedPolynomialCDFFactory,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    if not factory.degrees:
-        return np.empty(0, dtype=np.float64)
-
-    return array_of_floats(
-        support=factory.density.plot_range,
-        num_pts=factory.density.num_pts,
-    )
-
-
-def _compute_polynomials(
-    factory: TruncatedPolynomialCDFFactory,
-) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
-    if not factory.degrees:
-        return np.empty((0, 0), dtype=np.float64)
-
-    return factory.density.compute_polynomials(factory.input_grid)
-
-
-def _compute_weight(
-    factory: TruncatedPolynomialCDFFactory,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    if not factory.degrees:
-        return np.empty((0,), dtype=np.float64)
-
-    return factory.density.compute_polynomial_weight(factory.input_grid)
+    _: attrs.Attribute[tuple[int, ...]],
+    degrees: tuple[int, ...],
+) -> None:
+    if max(degrees) > factory.density.max_polynomial_degree:
+        raise ValueError("Truncated CDF degree cannot exceed DensityModel degree.")
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
@@ -83,57 +56,43 @@ class TruncatedPolynomialCDFFactory:
         validator=attrs.validators.instance_of(DensityModel),
     )
     density_name: str = attrs.field(
-        default="spectral",
+        default="",
         converter=str,
         validator=attrs.validators.min_len(1),
     )
     degrees: tuple[int, ...] = attrs.field(
-        converter=normalize_degrees,
+        default=(0,),
+        converter=tuple,
         validator=attrs.validators.deep_iterable(
             member_validator=(
                 attrs.validators.instance_of(int),
                 attrs.validators.ge(0),
             ),
+            iterable_validator=_is_max_degree_within_limit,
         ),
         repr=False,
     )
 
-    input_grid: np.ndarray[tuple[int], np.dtype[np.floating]] = attrs.field(
-        default=attrs.Factory(_build_input_grid, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    polynomials: np.ndarray[tuple[int, int], np.dtype[np.floating]] = attrs.field(
-        default=attrs.Factory(_compute_polynomials, takes_self=True),
-        init=False,
-        repr=False,
-    )
-    weight: np.ndarray[tuple[int], np.dtype[np.floating]] = attrs.field(
-        default=attrs.Factory(_compute_weight, takes_self=True),
-        init=False,
-        repr=False,
-    )
+    @cached_property
+    def input_grid(self) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+        array_of_inputs = array_of_floats(
+            support=self.density.plot_range,
+            num_pts=self.density.num_lerp_pts,
+        )
+        array_of_inputs.flags.writeable = False
+        return array_of_inputs
 
-    def __attrs_post_init__(self) -> None:
-        if not self.degrees:
-            return
+    @cached_property
+    def polynomials(self) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
+        polynomial_values = self.density.evaluate_orthonormal_polynomials(self.input_grid)
+        polynomial_values.flags.writeable = False
+        return polynomial_values
 
-        if not self.density.has_polynomial_expansion:
-            raise NotImplementedError(
-                "Truncated polynomial unfolding requires a polynomial "
-                + f"{self.density_name} density expansion."
-            )
-
-        max_degree = max(self.degrees)
-        if max_degree > self.density.max_polynomial_degree:
-            raise ValueError("Truncated CDF degree cannot exceed DensityModel degree.")
-
-    def average_interpolators(self) -> tuple[PchipInterpolator, ...]:
-        if not self.degrees:
-            return ()
-
-        coeffs = self.density.average_coeffs
-        return self.interpolators_from_coeffs(coeffs)
+    @cached_property
+    def polynomial_weight(self) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+        weights = self.density.polynomial_weight(self.input_grid)
+        weights.flags.writeable = False
+        return weights
 
     def build_interpolator(
         self,
@@ -167,7 +126,9 @@ class TruncatedPolynomialCDFFactory:
             )
             next_degree = degree + 1
             interpolators.append(
-                self.build_interpolator(pdf_values=self.weight * polynomial_sum)
+                self.build_interpolator(
+                    pdf_values=self.polynomial_weight * polynomial_sum
+                )
             )
 
         return tuple(interpolators)
