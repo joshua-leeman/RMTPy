@@ -11,7 +11,7 @@ type FloatFunction = Callable[
 ]
 
 
-class OrthogonalPolynomials(Protocol):
+class OrthonormalPolynomials(Protocol):
     def __call__(
         self,
         x: np.ndarray[tuple[int], np.dtype[np.floating]],
@@ -104,6 +104,10 @@ def legendre_polynomials(
         polynomials[n, :] = (
             (2 * n - 1) * x * polynomials[n - 1] - (n - 1) * polynomials[n - 2]
         ) / n
+
+    norms = np.sqrt(1.0 / (2 * np.arange(degree + 1) + 1))
+
+    polynomials /= norms[:, None]
 
     return polynomials
 
