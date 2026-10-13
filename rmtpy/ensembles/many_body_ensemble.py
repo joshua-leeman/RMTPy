@@ -5,14 +5,16 @@ from typing import ClassVar, cast, override
 
 import attrs
 import numpy as np
-import scipy.linalg.blas
-import scipy.linalg.lapack
+import scipy.linalg
 
 from ..conversion import RMT_CONVERTER, SourceDict
-from ..density import MAX_POLYNOMIAL_DEGREE, DensityModel
-from ..polynomials import FloatFunction, OrthogonalPolynomials
+from ..density import MAX_POLYNOMIAL_DEGREE, DensityModel, Support
+from ..polynomials import (
+    FloatFunction,
+    OrthonormalPolynomials,
+)
 from ..universal import (
-    connected_sff,
+    connected_bulk_sff,
     eigval_degeneracy,
     porter_thomas_distribution,
     universality_class,
@@ -114,16 +116,27 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     def latex_name(self) -> str:
         return rf"{{{super().latex_name}}}(N_\text{{m}} = {{{self.num_majoranas}}})"
 
+    @property
+    def spectral_support(self) -> Support:
+        return -self.spectral_radius, self.spectral_radius
+
     @cached_property
     def spectral_density(self) -> DensityModel:
         return DensityModel(
-            max_polynomial_degree=self.max_spectral_polynomial_degree,
-            polynomials=self.assign_spectral_polynomials(),
-            weight_function=self.assign_spectral_weight(),
             dimension=self.dimension,
-            support=(-self.spectral_radius, self.spectral_radius),
-            sample_stream=self.eigvals_stream,
+            support=self.spectral_support,
+            max_polynomial_degree=self.max_spectral_polynomial_degree,
+            orthonormal_polynomials=self.orthonormal_polynomials,
+            polynomial_weight=self.polynomial_weight,
         )
+
+    @property
+    def orthonormal_polynomials(self) -> OrthonormalPolynomials:
+        raise NotImplementedError()
+
+    @property
+    def polynomial_weight(self) -> FloatFunction:
+        raise NotImplementedError()
 
     @abstractmethod
     def generate_matrix(
@@ -190,28 +203,34 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
         return wigner_surmise(spacings, dyson_index=self.dyson_index)
 
-    def universal_connected_sff(
+    def universal_connected_bulk_sff(
         self,
         /,
         times: np.ndarray[tuple[int], np.dtype[np.floating]],
-    ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-        return connected_sff(
+        *,
+        gaussian_window_width: float | None = None,
+    ) -> np.ndarray[tuple[int, ...], np.dtype[np.floating]]:
+        return connected_bulk_sff(
             times,
             dyson_index=self.dyson_index,
             dimension=self.dimension,
+            gaussian_window_width=gaussian_window_width,
         )
 
-    def _allocate_complex_hermitian_matrix_memory(self) -> HermitianMatrix:
+    def _allocate_empty_complex_hermitian_memory_for_matrix(self) -> HermitianMatrix:
         return np.empty((self.dimension, self.dimension), self.complex_dtype, order="F")
 
-    def _allocate_empty_real_symmetric_matrix_memory(self) -> RealSymmetricMatrix:
+    def _allocate_empty_real_symmetric_memory_for_matrix(self) -> RealSymmetricMatrix:
         return np.empty((self.dimension, self.dimension), self.real_dtype, order="F")
 
-    def assign_spectral_polynomials(self) -> OrthogonalPolynomials | None:
-        return
-
-    def assign_spectral_weight(self) -> FloatFunction | None:
-        return
+    def _allocate_empty_memory_for_matrix(
+        self,
+        use_complex_dtype: bool,
+    ) -> RealSymmetricMatrix | HermitianMatrix:
+        if use_complex_dtype or self.dyson_index != 1:
+            return self._allocate_empty_complex_hermitian_memory_for_matrix()
+        else:
+            return self._allocate_empty_real_symmetric_memory_for_matrix()
 
     def _pick_linalg_dtype(self, use_complex_dtype: bool = False) -> np.dtype:
         if use_complex_dtype or self.dyson_index != 1:
@@ -221,18 +240,18 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
 
     def _pick_blas_gemm(self, *, use_complex_dtype: bool = False):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
-        return scipy.linalg.blas.get_blas_funcs("gemm", dtype=matrix_dtype)
+        return scipy.linalg.get_blas_funcs("gemm", dtype=matrix_dtype)
 
     def _pick_blas_her(self, *, use_complex_dtype: bool = False):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
         routine = "her" if np.issubdtype(matrix_dtype, np.complexfloating) else "syr"
-        return scipy.linalg.blas.get_blas_funcs(routine, dtype=matrix_dtype)
+        return scipy.linalg.get_blas_funcs(routine, dtype=matrix_dtype)
 
     def _pick_lapack_geev(self, *, use_complex_dtype: bool = False):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
-        return scipy.linalg.lapack.get_lapack_funcs("geev", dtype=matrix_dtype)
+        return scipy.linalg.get_lapack_funcs("geev", dtype=matrix_dtype)
 
     def _pick_lapack_heev(self, *, use_complex_dtype: bool = False):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
         routine = "heev" if np.issubdtype(matrix_dtype, np.complexfloating) else "syev"
-        return scipy.linalg.lapack.get_lapack_funcs(routine, dtype=matrix_dtype)
+        return scipy.linalg.get_lapack_funcs(routine, dtype=matrix_dtype)
