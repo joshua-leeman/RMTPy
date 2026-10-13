@@ -181,18 +181,18 @@ def build_conjugated_compound_coupling_matrix(
     charge_conjugation_unitary: sparse.csr_array | None = None,
 ) -> sparse.csc_array:
     num_complex_fermions = len(creation_operators)
-    num_channels = math.comb(num_complex_fermions, num_free_complex_fermions)
+    num_open_channels = math.comb(num_complex_fermions, num_free_complex_fermions)
 
-    if coupling_strengths.shape != (num_channels,):
+    if coupling_strengths.shape != (num_open_channels,):
         raise ValueError(
             "`coupling_strengths` must contain one coupling per generated "
-            + f"operator string; expected shape ({num_channels},), "
+            + f"operator string; expected shape ({num_open_channels},), "
             + f"got {coupling_strengths.shape}."
         )
-    elif dyson_index == 4 and num_channels % 2 != 0:
+    elif dyson_index == 4 and num_open_channels % 2 != 0:
         raise ValueError(
             "`dyson_index` == 4 requires an even number of open channels; "
-            + f"got {num_channels}."
+            + f"got {num_open_channels}."
         )
     elif dyson_index == 4 and not np.allclose(
         coupling_strengths[::2], coupling_strengths[1::2]
@@ -224,12 +224,12 @@ def build_conjugated_compound_coupling_matrix(
 
         pauli_1 = sparse.csr_array([[0, 1], [1, 0]])
         swap_adjacent_columns = sparse.kron(
-            sparse.eye_array(num_channels // 2, format="csr"), pauli_1
+            sparse.eye_array(num_open_channels // 2, format="csr"), pauli_1
         )
         coupling_matrix_columns_swapped = coupling_matrix.dot(swap_adjacent_columns)
         charge_block = charge_conjugation_unitary[block_slice[0], :][:, block_slice[1]]
 
-        column_signs = np.ones(num_channels)
+        column_signs = np.ones(num_open_channels)
         column_signs[1::2] = -1
         coupling_matrix = coupling_matrix.dot(sparse.diags(column_signs, format="csr"))
 
