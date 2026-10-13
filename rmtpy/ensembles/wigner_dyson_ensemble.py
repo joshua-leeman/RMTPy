@@ -1,14 +1,14 @@
 import inspect
 from abc import ABC
+from functools import partial
 from typing import ClassVar, override
 
 import attrs
-import numpy as np
 
 from ..conversion import to_key_of_registry
 from ..polynomials import (
     FloatFunction,
-    OrthogonalPolynomials,
+    OrthonormalPolynomials,
     chebyshev_polynomial_2_weight,
     chebyshev_polynomials_2,
 )
@@ -35,25 +35,12 @@ class WignerDysonEnsemble(ManyBodyEnsemble, ABC):
             WIGNER_DYSON_ENSEMBLE_NAMES_BY_INITIALISM[initialism] = cls.__name__.lower()
             WIGNER_DYSON_ENSEMBLE_INITIALISMS_BY_NAME[cls.__name__.lower()] = initialism
 
+    @property
     @override
-    def assign_spectral_polynomials(self) -> OrthogonalPolynomials:
-        def wigner_dyson_spectral_polynomials(
-            x: np.ndarray[tuple[int], np.dtype[np.floating]],
-            *,
-            degree: int,
-        ) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
-            return chebyshev_polynomials_2(x, degree=degree)
+    def orthonormal_polynomials(self) -> OrthonormalPolynomials:
+        return chebyshev_polynomials_2
 
-        return wigner_dyson_spectral_polynomials
-
+    @property
     @override
-    def assign_spectral_weight(self) -> FloatFunction:
-        def wigner_semicircle_distribution(
-            energies: np.ndarray[tuple[int], np.dtype[np.floating]],
-        ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-            return chebyshev_polynomial_2_weight(
-                energies,
-                support_radius=self.spectral_radius,
-            )
-
-        return wigner_semicircle_distribution
+    def polynomial_weight(self) -> FloatFunction:
+        return partial(chebyshev_polynomial_2_weight, support_radius=self.spectral_radius)
