@@ -41,15 +41,6 @@ def unfold_widths(
     )
 
 
-def _is_max_degree_within_limit(
-    factory: TruncatedPolynomialCDFFactory,
-    _: attrs.Attribute[tuple[int, ...]],
-    degrees: tuple[int, ...],
-) -> None:
-    if max(degrees) > factory.density.max_polynomial_degree:
-        raise ValueError("Truncated CDF degree cannot exceed DensityModel degree.")
-
-
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class TruncatedPolynomialCDFFactory:
     density: DensityModel = attrs.field(
@@ -60,10 +51,14 @@ class TruncatedPolynomialCDFFactory:
         converter=(sorted, tuple),
         validator=attrs.validators.deep_iterable(
             member_validator=(attrs.validators.instance_of(int), attrs.validators.ge(1)),
-            iterable_validator=_is_max_degree_within_limit,
+            iterable_validator=attrs.validators.instance_of(tuple),
         ),
         repr=False,
     )
+
+    def __attrs_post_init__(self) -> None:
+        if self.degrees and max(self.degrees) > self.density.max_polynomial_degree:
+            raise ValueError("Truncated CDF degree cannot exceed DensityModel degree.")
 
     @cached_property
     def input_grid(self) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
@@ -72,18 +67,21 @@ class TruncatedPolynomialCDFFactory:
             num_pts=self.density.num_lerp_pts,
         )
         array_of_inputs.flags.writeable = False
+
         return array_of_inputs
 
     @cached_property
     def polynomials(self) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
         polynomial_values = self.density.evaluate_orthonormal_polynomials(self.input_grid)
         polynomial_values.flags.writeable = False
+
         return polynomial_values
 
     @cached_property
     def polynomial_weight(self) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
         weights = self.density.polynomial_weight(self.input_grid)
         weights.flags.writeable = False
+
         return weights
 
     def build_interpolator_from_pdf(
@@ -92,7 +90,8 @@ class TruncatedPolynomialCDFFactory:
         pdf_values: np.ndarray[tuple[int], np.dtype[np.floating]],
     ) -> PchipInterpolator:
         return build_cdf_interpolator_from_pdf(
-            lambda _: pdf_values, lerp_pts=self.input_grid
+            lambda _: pdf_values,
+            lerp_pts=self.input_grid,
         )
 
     def build_interpolators_from_coeffs(
@@ -102,13 +101,11 @@ class TruncatedPolynomialCDFFactory:
     ) -> tuple[PchipInterpolator, ...]:
         if not self.degrees:
             return ()
-
         if len(coeffs) <= max(self.degrees):
             raise ValueError("Coefficient array is shorter than the requested degree.")
 
         interpolators: dict[int, PchipInterpolator] = {}
         polynomial_sum = np.zeros_like(self.input_grid, dtype=np.float64)
-
         next_degree = 0
         for degree in sorted(set(self.degrees)):
             polynomial_sum += cast(
@@ -120,7 +117,7 @@ class TruncatedPolynomialCDFFactory:
                 ),
             )
             interpolators[degree] = self.build_interpolator_from_pdf(
-                pdf_values=self.polynomial_weight * polynomial_sum
+                pdf_values=self.polynomial_weight * polynomial_sum,
             )
             next_degree = degree + 1
 
