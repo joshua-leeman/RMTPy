@@ -3,12 +3,12 @@ from typing import cast
 
 import attrs
 import numpy as np
-from scipy.integrate import cumulative_trapezoid
 from scipy.interpolate import PchipInterpolator
 
 from ..density import (
     DensityModel,
     array_of_floats,
+    build_cdf_interpolator_from_pdf,
     unfold_values_with_cdf,
     unfold_widths_with_cdf,
 )
@@ -55,19 +55,11 @@ class TruncatedPolynomialCDFFactory:
     density: DensityModel = attrs.field(
         validator=attrs.validators.instance_of(DensityModel),
     )
-    density_name: str = attrs.field(
-        default="",
-        converter=str,
-        validator=attrs.validators.min_len(1),
-    )
     degrees: tuple[int, ...] = attrs.field(
-        default=(0,),
-        converter=tuple,
+        default=(),
+        converter=(sorted, tuple),
         validator=attrs.validators.deep_iterable(
-            member_validator=(
-                attrs.validators.instance_of(int),
-                attrs.validators.ge(0),
-            ),
+            member_validator=(attrs.validators.instance_of(int), attrs.validators.ge(1)),
             iterable_validator=_is_max_degree_within_limit,
         ),
         repr=False,
@@ -94,28 +86,31 @@ class TruncatedPolynomialCDFFactory:
         weights.flags.writeable = False
         return weights
 
-    def build_interpolator(
+    def build_interpolator_from_pdf(
         self,
         *,
         pdf_values: np.ndarray[tuple[int], np.dtype[np.floating]],
     ) -> PchipInterpolator:
-        cdf_values = cumulative_trapezoid(y=pdf_values, x=self.input_grid, initial=0)
-        return PchipInterpolator(x=self.input_grid, y=cdf_values, extrapolate=True)
+        return build_cdf_interpolator_from_pdf(
+            lambda _: pdf_values, lerp_pts=self.input_grid
+        )
 
-    def interpolators_from_coeffs(
+    def build_interpolators_from_coeffs(
         self,
         coeffs: np.ndarray[tuple[int], np.dtype[np.floating]],
         /,
     ) -> tuple[PchipInterpolator, ...]:
-        coeffs = np.asarray(coeffs)
-        if self.degrees and len(coeffs) <= max(self.degrees):
+        if not self.degrees:
+            return ()
+
+        if len(coeffs) <= max(self.degrees):
             raise ValueError("Coefficient array is shorter than the requested degree.")
 
-        interpolators: list[PchipInterpolator] = []
+        interpolators: dict[int, PchipInterpolator] = {}
         polynomial_sum = np.zeros_like(self.input_grid, dtype=np.float64)
-        next_degree = 0
 
-        for degree in self.degrees:
+        next_degree = 0
+        for degree in sorted(set(self.degrees)):
             polynomial_sum += cast(
                 np.ndarray[tuple[int], np.dtype[np.floating]],
                 np.sum(
@@ -124,11 +119,9 @@ class TruncatedPolynomialCDFFactory:
                     axis=0,
                 ),
             )
-            next_degree = degree + 1
-            interpolators.append(
-                self.build_interpolator(
-                    pdf_values=self.polynomial_weight * polynomial_sum
-                )
+            interpolators[degree] = self.build_interpolator_from_pdf(
+                pdf_values=self.polynomial_weight * polynomial_sum
             )
+            next_degree = degree + 1
 
-        return tuple(interpolators)
+        return tuple(interpolators[degree] for degree in self.degrees)
