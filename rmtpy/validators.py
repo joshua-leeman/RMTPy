@@ -35,6 +35,26 @@ def to_support_pair(support: Iterable[float], /) -> tuple[float, float]:
     return (float(first), float(second))
 
 
+def validate_array(
+    array: object,
+    /,
+    *,
+    shape: tuple[int, ...],
+    dtype: type[np.generic],
+    allow_nan: bool = False,
+) -> None:
+    if (
+        not isinstance(array, np.ndarray)
+        or array.shape != shape
+        or not np.issubdtype(array.dtype, dtype)
+        or (np.any(np.isinf(array)) if allow_nan else not np.all(np.isfinite(array)))
+    ):
+        description = "finite or NaN" if allow_nan else "finite"
+        raise ValueError(
+            f"Array must be a {description} {dtype.__name__} array of shape {shape}.",
+        )
+
+
 def _validate_even_number(number: int) -> None:
     if number % 2 != 0:
         raise ValueError("`number` must be an even integer.")
