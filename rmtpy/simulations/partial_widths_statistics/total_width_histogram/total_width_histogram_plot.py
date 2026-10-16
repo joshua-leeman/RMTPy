@@ -7,43 +7,32 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import NullFormatter
 
-from ....compounds import CompoundEnsemble
-from ....density import compute_bin_centers
-from ...base_data import Data
-from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot, PlotAxes, PlotLegend
+from ....grids import compute_bin_centers
+from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
+from ...plot_axes import PlotAxes
+from ...plot_legend import PlotLegend
 from .total_width_histogram_data import TotalWidthHistogram
 
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
 class TotalWidthHistogramAxes(PlotAxes):
-    xticks: tuple[float, ...] = tuple(range(-1, 2))  # log scale base 10
+    xticks: tuple[float, ...] = tuple(range(-1, 2))
     xticks_minor: tuple[float, ...] = ()
     xlabel: str = r"$\log_{10} Y$"
-    xtick_labels: tuple[str, ...] = (
-        r"$-1.0$",
-        r"$0.0$",
-        r"$+1.0$",
-    )
+    xtick_labels: tuple[str, ...] = ("$-1.0$", "$0.0$", "$+1.0$")
 
-    yticks: tuple[float, ...] = tuple(range(-3, 2))  # log scale base 10
+    yticks: tuple[float, ...] = tuple(range(-3, 2))
     yticks_minor: tuple[float, ...] = ()
     ylabel: str = r"$\log_{10} P(Y)$"
-    ytick_labels: tuple[str, ...] = (
-        r"$-3.0$",
-        r"$-2.0$",
-        r"$-1.0$",
-        r"$0.0$",
-        r"$+1.0$",
-    )
+    ytick_labels: tuple[str, ...] = ("$-3.0$", "$-2.0$", "$-1.0$", "$0.0$", "$+1.0$")
 
 
-@dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
-class TotalWidthHistogramPlot(Plot):
-    data: Data
+@dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
+class TotalWidthHistogramPlot(Plot[TotalWidthHistogram]):
     axes: PlotAxes = dataclasses.field(default_factory=TotalWidthHistogramAxes)
 
-    xlim: tuple[float, float] = (-1.2, 1.2)  # log scale base 10
-    ylim: tuple[float, float] = (-3.2, 1.2)  # log scale base 10
+    xlim: tuple[float, float] = (-1.2, 1.2)
+    ylim: tuple[float, float] = (-3.2, 1.2)
 
     histogram_zorder: int = 1
     histogram_alpha: float = 0.5
@@ -56,35 +45,29 @@ class TotalWidthHistogramPlot(Plot):
     porter_thomas_color: str = "Black"
     porter_thomas_legend: str = "Porter-Thomas"
 
-    legend_labels: tuple[str, str] = (histogram_legend, porter_thomas_legend)
-    legend_handles: tuple[Patch, Line2D] = (
-        Patch(color=histogram_color, alpha=histogram_alpha),
-        Line2D(
-            [0],
-            [0],
-            color=porter_thomas_color,
-            alpha=porter_thomas_alpha,
-            linewidth=porter_thomas_width,
-        ),
-    )
-
     def set_derived_attributes(self) -> None:
         if self._derived_attributes_are_set:
             return
 
-        width_index = cast(list[int], self.data.metadata["index"])
-        state_index = width_index[0]
-
-        self.axes.xlabel = rf"$\log_{{10}} Y_{{{state_index}}}$"
-        self.axes.ylabel = rf"$\log_{{10}} P(Y_{{{state_index}}})$"
-
-        self.compound: CompoundEnsemble = self.store_manifest_arg(
-            "compound", CompoundEnsemble
+        legend_labels = (self.histogram_legend, self.porter_thomas_legend)
+        legend_handles = (
+            Patch(color=self.histogram_color, alpha=self.histogram_alpha),
+            Line2D(
+                [0],
+                [0],
+                color=self.porter_thomas_color,
+                alpha=self.porter_thomas_alpha,
+                linewidth=self.porter_thomas_width,
+            ),
         )
 
+        state_index = self.data.state_index
+        self.axes.xlabel = f"$\\log_{{10}} Y_{{{state_index}}}$"
+        self.axes.ylabel = f"$\\log_{{10}} P(Y_{{{state_index}}})$"
+
         self.legend: PlotLegend = PlotLegend(
-            handles=self.legend_handles,
-            labels=self.legend_labels,
+            handles=legend_handles,
+            labels=legend_labels,
             loc="upper right",
             bbox=(0.97, 0.95),
         )
@@ -92,14 +75,11 @@ class TotalWidthHistogramPlot(Plot):
         self.axes.title = (
             "Total Width PDF: "
             + self.compound.ensemble.to_latex
-            + rf", $N_\text{{f}} = {{{self.compound.num_free_complex_fermions}}}$"
-            + rf", $\mu = {{{state_index}}}$"
+            + f", $N_\\text{{f}} = {{{self.compound.num_free_complex_fermions}}}$"
+            + f", $\\mu = {{{state_index}}}$"
         )
 
-        self.scale_limits_and_ticks(
-            x=lambda value: 10**value,
-            y=lambda value: 10**value,
-        )
+        self.scale_limits_and_ticks(x=lambda value: 10**value, y=lambda value: 10**value)
 
         self._derived_attributes_are_set: bool = True
 
@@ -107,17 +87,12 @@ class TotalWidthHistogramPlot(Plot):
     def plot(self, path: str | Path) -> None:
         self.set_derived_attributes()
 
-        if not isinstance(self.data, TotalWidthHistogram):
-            raise ValueError("Data must be a `TotalWidthHistogram` instance")
-
         self.build_figure()
 
         set_xscale = cast(Callable[..., object], self.ax.set_xscale)
         _ = set_xscale("log", base=10)
-
         set_yscale = cast(Callable[..., object], self.ax.set_yscale)
         _ = set_yscale("log", base=10)
-
         _ = self.ax.xaxis.set_minor_formatter(NullFormatter())
         _ = self.ax.yaxis.set_minor_formatter(NullFormatter())
 
@@ -130,17 +105,17 @@ class TotalWidthHistogramPlot(Plot):
         widths = compute_bin_centers(self.data.bins)
         porter_thomas_pdf = self.compound.ensemble.porter_thomas_distribution(
             widths,
-            num_channels=self.compound.num_channels,
+            num_open_channels=self.compound.num_open_channels,
         )
 
-        plot = cast(Callable[..., object], self.ax.plot)
-        _ = plot(
+        self.draw_curve(
             widths,
             porter_thomas_pdf,
             color=self.porter_thomas_color,
             alpha=self.porter_thomas_alpha,
-            linewidth=self.porter_thomas_width,
+            width=self.porter_thomas_width,
             zorder=self.porter_thomas_zorder,
+            label=self.porter_thomas_legend,
         )
 
         self.finish_plot(path=path)
