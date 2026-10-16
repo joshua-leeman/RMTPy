@@ -7,19 +7,9 @@ from typing import ClassVar, SupportsIndex, cast, get_args, get_type_hints, over
 import attrs
 import numpy as np
 
-from ..conversion import (
-    AttrsFields,
-    FunctionalStringEnum,
-    import_rmtpy_object,
-    numpy_savez_serializer,
-)
-
-
-class UnfoldingTypes(FunctionalStringEnum):
-    RAW = "raw"
-    WEIGHT = "weight"
-    VARIATE = "variate"
-
+from ..conversion import AttrsFields
+from ..serialization import import_rmtpy_object, numpy_savez_serializer
+from .enums import UnfoldingTypes
 
 MODULE_KEY: str = "__module__"
 
