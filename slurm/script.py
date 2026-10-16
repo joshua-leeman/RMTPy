@@ -6,24 +6,15 @@ from .cluster import SlurmConfig
 from .configuration import ScientificSpec
 
 
-def _shell_path(path: str | Path, /) -> str:
-    value = str(path)
-    if "\n" in value or "\r" in value or "\0" in value:
-        raise ValueError("Paths may not contain newlines or NUL characters.")
-    return shlex.quote(value)
-
-
 def render_job_script(
     spec: ScientificSpec,
     config: SlurmConfig,
     /,
 ) -> str:
-    log_root = config.log_directory.as_posix().rstrip("/")
-    if not log_root:
-        raise ValueError("Log directory cannot be empty.")
-    if any(character.isspace() for character in log_root):
-        raise ValueError("Slurm log directory may not contain whitespace.")
+    if spec.tasks != config.tasks:
+        raise ValueError("Scientific and Slurm task counts must match.")
 
+    log_root = config.log_directory.as_posix().rstrip("/")
     directives: list[str] = [
         f"#SBATCH --job-name={config.job_name}",
         f"#SBATCH --nodes={config.nodes}",
@@ -33,12 +24,13 @@ def render_job_script(
         f"#SBATCH --cpus-per-task={config.cpus_per_task}",
         f"#SBATCH --time={config.wall_time}",
     ]
-    if config.partition is not None:
-        directives.append(f"#SBATCH --partition={config.partition}")
-    if config.memory is not None:
-        directives.append(f"#SBATCH --mem={config.memory}")
-    if config.mail_type is not None:
-        directives.append(f"#SBATCH --mail-type={config.mail_type}")
+    for option, value in (
+        ("partition", config.partition),
+        ("mem", config.memory),
+        ("mail-type", config.mail_type),
+    ):
+        if value is not None:
+            directives.append(f"#SBATCH --{option}={value}")
     directives.extend(
         (
             f"#SBATCH --output={log_root}/%x_%j.out",
@@ -61,7 +53,7 @@ def render_job_script(
     if config.use_numactl:
         assert config.numa_policy is not None
         worker_prefix.extend(("numactl", f"--preferred-many={config.numa_policy}"))
-    worker_command = " ".join(worker_prefix)
+    worker_command = shlex.join(worker_prefix)
 
     lines = [
         "#!/bin/bash",
@@ -82,18 +74,12 @@ def render_job_script(
         *(("",) if environment_lines else ()),
         'cd "$SLURM_SUBMIT_DIR"',
         "",
-        f"work_root={_shell_path(work_root)}",
+        f"work_root={shlex.quote(str(work_root))}",
         'work_dir="${work_root}/${SLURM_JOB_ID}"',
         "",
         "python -m slurm.runtime prepare \\",
         '  --work-dir "$work_dir" \\',
         f"  --spec-json {spec_argument}",
-        "",
-        f"{worker_command} python -m slurm.runtime calibrate \\",
-        '  --work-dir "$work_dir"',
-        "",
-        "python -m slurm.runtime finish-calibration \\",
-        '  --work-dir "$work_dir"',
         "",
         f"{worker_command} python -m slurm.runtime worker \\",
         '  --work-dir "$work_dir"',

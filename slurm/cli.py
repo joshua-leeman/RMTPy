@@ -1,7 +1,6 @@
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
 
 from .cluster import (
     GENERIC_PROFILE,
@@ -9,11 +8,7 @@ from .cluster import (
     ClusterProfile,
     load_selected_profile,
 )
-from .configuration import (
-    build_scientific_spec,
-    infer_job_name,
-    parse_mapping,
-)
+from .configuration import ScientificSpec, infer_job_name, parse_mapping
 from .script import render_job_script, write_job_script
 
 
@@ -47,12 +42,6 @@ class SlurmArguments(argparse.Namespace):
     clear_cpu_bind: bool = False
     numactl: bool | None = None
     numa_policy: str | None = None
-
-
-def _profile_selector() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(add_help=False)
-    _ = parser.add_argument("--profile-file", type=Path)
-    return parser
 
 
 def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.ArgumentParser:
@@ -177,14 +166,14 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
         help="Run workers through numactl using --numa-policy.",
     )
     _ = environment.add_argument("--numa-policy")
+
     return parser
 
 
 def generate_from_arguments(
-    arguments: argparse.Namespace,
+    arguments: SlurmArguments,
     profile: ClusterProfile = GENERIC_PROFILE,
 ) -> Path:
-    arguments = cast(SlurmArguments, arguments)
     ensemble_mapping = parse_mapping(arguments.ensemble, label="Ensemble input")
     compound_mapping = (
         None
@@ -218,7 +207,7 @@ def generate_from_arguments(
         use_numactl=arguments.numactl,
         numa_policy=arguments.numa_policy,
     )
-    scientific = build_scientific_spec(
+    scientific = ScientificSpec.create(
         simulation=arguments.simulation,
         ensemble=ensemble_mapping,
         compound=compound_mapping,
@@ -240,9 +229,9 @@ def generate_from_arguments(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    selector = _profile_selector()
-    selected, _ = selector.parse_known_args(argv)
-    selected = cast(SlurmArguments, selected)
+    selector = argparse.ArgumentParser(add_help=False)
+    _ = selector.add_argument("--profile-file", type=Path)
+    selected, _ = selector.parse_known_args(argv, namespace=SlurmArguments())
     try:
         profile = load_selected_profile(selected.profile_file)
     except (OSError, TypeError, ValueError) as exc:
@@ -252,7 +241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser.parse_args(argv, namespace=SlurmArguments())
     try:
         destination = generate_from_arguments(arguments, profile)
-    except (KeyError, TypeError, ValueError, FileExistsError) as exc:
+    except (KeyError, TypeError, ValueError, OSError) as exc:
         parser.error(str(exc))
 
     print(destination)

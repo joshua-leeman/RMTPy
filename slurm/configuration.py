@@ -4,28 +4,19 @@ import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from functools import cached_property
 from pathlib import Path
 from typing import cast
 
 import attrs
 import numpy as np
 
-from rmtpy.compounds import (
-    CompoundEnsemble,
-    PoissonCompoundEnsemble,
-    SYKCompoundEnsemble,
-)
-from rmtpy.conversion import SourceDict, json_value, source_dict, unwrap_json_value
-from rmtpy.ensembles import (
-    GOE,
-    GSE,
-    GUE,
-    SYK,
-    BdGC,
-    BdGD,
-    ManyBodyEnsemble,
-    Poisson,
-)
+from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
+from rmtpy.compounds.base_compound import COMPOUND_REGISTRY
+from rmtpy.conversion import AttrsFields, SourceDict, canonicalize_source_dict
+from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, ManyBodyEnsemble, Poisson
+from rmtpy.ensembles.base_ensemble import ENSEMBLE_REGISTRY
+from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
     PartialWidthsStatisticsSimulation,
     ResonanceStatisticsSimulation,
@@ -34,12 +25,12 @@ from rmtpy.simulations import (
     TimeDelayStatisticsSimulation,
     TransmissionCoefficientsSimulation,
 )
+from rmtpy.simulations.base_simulation import SimulationManifest, replace_nested_seeds
+from rmtpy.simulations.enums import ExecutionState
+
+from .validation import reject_unknown_keys, validate_mapping, validate_positive_integer
 
 type MasterSeed = int | list[int]
-
-
-def normalize_name(value: str, /) -> str:
-    return re.sub(r"[\s_-]+", "", value).lower()
 
 
 ENSEMBLE_TYPES: dict[str, type[ManyBodyEnsemble]] = {
@@ -77,13 +68,15 @@ SIMULATION_TYPES: dict[str, type[Simulation]] = {
     "transmissioncoefficients": TransmissionCoefficientsSimulation,
 }
 
-SIMULATION_NAMES_BY_CLASS: dict[type[Simulation], str] = {
-    simulation_cls: name for name, simulation_cls in SIMULATION_TYPES.items()
-}
-
 SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
-    "spectralstatistics": (set(), set()),
-    "resonancestatistics": (set(), set()),
+    "spectralstatistics": (
+        {"gaussian_window_width_fraction"},
+        set(),
+    ),
+    "resonancestatistics": (
+        {"gaussian_window_width_fraction"},
+        set(),
+    ),
     "partialwidthsstatistics": ({"width_indices"}, {"width_indices"}),
     "timedelaystatistics": (
         {"energies", "spectral_statistics_directory"},
@@ -91,6 +84,12 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
     ),
     "transmissioncoefficients": ({"channel_indices"}, {"channel_indices"}),
 }
+
+
+def normalize_name(value: str, /) -> str:
+    if not isinstance(cast(object, value), str):
+        raise TypeError("Names must be strings.")
+    return re.sub(r"[\s_-]+", "", value).lower()
 
 
 def parse_mapping(value: str | None, /, *, label: str) -> dict[str, object]:
@@ -107,12 +106,7 @@ def parse_mapping(value: str | None, /, *, label: str) -> dict[str, object]:
                 f"{label} must be a JSON or Python-literal mapping."
             ) from exc
 
-    if not isinstance(decoded, dict) or not all(
-        isinstance(key, str) for key in cast(dict[object, object], decoded)
-    ):
-        raise TypeError(f"{label} must be a mapping with string keys.")
-
-    return cast(dict[str, object], decoded)
+    return validate_mapping(decoded, label=label)
 
 
 def _pop_name(mapping: dict[str, object], /, *, label: str) -> str | None:
@@ -125,6 +119,7 @@ def _pop_name(mapping: dict[str, object], /, *, label: str) -> str | None:
     value = mapping.pop(names[0])
     if not isinstance(value, str) or value.strip() == "":
         raise TypeError(f"{label} name must be a nonempty string.")
+
     return value
 
 
@@ -144,8 +139,6 @@ def _rename_aliases(
 
 
 def _normalize_master_seed(seed: object) -> MasterSeed:
-    if seed is None:
-        seed = secrets.randbits(128)
     if isinstance(seed, bool):
         raise TypeError("Distributed simulation seed cannot be boolean.")
     if isinstance(seed, int):
@@ -167,7 +160,8 @@ def _normalize_master_seed(seed: object) -> MasterSeed:
 
 def _build_ensemble(
     mapping: Mapping[str, object],
-) -> tuple[ManyBodyEnsemble, MasterSeed]:
+    /,
+) -> ManyBodyEnsemble:
     arguments = dict(mapping)
     ensemble_name = _pop_name(arguments, label="Ensemble")
     if ensemble_name is None:
@@ -182,7 +176,8 @@ def _build_ensemble(
             "parity": "is_even_parity",
         },
     )
-    master_seed = _normalize_master_seed(arguments.get("seed"))
+    seed = arguments.get("seed")
+    master_seed = _normalize_master_seed(secrets.randbits(128) if seed is None else seed)
     arguments["seed"] = master_seed
 
     try:
@@ -199,19 +194,12 @@ def _build_ensemble(
     except TypeError as exc:
         raise TypeError(f"Invalid parameters for {ensemble_cls.__name__}: {exc}") from exc
 
-    return ensemble, master_seed
-
-
-def _infer_compound_type(ensemble: ManyBodyEnsemble) -> type[CompoundEnsemble]:
-    if isinstance(ensemble, SYK):
-        return SYKCompoundEnsemble
-    if isinstance(ensemble, Poisson):
-        return PoissonCompoundEnsemble
-    return CompoundEnsemble
+    return ensemble
 
 
 def _build_compound(
     mapping: Mapping[str, object],
+    /,
     *,
     ensemble: ManyBodyEnsemble,
 ) -> CompoundEnsemble:
@@ -228,7 +216,12 @@ def _build_compound(
         raise ValueError("Pass the ensemble through `--ensemble`, not `--compound`.")
 
     if compound_name is None:
-        compound_cls = _infer_compound_type(ensemble)
+        if isinstance(ensemble, SYK):
+            compound_cls = SYKCompoundEnsemble
+        elif isinstance(ensemble, Poisson):
+            compound_cls = PoissonCompoundEnsemble
+        else:
+            compound_cls = CompoundEnsemble
     else:
         try:
             compound_cls = COMPOUND_TYPES[normalize_name(compound_name)]
@@ -240,234 +233,19 @@ def _build_compound(
 
     try:
         compound_factory = cast(Callable[..., CompoundEnsemble], compound_cls)
-        return compound_factory(ensemble=ensemble, **arguments)
+        compound = compound_factory(ensemble=ensemble, **arguments)
     except TypeError as exc:
         raise TypeError(f"Invalid parameters for {compound_cls.__name__}: {exc}") from exc
 
-
-@attrs.frozen(kw_only=True, eq=True, weakref_slot=False)
-class ScientificSpec:
-    simulation: str = attrs.field(converter=normalize_name)
-    ensemble: SourceDict = attrs.field(converter=deepcopy)
-    compound: SourceDict | None = attrs.field(
-        default=None,
-        converter=attrs.converters.optional(deepcopy),
-    )
-    simulation_arguments: dict[str, object] = attrs.field(
-        factory=dict,
-        converter=deepcopy,
-    )
-    plot_arguments: dict[str, object] = attrs.field(
-        factory=dict,
-        converter=deepcopy,
-    )
-    realizs_per_task: int = attrs.field(
-        converter=int,
-        validator=attrs.validators.gt(0),
-    )
-    tasks: int = attrs.field(
-        converter=int,
-        validator=attrs.validators.gt(0),
-    )
-    directory: str = attrs.field(default="outputs", converter=str)
-    plot: bool = attrs.field(default=True, converter=bool)
-    master_seed: MasterSeed = attrs.field()
-
-    @property
-    def total_realizs(self) -> int:
-        return self.realizs_per_task * self.tasks
-
-    def to_dict(self) -> dict[str, object]:
-        return cast(dict[str, object], attrs.asdict(self))
-
-    def to_json(self) -> str:
-        return json.dumps(
-            self.to_dict(),
-            allow_nan=False,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, object], /) -> ScientificSpec:
-        return cls(
-            simulation=cast(str, value["simulation"]),
-            ensemble=cast(SourceDict, value["ensemble"]),
-            compound=cast(SourceDict | None, value.get("compound")),
-            simulation_arguments=cast(
-                dict[str, object], value.get("simulation_arguments", {})
-            ),
-            plot_arguments=cast(dict[str, object], value.get("plot_arguments", {})),
-            realizs_per_task=cast(int, value["realizs_per_task"]),
-            tasks=cast(int, value["tasks"]),
-            directory=cast(str, value.get("directory", "outputs")),
-            plot=cast(bool, value.get("plot", True)),
-            master_seed=cast(MasterSeed, value["master_seed"]),
-        )
-
-    @classmethod
-    def from_json(cls, value: str, /) -> ScientificSpec:
-        decoded = cast(object, json.loads(value))
-        if not isinstance(decoded, dict):
-            raise TypeError("Scientific specification must be a JSON object.")
-        return cls.from_dict(cast(dict[str, object], decoded))
-
-
-def build_scientific_spec(
-    *,
-    simulation: str,
-    ensemble: Mapping[str, object],
-    compound: Mapping[str, object] | None,
-    simulation_arguments: Mapping[str, object],
-    realizs_per_task: int,
-    tasks: int,
-    directory: str | Path,
-    plot: bool,
-) -> ScientificSpec:
-    simulation_name = normalize_name(simulation)
-    try:
-        simulation_cls = SIMULATION_TYPES[simulation_name]
-    except KeyError as exc:
-        choices = ", ".join(
-            (
-                "spectral-statistics",
-                "resonance-statistics",
-                "partial-widths-statistics",
-                "time-delay-statistics",
-                "transmission-coefficients",
-            )
-        )
+    if isinstance(compound, SYKCompoundEnsemble) and (
+        compound.ensemble.is_even_parity != (compound.num_free_complex_fermions % 2 == 0)
+    ):
         raise ValueError(
-            f"Unknown simulation {simulation!r}; choose one of {choices}."
-        ) from exc
-
-    arguments = dict(simulation_arguments)
-    allowed, required = SIMULATION_ARGUMENTS[simulation_name]
-    unknown = set(arguments) - allowed
-    missing = required - set(arguments)
-    if unknown or missing:
-        raise ValueError(
-            f"Invalid arguments for {simulation_cls.__name__}: "
-            + f"missing={tuple(sorted(missing))}, extra={tuple(sorted(unknown))}."
+            "SYK parity and `num_free_complex_fermions` must agree: "
+            + "use an even `Nf` for even parity or an odd `Nf` for odd parity."
         )
 
-    plot_arguments: dict[str, object] = {}
-    if "spectral_statistics_directory" in arguments:
-        plot_arguments["spectral_statistics_directory"] = arguments.pop(
-            "spectral_statistics_directory"
-        )
-
-    ensemble_instance, master_seed = _build_ensemble(ensemble)
-    compound_instance: CompoundEnsemble | None = None
-    if simulation_cls is SpectralStatisticsSimulation:
-        if compound:
-            raise ValueError("Spectral statistics does not accept a compound input.")
-    else:
-        compound_instance = _build_compound(compound or {}, ensemble=ensemble_instance)
-
-    spec = ScientificSpec(
-        simulation=simulation_name,
-        ensemble=source_dict(ensemble_instance),
-        compound=(None if compound_instance is None else source_dict(compound_instance)),
-        simulation_arguments=cast(dict[str, object], json_value(arguments)),
-        plot_arguments=cast(dict[str, object], json_value(plot_arguments)),
-        realizs_per_task=realizs_per_task,
-        tasks=tasks,
-        directory=str(directory),
-        plot=plot,
-        master_seed=master_seed,
-    )
-
-    _ = instantiate_simulation(spec, realizs=spec.total_realizs)
-    return spec
-
-
-def child_seed(
-    spec: ScientificSpec, /, *, phase: int, rank: int
-) -> np.random.SeedSequence:
-    return np.random.SeedSequence(spec.master_seed, spawn_key=(phase, rank))
-
-
-def _source_with_seed(
-    source: SourceDict,
-    seed: MasterSeed | np.random.SeedSequence,
-    /,
-) -> SourceDict:
-    seeded_source = deepcopy(source)
-    parameters = cast(dict[str, object], seeded_source["parameters"])
-    parameters["seed"] = json_value(seed)
-    return seeded_source
-
-
-def _install_calibration(
-    simulation: Simulation,
-    coefficients: np.ndarray[tuple[int], np.dtype[np.floating]] | None,
-) -> None:
-    if coefficients is None:
-        return
-
-    if isinstance(simulation, SpectralStatisticsSimulation):
-        density = simulation.ensemble.spectral_density
-    elif isinstance(simulation, ResonanceStatisticsSimulation):
-        density = simulation.compound.resonance_density
-    elif isinstance(simulation, TimeDelayStatisticsSimulation):
-        density = simulation.compound.ensemble.spectral_density
-    else:
-        return
-
-    coefficients = np.asarray(
-        coefficients, dtype=np.dtype(simulation.manifest.dtype["real"])
-    )
-    expected_shape = (density.max_polynomial_degree + 1,)
-    if coefficients.shape != expected_shape or not np.all(np.isfinite(coefficients)):
-        raise ValueError(
-            f"Calibration coefficients must have shape {expected_shape} and be finite."
-        )
-    object.__setattr__(density, "average_coeffs", coefficients)
-
-
-def instantiate_simulation(
-    spec: ScientificSpec,
-    /,
-    *,
-    realizs: int | None = None,
-    seed: MasterSeed | np.random.SeedSequence | None = None,
-    calibration: np.ndarray[tuple[int], np.dtype[np.floating]] | None = None,
-) -> Simulation:
-    ensemble_source = spec.ensemble
-    if seed is not None:
-        ensemble_source = _source_with_seed(ensemble_source, seed)
-    structured_ensemble_source = unwrap_json_value(ensemble_source)
-    if not isinstance(structured_ensemble_source, dict):
-        raise TypeError("Ensemble source is malformed.")
-    ensemble = ManyBodyEnsemble.create(cast(SourceDict, structured_ensemble_source))
-
-    simulation_cls = SIMULATION_TYPES[spec.simulation]
-    arguments = cast(
-        dict[str, object], unwrap_json_value(deepcopy(spec.simulation_arguments))
-    )
-    arguments["realizs"] = spec.total_realizs if realizs is None else realizs
-
-    if simulation_cls is SpectralStatisticsSimulation:
-        arguments["ensemble"] = ensemble
-    else:
-        if spec.compound is None:
-            raise ValueError(f"{simulation_cls.__name__} requires a compound input.")
-        compound_source = deepcopy(spec.compound)
-        compound_parameters = cast(dict[str, object], compound_source["parameters"])
-        compound_parameters["ensemble"] = source_dict(ensemble)
-        structured_compound_source = unwrap_json_value(compound_source)
-        if not isinstance(structured_compound_source, dict):
-            raise TypeError("Compound source is malformed.")
-        arguments["compound"] = CompoundEnsemble.create(
-            cast(SourceDict, structured_compound_source)
-        )
-
-    simulation_factory = cast(Callable[..., Simulation], simulation_cls)
-    simulation = simulation_factory(**arguments)
-    _install_calibration(simulation, calibration)
-    return simulation
+    return compound
 
 
 def infer_job_name(ensemble: Mapping[str, object], /) -> str:
@@ -481,3 +259,219 @@ def infer_job_name(ensemble: Mapping[str, object], /) -> str:
     if num_majoranas is not None:
         return f"{normalized}_{num_majoranas}"
     return normalized or "rmtpy"
+
+
+@attrs.frozen(kw_only=True, eq=True, weakref_slot=False)
+class ScientificSpec:
+    manifest: SimulationManifest = attrs.field(
+        converter=deepcopy,
+        validator=attrs.validators.instance_of(SimulationManifest),
+        repr=False,
+    )
+    realizs_per_task: int
+    tasks: int
+    directory: str = attrs.field(
+        default="outputs",
+        validator=(attrs.validators.instance_of(str), attrs.validators.min_len(1)),
+    )
+    plot: bool = attrs.field(default=True, validator=attrs.validators.instance_of(bool))
+    plot_arguments: dict[str, object] = attrs.field(factory=dict, converter=deepcopy)
+
+    def __attrs_post_init__(self) -> None:
+        validate_positive_integer(self.realizs_per_task, label="realizs_per_task")
+        validate_positive_integer(self.tasks, label="tasks")
+        if any(character in self.directory for character in ("\n", "\r", "\0")):
+            raise ValueError("Output paths may not contain newlines or NUL characters.")
+        if set(self.manifest.configuration) != {"module", "type", "parameters"}:
+            raise ValueError(
+                "Simulation configuration fields do not match the required structure."
+            )
+        if self.manifest.execution != {"execution_state": ExecutionState.NEW}:
+            raise ValueError("The scientific specification requires a fresh manifest.")
+
+        simulation_type = self.manifest.simulation_class
+        if simulation_type not in SIMULATION_TYPES.values():
+            raise ValueError(
+                "The scientific specification uses an unsupported simulation."
+            )
+        parameters = cast(dict[str, object], self.manifest.configuration["parameters"])
+        allowed = {
+            field.name
+            for field in cast(AttrsFields, attrs.fields(simulation_type))
+            if field.init
+        }
+        reject_unknown_keys(parameters, allowed, label="simulation parameter")
+        if set(parameters) != allowed:
+            raise ValueError(
+                "The scientific specification is missing simulation parameters."
+            )
+        validate_positive_integer(parameters["realizs"], label="realizs")
+        if parameters["realizs"] != self.total_realizs:
+            raise ValueError("Manifest realization count must match the task layout.")
+
+        if simulation_type is SpectralStatisticsSimulation:
+            ensemble = validate_mapping(parameters["ensemble"], label="Ensemble")
+        else:
+            compound = cast(
+                SourceDict, validate_mapping(parameters["compound"], label="Compound")
+            )
+            compound = canonicalize_source_dict(compound, registry=COMPOUND_REGISTRY)
+            compound_parameters = cast(dict[str, object], compound["parameters"])
+            ensemble = validate_mapping(compound_parameters["ensemble"], label="Ensemble")
+        ensemble = canonicalize_source_dict(
+            cast(SourceDict, ensemble), registry=ENSEMBLE_REGISTRY
+        )
+        ensemble_parameters = cast(dict[str, object], ensemble["parameters"])
+        if ensemble_parameters["seed"] != self.master_seed:
+            raise ValueError("Ensemble and manifest master seeds must match.")
+        dtype = unwrap_json_value(ensemble_parameters["dtype"])
+        if not isinstance(dtype, np.dtype):
+            raise TypeError("Ensemble dtype must be an encoded NumPy dtype.")
+        expected_dtype = {
+            "real": np.dtype(dtype.char.lower()).name,
+            "complex": np.dtype(dtype.char.upper()).name,
+        }
+        if self.manifest.dtype != expected_dtype:
+            raise ValueError("Ensemble and manifest dtypes must match.")
+
+        arguments = validate_mapping(self.plot_arguments, label="Plot arguments")
+        allowed_plot: set[str] = (
+            {"spectral_statistics_directory"}
+            if simulation_type is TimeDelayStatisticsSimulation
+            else set()
+        )
+        reject_unknown_keys(arguments, allowed_plot, label="plot argument")
+        directory = arguments.get("spectral_statistics_directory")
+        if directory is not None and (not isinstance(directory, str) or not directory):
+            raise TypeError("Spectral statistics directory must be a nonempty string.")
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        simulation: str,
+        ensemble: Mapping[str, object],
+        compound: Mapping[str, object] | None = None,
+        simulation_arguments: Mapping[str, object],
+        realizs_per_task: int,
+        tasks: int,
+        directory: str | Path = "outputs",
+        plot: bool = True,
+    ) -> ScientificSpec:
+        simulation_name = normalize_name(simulation)
+        try:
+            simulation_type = SIMULATION_TYPES[simulation_name]
+        except KeyError as exc:
+            raise ValueError(f"Unknown simulation {simulation!r}.") from exc
+
+        arguments = dict(simulation_arguments)
+        allowed, required = SIMULATION_ARGUMENTS[simulation_name]
+        reject_unknown_keys(arguments, allowed, label="simulation argument")
+        missing = required - set(arguments)
+        if missing:
+            raise ValueError(f"Missing simulation arguments: `{tuple(sorted(missing))}`.")
+        validate_positive_integer(realizs_per_task, label="realizs_per_task")
+        validate_positive_integer(tasks, label="tasks")
+        if not isinstance(cast(object, directory), str | Path):
+            raise TypeError("`directory` must be a string or Path.")
+
+        plot_arguments: dict[str, object] = {}
+        if "spectral_statistics_directory" in arguments:
+            plot_arguments["spectral_statistics_directory"] = arguments.pop(
+                "spectral_statistics_directory"
+            )
+        ensemble_instance = _build_ensemble(ensemble)
+        if simulation_type is SpectralStatisticsSimulation:
+            if compound:
+                raise ValueError("Spectral statistics does not accept a compound input.")
+            arguments["ensemble"] = ensemble_instance
+        else:
+            arguments["compound"] = _build_compound(
+                compound or {}, ensemble=ensemble_instance
+            )
+        instance = cast(Callable[..., Simulation], simulation_type)(
+            realizs=realizs_per_task * tasks, **arguments
+        )
+
+        return cls(
+            manifest=instance.manifest,
+            realizs_per_task=realizs_per_task,
+            tasks=tasks,
+            directory=str(directory),
+            plot=plot,
+            plot_arguments=cast(dict[str, object], json_value(plot_arguments)),
+        )
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object], /) -> ScientificSpec:
+        fields = set(attrs.fields_dict(cls))
+        reject_unknown_keys(value, fields, label="scientific specification")
+        if set(value) != fields:
+            raise ValueError("The scientific specification is missing fields.")
+        arguments = dict(value)
+        manifest = validate_mapping(arguments["manifest"], label="Simulation manifest")
+        if set(manifest) != set(attrs.fields_dict(SimulationManifest)):
+            raise ValueError("Manifest fields do not match the required structure.")
+        arguments["manifest"] = cast(
+            Callable[..., SimulationManifest], SimulationManifest
+        )(**manifest)
+
+        return cast(Callable[..., ScientificSpec], cls)(**arguments)
+
+    @classmethod
+    def from_json(cls, value: str, /) -> ScientificSpec:
+        decoded = cast(object, json.loads(value))
+        return cls.from_dict(validate_mapping(decoded, label="Scientific specification"))
+
+    @cached_property
+    def master_seed(self) -> MasterSeed:
+        return _normalize_master_seed(self.manifest.rng.get("seed"))
+
+    @property
+    def total_realizs(self) -> int:
+        return self.realizs_per_task * self.tasks
+
+    def child_seed(self, rank: int, /) -> np.random.SeedSequence:
+        if (
+            isinstance(rank, bool)
+            or not isinstance(cast(object, rank), int)
+            or not 0 <= rank < self.tasks
+        ):
+            raise ValueError(f"Rank must be an integer in `[0, {self.tasks})`.")
+        return np.random.SeedSequence(self.master_seed, spawn_key=(rank,))
+
+    def configuration_for_rank(self, rank: int, /) -> SourceDict:
+        configuration = deepcopy(self.manifest.configuration)
+        parameters = cast(dict[str, object], configuration["parameters"])
+        parameters["realizs"] = self.realizs_per_task
+        configuration["parameters"] = cast(
+            dict[str, object],
+            replace_nested_seeds(
+                parameters, replacement=json_value(self.child_seed(rank))
+            ),
+        )
+
+        return configuration
+
+    def create_simulation(self, *, rank: int | None = None) -> Simulation:
+        if rank is None:
+            return self.manifest.create_simulation()
+
+        manifest = SimulationManifest(
+            configuration=self.configuration_for_rank(rank),
+            rng=self.manifest.rng,
+            dtype=self.manifest.dtype,
+        )
+        return manifest.create_simulation()
+
+    def to_dict(self) -> dict[str, object]:
+        return cast(dict[str, object], attrs.asdict(self))
+
+    def to_json(self) -> str:
+        return json.dumps(
+            self.to_dict(),
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
