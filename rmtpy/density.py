@@ -7,11 +7,14 @@ from scipy.integrate import cumulative_trapezoid
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
 
+from .grids import (
+    Support,
+    array_of_floats,
+    compute_bin_centers,
+    is_support,
+    to_support_pair,
+)
 from .polynomials import FloatFunction, OrthonormalPolynomials
-from .validators import is_support, to_support_pair, validate_support
-
-type Support = tuple[float, float]
-
 
 MAX_POLYNOMIAL_DEGREE: int = 4
 
@@ -20,37 +23,6 @@ SUPPORT_SCALE_FACTOR: float = 1.2
 GAUSSIAN_KERNEL_STANDARD_DEVIATION: float = 2.0
 
 NUM_INTERPOLATION_POINTS: int = 1000
-
-
-def array_of_floats(
-    *,
-    support: Support,
-    num_pts: int,
-    log_base: float | None = None,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    validate_support(support)
-    if log_base is None:
-        return np.linspace(*support, num_pts)
-    else:
-        return np.logspace(*support, num_pts, base=log_base)
-
-
-def compute_bin_centers(
-    bins: np.ndarray[tuple[int], np.dtype[np.floating]],
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    if bins.ndim != 1:
-        raise ValueError("`bins` must be one-dimensional.")
-    if len(bins) < 2:
-        raise ValueError("At least two histogram bin edges are required.")
-    if np.any(np.diff(bins) <= 0):
-        raise ValueError("`bins` must be strictly increasing.")
-
-    if np.all(bins > 0.0):
-        neighbor_ratio = cast(np.floating, bins[1] / bins[0])
-        if np.allclose(bins[1:] / bins[:-1], neighbor_ratio):
-            return np.sqrt(bins[:-1] * bins[1:])
-
-    return (bins[:-1] + bins[1:]) / 2
 
 
 def build_pdf_interpolator_from_histogram(
