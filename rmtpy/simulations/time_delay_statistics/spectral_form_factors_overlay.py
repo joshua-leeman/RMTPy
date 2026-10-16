@@ -9,6 +9,7 @@ from ...ensembles import ManyBodyEnsemble
 from ...serialization import json_value
 from ..enums import ExecutionState
 from ..form_factors import FormFactorsData, FormFactorsPlot
+from ..histograms import Histogram
 from ..spectral_statistics import (
     SpectralStatisticsSimulation,
     load_spectral_statistics_simulation,
@@ -17,7 +18,6 @@ from ..spectral_statistics.spectral_form_factors import (
     SpectralFormFactorsPlot,
     UnfoldedSpectralFormFactorsPlot,
 )
-from .time_delay_histogram.time_delay_histogram_data import TimeDelayHistogram
 
 type UnfoldingKey = tuple[str, int | None]
 
@@ -61,7 +61,7 @@ class SpectralFormFactorsOverlay:
 
         return indexed
 
-    def plot_for(self, data: TimeDelayHistogram) -> FormFactorsPlot:
+    def plot_for(self, data: Histogram) -> FormFactorsPlot:
         form_factors = self.validate(data)
         key = (data.unfolding, data.polynomial_degree)
         plot_cls = (
@@ -72,7 +72,7 @@ class SpectralFormFactorsOverlay:
 
         return plot_cls(data=form_factors, context=self.simulation.manifest)
 
-    def validate(self, data: TimeDelayHistogram) -> FormFactorsData:
+    def validate(self, data: Histogram) -> FormFactorsData:
         key = (data.unfolding, data.polynomial_degree)
         try:
             form_factors = self.form_factors[key]
