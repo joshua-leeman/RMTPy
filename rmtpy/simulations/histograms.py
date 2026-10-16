@@ -1,84 +1,38 @@
 import math
-from functools import partial
 from typing import ClassVar, cast, override
 
 import attrs
 import numpy as np
 
-from ..density import Support, array_of_floats, compute_bin_centers, compute_histogram
-from ..validators import is_support, to_support_pair
+from ..density import compute_histogram
+from ..grids import (
+    Support,
+    array_of_floats,
+    compute_bin_centers,
+    is_support,
+    to_support_pair,
+)
+from ..validators import is_finite_number, validate_array
 from .base_data import Data
+from .statistics import (
+    merge_realization_cross_products,
+    project_realization_cross_products,
+    update_realization_cross_products,
+)
 
-NUM_BINS: int = 100
-
-COEFFICIENT_GRID_POLICY: str = "configuration_v1"
-
-
-def _build_empty_histogram(
-    histogram: Histogram,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    return np.zeros(histogram.num_bins, dtype=np.float64)
+DEFAULT_NUM_BINS: int = 100
 
 
-def _build_histogram_bins(
-    histogram: Histogram,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    return array_of_floats(
-        support=histogram.support,
-        num_pts=histogram.num_bins + 1,
-        log_base=histogram.log_base,
-    )
-
-
-def _build_zeroed_histogram_counts(
+def _create_histogram_counts(
     histogram: Histogram,
 ) -> np.ndarray[tuple[int], np.dtype[np.int64]]:
     return np.zeros(histogram.num_bins, dtype=np.int64)
 
 
-def _validate_histogram_bins(
-    histogram: Histogram,
-    _: object,
-    values: np.ndarray[tuple[int], np.dtype[np.floating]],
-) -> None:
-    if (
-        values.shape != (histogram.num_bins + 1,)
-        or not np.issubdtype(values.dtype, np.floating)
-        or not np.all(np.isfinite(values))
-        or np.any(np.diff(values) <= 0.0)
-    ):
-        raise ValueError("Histogram bins do not match the declared bin count.")
-
-
-def _validate_histogram_counts(
-    histogram: Histogram,
-    _: object,
-    values: np.ndarray[tuple[int], np.dtype[np.int64]],
-) -> None:
-    if (
-        values.shape != (histogram.num_bins,)
-        or not np.issubdtype(values.dtype, np.integer)
-        or np.any(values < 0)
-    ):
-        raise ValueError("Histogram counts do not match the declared bin count.")
-
-
-def _validate_histogram(
-    histogram: Histogram,
-    _: object,
-    values: np.ndarray[tuple[int], np.dtype[np.floating]],
-) -> None:
-    if (
-        values.shape != (histogram.num_bins,)
-        or not np.issubdtype(values.dtype, np.floating)
-        or not np.all(np.isfinite(values))
-        or np.any(values < 0.0)
-    ):
-        raise ValueError("Histogram values do not match the declared bin count.")
-
-
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class Histogram(Data):
+    _statistics: ClassVar[tuple[str, ...]] = ("histogram",)
+
     support: Support = attrs.field(
         converter=to_support_pair,
         validator=is_support,
@@ -86,105 +40,155 @@ class Histogram(Data):
     log_base: float | None = attrs.field(
         default=None,
         converter=attrs.converters.optional(float),
-        validator=attrs.validators.optional(attrs.validators.gt(0.0)),
+        validator=attrs.validators.optional((is_finite_number, attrs.validators.gt(1.0))),
     )
     num_bins: int = attrs.field(
-        default=NUM_BINS,
-        validator=(
-            attrs.validators.instance_of(int),
-            attrs.validators.gt(0),
-        ),
+        default=DEFAULT_NUM_BINS,
+        validator=(attrs.validators.instance_of(int), attrs.validators.gt(0)),
+        repr=False,
+    )
+
+    counts: np.ndarray[tuple[int], np.dtype[np.int64]] = attrs.field(
+        default=attrs.Factory(_create_histogram_counts, takes_self=True),
+        converter=np.copy,
         repr=False,
     )
 
     bins: np.ndarray[tuple[int], np.dtype[np.floating]] = attrs.field(
-        default=attrs.Factory(_build_histogram_bins, takes_self=True),
-        converter=np.asarray,
-        validator=_validate_histogram_bins,
-        repr=False,
-    )
-    counts: np.ndarray[tuple[int], np.dtype[np.int64]] = attrs.field(
-        default=attrs.Factory(_build_zeroed_histogram_counts, takes_self=True),
-        converter=np.asarray,
-        validator=_validate_histogram_counts,
+        init=False,
         repr=False,
     )
     histogram: np.ndarray[tuple[int], np.dtype[np.floating]] = attrs.field(
-        default=attrs.Factory(_build_empty_histogram, takes_self=True),
-        converter=np.asarray,
-        validator=_validate_histogram,
+        init=False,
         repr=False,
     )
+
+    def __attrs_post_init__(self) -> None:
+        bins = array_of_floats(
+            support=self.support,
+            num_pts=self.num_bins + 1,
+            log_base=self.log_base,
+        )
+        bins.flags.writeable = False
+        object.__setattr__(self, "bins", bins)
+        object.__setattr__(
+            self, "histogram", np.full(self.num_bins, 0.0, dtype=np.float64)
+        )
+
+        self._validate_accumulators()
+
+    def _validate_accumulators(self) -> None:
+        validate_array(self.counts, shape=(self.num_bins,), dtype=np.integer)
+        if np.any(self.counts < 0):
+            raise ValueError("Histogram counts must be nonnegative.")
+
+    @override
+    def compute_statistics(self) -> None:
+        self.histogram[:] = self._compute_histogram()
+
+        super().compute_statistics()
+
+    @override
+    def reset_statistics(self) -> None:
+        self.histogram.fill(0.0)
+
+        super().reset_statistics()
+
+    def _compute_histogram(self) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+        if np.sum(self.counts) == 0:
+            return np.zeros(self.num_bins, dtype=np.float64)
+
+        return compute_histogram(self.counts, bins=self.bins)
 
     def add_histogram_contribution(
         self,
         data: np.ndarray[tuple[int], np.dtype[np.floating]],
         /,
     ) -> None:
-        if isinstance(data, (int, float)):
-            data = np.array([data], dtype=np.float64)
-
-        indices = np.searchsorted(self.bins, data, side="right") - 1
-        valid = (indices >= 0) & (indices < len(self.counts))
-        np.add.at(self.counts, indices[valid], 1)
-
+        values = np.atleast_1d(data)
+        self._accumulate_counts(values, bins=self.bins)
         object.__setattr__(self, "realizs", self.realizs + 1)
+        self.reset_statistics()
 
     @override
-    def add_contribution(self, contribution: Data, /) -> None:
-        self._validate_contribution(contribution)
-        if not isinstance(contribution, Histogram):
-            raise TypeError("Histogram contribution is malformed.")
+    def add_data_contribution(self, contribution: Data, /) -> None:
+        self.validate_contribution(contribution)
+        contribution = cast(Histogram, contribution)
+        self.counts[:] += contribution.counts
+        super().add_data_contribution(contribution)
+
+    @override
+    def validate_contribution(self, contribution: Data, /) -> None:
+        super().validate_contribution(contribution)
+        contribution = cast(Histogram, contribution)
+        attrs.validate(contribution)
+        contribution._validate_accumulators()
         if (
             contribution.support != self.support
             or contribution.log_base != self.log_base
             or contribution.num_bins != self.num_bins
-            or not np.array_equal(contribution.bins, self.bins)
         ):
             raise ValueError(
-                f"Histogram contribution `{self._file_name}` has an incompatible grid."
+                f"Histogram contribution `{self.file_name}` has an incompatible grid.",
             )
 
-        self.counts[:] += contribution.counts
-        self._add_realizations(contribution)
+    def _accumulate_counts(
+        self,
+        values: np.ndarray[tuple[int], np.dtype[np.floating]],
+        /,
+        *,
+        bins: np.ndarray[tuple[int], np.dtype[np.floating]],
+    ) -> None:
+        if values.ndim != 1 or not np.all(np.isfinite(values)):
+            raise ValueError("Histogram samples must be a finite vector.")
 
-    def compute_histogram(self) -> None:
-        if np.sum(self.counts) == 0:
-            self.histogram.fill(0.0)
-            return
-
-        self.histogram[:] = compute_histogram(self.counts, bins=self.bins)
-
-    def compute_histogram_as_probabilities(self) -> None:
-        total = np.sum(self.counts)
-        if total == 0:
-            self.histogram.fill(0.0)
-            return
-
-        self.histogram[:] = self.counts / total
-
-    @override
-    def compute_statistics(self) -> None:
-        self.compute_histogram()
+        indices = np.searchsorted(bins, values, side="right") - 1
+        valid = (indices >= 0) & (indices < self.num_bins)
+        np.add.at(self.counts, indices[valid], 1)
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class CoefficientsHistogram(Histogram):
     coefficient_name: ClassVar[str]
+    _statistics: ClassVar[tuple[str, ...]] = (
+        *Histogram._statistics,
+        "average_coefficient",
+    )
 
+    degree: int = attrs.field(converter=int, validator=attrs.validators.ge(1))
+    dimension: int = attrs.field(converter=int, validator=attrs.validators.ge(1))
+    sample_sum: float = attrs.field(
+        default=0.0,
+        converter=float,
+        validator=is_finite_number,
+        repr=False,
+    )
+    sample_count: int = attrs.field(
+        default=0,
+        converter=int,
+        validator=attrs.validators.ge(0),
+        repr=False,
+    )
     underflow: int = attrs.field(
         default=0,
         converter=int,
         validator=attrs.validators.ge(0),
-        metadata={"archive_optional": True},
         repr=False,
     )
     overflow: int = attrs.field(
         default=0,
         converter=int,
         validator=attrs.validators.ge(0),
-        metadata={"archive_optional": True},
         repr=False,
+    )
+
+    average_coefficient: float | None = attrs.field(
+        default=None,
+        init=False,
+        repr=False,
+        validator=attrs.validators.optional(
+            (attrs.validators.instance_of(float), is_finite_number),
+        ),
     )
 
     @classmethod
@@ -194,333 +198,353 @@ class CoefficientsHistogram(Histogram):
         degree: int,
         dimension: int,
     ) -> HistogramType:
-        degree = int(degree)
-        dimension = int(dimension)
-        if degree < 1:
-            raise ValueError("Coefficient polynomial degree must be positive.")
-        if dimension < 1:
-            raise ValueError("Coefficient histogram dimension must be positive.")
+        if degree < 1 or dimension < 1:
+            raise ValueError("Coefficient degree and dimension must be positive.")
 
         half_width = (degree + 1) / math.sqrt(dimension)
-        num_bins = max(NUM_BINS, math.ceil(math.sqrt(dimension)))
-        histogram = cls(
-            _file_name=f"{cls.coefficient_name}_coeff_{degree}_histogram",
+
+        return cls(
+            file_name=f"{cls.coefficient_name}_coeff_{degree}_histogram",
+            degree=degree,
+            dimension=dimension,
             support=(-half_width, half_width),
-            num_bins=num_bins,
+            num_bins=max(DEFAULT_NUM_BINS, math.ceil(math.sqrt(dimension))),
         )
-        histogram.attach_metadata(
-            {
-                "degree": degree,
-                "unfolding": "raw",
-                "grid_policy": COEFFICIENT_GRID_POLICY,
-                "dimension": dimension,
-            }
-        )
-        return histogram
-
-    @override
-    def add_histogram_contribution(
-        self,
-        data: np.ndarray[tuple[int], np.dtype[np.floating]],
-        /,
-    ) -> None:
-        values = np.asarray(data)
-        if not np.all(np.isfinite(values)):
-            raise ValueError("Coefficient samples must be finite.")
-
-        object.__setattr__(
-            self,
-            "underflow",
-            self.underflow
-            + int(np.count_nonzero(values < cast(np.floating, self.bins[0]))),
-        )
-        object.__setattr__(
-            self,
-            "overflow",
-            self.overflow
-            + int(np.count_nonzero(values >= cast(np.floating, self.bins[-1]))),
-        )
-        super().add_histogram_contribution(values)
-
-    @override
-    def add_contribution(self, contribution: Data, /) -> None:
-        if not isinstance(contribution, CoefficientsHistogram):
-            raise TypeError("Coefficient histogram contribution is malformed.")
-        if contribution.metadata.get("grid_policy") != COEFFICIENT_GRID_POLICY:
-            raise ValueError(
-                f"Coefficient histogram `{contribution._file_name}` predates the "
-                + "deterministic aggregation grid and cannot be aggregated exactly."
-            )
-
-        super().add_contribution(contribution)
-        object.__setattr__(self, "underflow", self.underflow + contribution.underflow)
-        object.__setattr__(self, "overflow", self.overflow + contribution.overflow)
-
-
-@attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
-class MeanScaledHistogram(Histogram):
-    sample_sum: float | None = attrs.field(
-        default=None,
-        converter=attrs.converters.optional(float),
-        validator=attrs.validators.optional(attrs.validators.ge(0.0)),
-        metadata={"archive_optional": True},
-        repr=False,
-    )
-
-    def __attrs_post_init__(self) -> None:
-        if self.sample_sum is not None:
-            return
-
-        average = self.metadata.get("average_width", 0.0)
-        recovered_sum = (
-            float(average) * self.realizs
-            if isinstance(average, int | float) and self.realizs > 0
-            else 0.0
-        )
-        object.__setattr__(self, "sample_sum", recovered_sum)
-
-    @override
-    def _aggregation_metadata(self) -> dict[str, object]:
-        return {
-            key: value for key, value in self.metadata.items() if key != "average_width"
-        }
-
-    def _canonical_bins(self) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-        return array_of_floats(
-            support=self.support,
-            num_pts=self.num_bins + 1,
-            log_base=self.log_base,
-        )
-
-    @override
-    def add_histogram_contribution(
-        self,
-        data: np.ndarray[tuple[int], np.dtype[np.floating]],
-        /,
-    ) -> None:
-        values = np.asarray(data)
-        super().add_histogram_contribution(values)
-        sample_sum = cast(float, self.sample_sum)
-        object.__setattr__(self, "sample_sum", sample_sum + float(np.sum(values)))
-
-    @override
-    def add_contribution(self, contribution: Data, /) -> None:
-        self._validate_contribution(contribution)
-        if not isinstance(contribution, MeanScaledHistogram):
-            raise TypeError("Mean-scaled histogram contribution is malformed.")
-        if (
-            contribution.support != self.support
-            or contribution.log_base != self.log_base
-            or contribution.num_bins != self.num_bins
-        ):
-            raise ValueError(
-                f"Histogram contribution `{self._file_name}` has an incompatible grid."
-            )
-
-        contribution_sum = cast(float, contribution.sample_sum)
-        if contribution.realizs > 0:
-            if not np.isfinite(contribution_sum) or contribution_sum <= 0.0:
-                raise ValueError(
-                    f"Histogram contribution `{self._file_name}` has an invalid "
-                    + "sample sum."
-                )
-            average = contribution_sum / contribution.realizs
-            expected_bins = contribution._canonical_bins() / average
-        else:
-            if contribution_sum != 0.0:
-                raise ValueError(
-                    f"Histogram contribution `{self._file_name}` has an invalid "
-                    + "sample sum."
-                )
-            expected_bins = contribution._canonical_bins()
-        if not np.allclose(contribution.bins, expected_bins, rtol=1e-12, atol=0.0):
-            raise ValueError(
-                f"Histogram contribution `{self._file_name}` has malformed scaled bins."
-            )
-
-        self.counts[:] += contribution.counts
-        object.__setattr__(
-            self,
-            "sample_sum",
-            cast(float, self.sample_sum) + contribution_sum,
-        )
-        self._add_realizations(contribution)
 
     @override
     def compute_statistics(self) -> None:
-        if self.realizs == 0:
-            raise ValueError("A mean-scaled histogram requires realizations.")
+        average = self.sample_sum / self.sample_count if self.sample_count else None
+        object.__setattr__(self, "average_coefficient", average)
+        super().compute_statistics()
 
-        average = cast(float, self.sample_sum) / self.realizs
-        if not np.isfinite(average) or average <= 0.0:
-            index = self.metadata.get("index")
+    @override
+    def reset_statistics(self) -> None:
+        super().reset_statistics()
+        object.__setattr__(self, "average_coefficient", None)
+
+    @override
+    def add_histogram_contribution(
+        self,
+        data: np.ndarray[tuple[int], np.dtype[np.floating]],
+        /,
+    ) -> None:
+        values = np.atleast_1d(data)
+        sample_sum = self.sample_sum + float(np.sum(values, dtype=np.float64))
+        if not np.isfinite(sample_sum):
+            raise ValueError("Coefficient sum must be finite.")
+
+        super().add_histogram_contribution(values)
+        object.__setattr__(self, "sample_sum", sample_sum)
+        object.__setattr__(self, "sample_count", self.sample_count + values.size)
+
+        lower_edge = float(cast(np.floating, self.bins[0]))
+        underflow_count = int(np.count_nonzero(values < lower_edge))
+        object.__setattr__(
+            self,
+            "underflow",
+            self.underflow + underflow_count,
+        )
+
+        upper_edge = float(cast(np.floating, self.bins[-1]))
+        overflow_count = int(np.count_nonzero(values >= upper_edge))
+        object.__setattr__(
+            self,
+            "overflow",
+            self.overflow + overflow_count,
+        )
+
+    @override
+    def add_data_contribution(self, contribution: Data, /) -> None:
+        self.validate_contribution(contribution)
+        contribution = cast(CoefficientsHistogram, contribution)
+        sample_sum = self.sample_sum + contribution.sample_sum
+        if not np.isfinite(sample_sum):
+            raise ValueError("Coefficient sum must be finite.")
+
+        super().add_data_contribution(contribution)
+        object.__setattr__(self, "sample_sum", sample_sum)
+        object.__setattr__(
+            self,
+            "sample_count",
+            self.sample_count + contribution.sample_count,
+        )
+        object.__setattr__(self, "underflow", self.underflow + contribution.underflow)
+        object.__setattr__(self, "overflow", self.overflow + contribution.overflow)
+
+    @override
+    def validate_contribution(self, contribution: Data, /) -> None:
+        super().validate_contribution(contribution)
+        contribution = cast(CoefficientsHistogram, contribution)
+        if contribution.degree != self.degree or contribution.dimension != self.dimension:
             raise ValueError(
-                f"Average width for index {index} must be positive and finite."
+                "Coefficient contribution has incompatible scientific settings.",
             )
 
-        self.attach_metadata({"average_width": average})
-        self.bins[:] = self._canonical_bins() / average
-        self.compute_histogram()
 
+def finalized_coefficient_means(
+    histograms: tuple[CoefficientsHistogram, ...],
+    *,
+    max_degree: int,
+) -> np.ndarray[tuple[int], np.dtype[np.float64]] | None:
+    if not histograms:
+        return None
 
-def _build_empty_histogram2D(
-    histogram: Histogram2D,
-) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
-    return np.zeros((histogram.x_num_bins, histogram.y_num_bins), dtype=np.float64)
-
-
-def _build_histogram2D_axis_bins(
-    histogram: Histogram2D,
-    axis: str,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    if axis.strip().lower() == "x":
-        return array_of_floats(
-            support=histogram.x_support,
-            num_pts=histogram.x_num_bins + 1,
-            log_base=histogram.x_log_base,
+    by_degree = {histogram.degree: histogram for histogram in histograms}
+    if len(by_degree) != len(histograms) or set(by_degree) != set(
+        range(1, max_degree + 1),
+    ):
+        raise ValueError(
+            "Coefficient results must cover every configured degree exactly once.",
         )
 
-    elif axis.strip().lower() == "y":
-        return array_of_floats(
-            support=histogram.y_support,
-            num_pts=histogram.y_num_bins + 1,
-            log_base=histogram.y_log_base,
-        )
+    means = [by_degree[degree].average_coefficient for degree in range(1, max_degree + 1)]
+    if any(mean is None for mean in means):
+        return None
 
-    else:
-        raise ValueError("`axis` must be either 'x' and 'y'.")
+    return np.array([1.0, *means], dtype=np.float64)
 
 
-def _build_zeroed_histogram2D_counts(
+def _create_histogram2d_counts(
     histogram: Histogram2D,
 ) -> np.ndarray[tuple[int, int], np.dtype[np.int64]]:
     return np.zeros((histogram.x_num_bins, histogram.y_num_bins), dtype=np.int64)
 
 
-def _validate_histogram2D_x_bins(
+def _create_histogram2d_realiz_feature_mean(
     histogram: Histogram2D,
-    _: object,
-    values: np.ndarray[tuple[int], np.dtype[np.floating]],
-) -> None:
-    if (
-        values.shape != (histogram.x_num_bins + 1,)
-        or not np.issubdtype(values.dtype, np.floating)
-        or not np.all(np.isfinite(values))
-        or np.any(np.diff(values) <= 0.0)
-    ):
-        raise ValueError("2-D histogram x bins do not match the declared bin count.")
+) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
+    return np.zeros((histogram.x_num_bins, 2))
 
 
-def _validate_histogram2D_y_bins(
+def _create_histogram2d_realiz_cross_products(
     histogram: Histogram2D,
-    _: object,
-    values: np.ndarray[tuple[int], np.dtype[np.floating]],
-) -> None:
-    if (
-        values.shape != (histogram.y_num_bins + 1,)
-        or not np.issubdtype(values.dtype, np.floating)
-        or not np.all(np.isfinite(values))
-        or np.any(np.diff(values) <= 0.0)
-    ):
-        raise ValueError("2-D histogram y bins do not match the declared bin count.")
+) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
+    return np.zeros((histogram.x_num_bins, 3))
 
 
-def _validate_histogram2D_counts(
+def _create_histogram2d_occupied_realiz_counts(
     histogram: Histogram2D,
-    _: object,
-    values: np.ndarray[tuple[int, int], np.dtype[np.int64]],
-) -> None:
-    if (
-        values.shape != (histogram.x_num_bins, histogram.y_num_bins)
-        or not np.issubdtype(values.dtype, np.integer)
-        or np.any(values < 0)
-    ):
-        raise ValueError("2-D histogram counts do not match declared bin counts.")
-
-
-def _validate_histogram2D(
-    histogram: Histogram2D,
-    _: object,
-    values: np.ndarray[tuple[int, int], np.dtype[np.floating]],
-) -> None:
-    if (
-        values.shape != (histogram.x_num_bins, histogram.y_num_bins)
-        or not np.issubdtype(values.dtype, np.floating)
-        or not np.all(np.isfinite(values))
-        or np.any(values < 0.0)
-    ):
-        raise ValueError("2-D histogram values do not match declared bin counts.")
+) -> np.ndarray[tuple[int], np.dtype[np.int64]]:
+    return np.zeros(histogram.x_num_bins, dtype=np.int64)
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class Histogram2D(Data):
-    x_support: Support = attrs.field(
-        converter=to_support_pair,
-        validator=is_support,
+    _statistics: ClassVar[tuple[str, ...]] = (
+        "histogram",
+        "selected_observation_counts",
+        "conditional_average_vertical_values",
+        "conditional_average_vertical_values_standard_error",
     )
+
+    x_support: Support = attrs.field(converter=to_support_pair, validator=is_support)
     x_log_base: float | None = attrs.field(
         default=None,
         converter=attrs.converters.optional(float),
-        validator=attrs.validators.optional(attrs.validators.gt(0.0)),
+        validator=attrs.validators.optional((is_finite_number, attrs.validators.gt(1.0))),
     )
     x_num_bins: int = attrs.field(
-        default=NUM_BINS,
-        validator=(
-            attrs.validators.instance_of(int),
-            attrs.validators.gt(0),
-        ),
+        default=DEFAULT_NUM_BINS,
+        validator=(attrs.validators.instance_of(int), attrs.validators.gt(0)),
         repr=False,
     )
-
-    y_support: Support = attrs.field(
-        converter=to_support_pair,
-        validator=is_support,
-    )
+    y_support: Support = attrs.field(converter=to_support_pair, validator=is_support)
     y_log_base: float | None = attrs.field(
         default=None,
         converter=attrs.converters.optional(float),
-        validator=attrs.validators.optional(attrs.validators.gt(0.0)),
+        validator=attrs.validators.optional((is_finite_number, attrs.validators.gt(1.0))),
     )
     y_num_bins: int = attrs.field(
-        default=NUM_BINS,
-        validator=(
-            attrs.validators.instance_of(int),
-            attrs.validators.gt(0),
+        default=DEFAULT_NUM_BINS,
+        validator=(attrs.validators.instance_of(int), attrs.validators.gt(0)),
+        repr=False,
+    )
+
+    counts: np.ndarray[tuple[int, int], np.dtype[np.int64]] = attrs.field(
+        default=attrs.Factory(_create_histogram2d_counts, takes_self=True),
+        converter=np.copy,
+        repr=False,
+    )
+    realiz_feature_mean: np.ndarray[tuple[int, int], np.dtype[np.floating]] = attrs.field(
+        default=attrs.Factory(
+            _create_histogram2d_realiz_feature_mean,
+            takes_self=True,
         ),
+        converter=np.copy,
+        repr=False,
+    )
+    realiz_cross_products: np.ndarray[tuple[int, int], np.dtype[np.floating]] = (
+        attrs.field(
+            default=attrs.Factory(
+                _create_histogram2d_realiz_cross_products,
+                takes_self=True,
+            ),
+            converter=np.copy,
+            repr=False,
+        )
+    )
+    occupied_realiz_counts: np.ndarray[tuple[int], np.dtype[np.int64]] = attrs.field(
+        default=attrs.Factory(
+            _create_histogram2d_occupied_realiz_counts,
+            takes_self=True,
+        ),
+        converter=np.copy,
         repr=False,
     )
 
     x_bins: np.ndarray[tuple[int], np.dtype[np.floating]] = attrs.field(
-        default=attrs.Factory(
-            partial(_build_histogram2D_axis_bins, axis="x"),
-            takes_self=True,
-        ),
-        converter=np.asarray,
-        validator=_validate_histogram2D_x_bins,
+        init=False,
         repr=False,
     )
     y_bins: np.ndarray[tuple[int], np.dtype[np.floating]] = attrs.field(
-        default=attrs.Factory(
-            partial(_build_histogram2D_axis_bins, axis="y"),
-            takes_self=True,
-        ),
-        converter=np.asarray,
-        validator=_validate_histogram2D_y_bins,
+        init=False,
         repr=False,
     )
-    counts: np.ndarray[tuple[int, int], np.dtype[np.int64]] = attrs.field(
-        default=attrs.Factory(_build_zeroed_histogram2D_counts, takes_self=True),
-        converter=np.asarray,
-        validator=_validate_histogram2D_counts,
+    histogram: np.ndarray[tuple[int, int], np.dtype[np.floating]] = attrs.field(
+        init=False,
+        repr=False,
+    )
+    selected_observation_counts: np.ndarray[tuple[int], np.dtype[np.int64]] = attrs.field(
+        init=False,
+        repr=False,
+    )
+    conditional_average_vertical_values: np.ndarray[tuple[int], np.dtype[np.floating]] = (
+        attrs.field(
+            init=False,
+            repr=False,
+        )
+    )
+    conditional_average_vertical_values_standard_error: np.ndarray[
+        tuple[int], np.dtype[np.floating]
+    ] = attrs.field(
+        init=False,
         repr=False,
     )
 
-    histogram: np.ndarray[tuple[int, int], np.dtype[np.floating]] = attrs.field(
-        default=attrs.Factory(_build_empty_histogram2D, takes_self=True),
-        converter=np.asarray,
-        validator=_validate_histogram2D,
-        repr=False,
-    )
+    def __attrs_post_init__(self) -> None:
+        bins = array_of_floats(
+            support=self.x_support,
+            num_pts=self.x_num_bins + 1,
+            log_base=self.x_log_base,
+        )
+        bins.flags.writeable = False
+        object.__setattr__(self, "x_bins", bins)
+
+        bins = array_of_floats(
+            support=self.y_support,
+            num_pts=self.y_num_bins + 1,
+            log_base=self.y_log_base,
+        )
+        bins.flags.writeable = False
+        object.__setattr__(self, "y_bins", bins)
+        object.__setattr__(
+            self,
+            "histogram",
+            np.full((self.x_num_bins, self.y_num_bins), 0.0, dtype=np.float64),
+        )
+        object.__setattr__(
+            self,
+            "selected_observation_counts",
+            np.full(self.x_num_bins, 0, dtype=np.int64),
+        )
+
+        object.__setattr__(
+            self,
+            "conditional_average_vertical_values",
+            np.full(self.x_num_bins, np.nan, dtype=np.float64),
+        )
+        object.__setattr__(
+            self,
+            "conditional_average_vertical_values_standard_error",
+            np.full(self.x_num_bins, np.nan, dtype=np.float64),
+        )
+
+        self._validate_accumulators()
+
+    def _validate_accumulators(self) -> None:
+        validate_array(
+            self.counts,
+            shape=(self.x_num_bins, self.y_num_bins),
+            dtype=np.integer,
+        )
+        validate_array(
+            self.realiz_feature_mean,
+            shape=(self.x_num_bins, 2),
+            dtype=np.floating,
+        )
+        validate_array(
+            self.realiz_cross_products,
+            shape=(self.x_num_bins, 3),
+            dtype=np.floating,
+        )
+        validate_array(
+            self.occupied_realiz_counts,
+            shape=(self.x_num_bins,),
+            dtype=np.integer,
+        )
+        if (
+            np.any(self.counts < 0)
+            or np.any(self.occupied_realiz_counts < 0)
+            or np.any(self.occupied_realiz_counts > self.realizs)
+            or np.any(self.realiz_cross_products[:, (0, 2)] < 0)
+        ):
+            raise ValueError("Histogram counts or centered variances are invalid.")
+
+    @override
+    def compute_statistics(self) -> None:
+        self.histogram[:] = self._compute_histogram()
+        self.selected_observation_counts[:] = np.sum(self.counts, axis=1)
+        vertical_sum = self.counts @ compute_bin_centers(self.y_bins)
+        _ = np.divide(
+            vertical_sum,
+            self.selected_observation_counts,
+            out=self.conditional_average_vertical_values,
+            where=self.selected_observation_counts > 0,
+        )
+        self.conditional_average_vertical_values[
+            self.selected_observation_counts == 0
+        ] = np.nan
+
+        errors = self.conditional_average_vertical_values_standard_error
+        errors.fill(np.nan)
+        if self.realizs >= 2:
+            supported = (self.selected_observation_counts > 0) & (
+                self.occupied_realiz_counts >= 2
+            )
+            projection = np.column_stack(
+                (
+                    np.ones(self.x_num_bins),
+                    -np.nan_to_num(self.conditional_average_vertical_values),
+                ),
+            )
+            residual_sum = project_realization_cross_products(
+                self.realiz_cross_products,
+                projection,
+            )
+            errors[supported] = (
+                np.sqrt(self.realizs / (self.realizs - 1) * residual_sum[supported])
+                / self.selected_observation_counts[supported]
+            )
+
+        super().compute_statistics()
+
+    @override
+    def reset_statistics(self) -> None:
+        self.histogram.fill(0)
+        self.selected_observation_counts.fill(0)
+        self.conditional_average_vertical_values.fill(np.nan)
+        self.conditional_average_vertical_values_standard_error.fill(np.nan)
+
+        super().reset_statistics()
+
+    def _compute_histogram(self) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]:
+        total = np.sum(self.counts)
+        if total == 0:
+            return np.zeros_like(self.counts, dtype=np.float64)
+
+        return self.counts / (
+            total * np.outer(np.diff(self.x_bins), np.diff(self.y_bins))
+        )
 
     def add_histogram_contribution(
         self,
@@ -528,64 +552,58 @@ class Histogram2D(Data):
         x_data: np.ndarray[tuple[int], np.dtype[np.floating]],
         y_data: np.ndarray[tuple[int], np.dtype[np.floating]],
     ) -> None:
+        if (
+            x_data.ndim != 1
+            or x_data.shape != y_data.shape
+            or (not (np.all(np.isfinite(x_data)) and np.all(np.isfinite(y_data))))
+        ):
+            raise ValueError("2-D histogram samples must be matching finite vectors.")
+
         x_indices = np.searchsorted(self.x_bins, x_data, side="right") - 1
         y_indices = np.searchsorted(self.y_bins, y_data, side="right") - 1
-
-        valid = np.asarray(
+        valid = (
             (x_indices >= 0)
-            & (x_indices < self.counts.shape[0])
+            & (x_indices < self.x_num_bins)
             & (y_indices >= 0)
-            & (y_indices < self.counts.shape[1]),
-            dtype=np.bool_,
+            & (y_indices < self.y_num_bins)
+        )
+        realization_counts = np.bincount(x_indices[valid], minlength=self.x_num_bins)
+        vertical_sums = np.bincount(
+            x_indices[valid],
+            weights=compute_bin_centers(self.y_bins)[y_indices[valid]],
+            minlength=self.x_num_bins,
+        )
+        realization_features = np.asarray(
+            np.column_stack((vertical_sums, realization_counts)),
+            dtype=np.float64,
         )
 
+        update_realization_cross_products(
+            realization_features,
+            self.realiz_feature_mean,
+            self.realiz_cross_products,
+            self.realizs,
+        )
+        self.occupied_realiz_counts[:] += realization_counts > 0
         np.add.at(self.counts, (x_indices[valid], y_indices[valid]), 1)
-
         object.__setattr__(self, "realizs", self.realizs + 1)
+        self.reset_statistics()
 
     @override
-    def add_contribution(self, contribution: Data, /) -> None:
-        self._validate_contribution(contribution)
-        if not isinstance(contribution, Histogram2D):
-            raise TypeError("2-D histogram contribution is malformed.")
-        if (
-            contribution.x_support != self.x_support
-            or contribution.y_support != self.y_support
-            or contribution.x_log_base != self.x_log_base
-            or contribution.y_log_base != self.y_log_base
-            or contribution.x_num_bins != self.x_num_bins
-            or contribution.y_num_bins != self.y_num_bins
-            or not np.array_equal(contribution.x_bins, self.x_bins)
-            or not np.array_equal(contribution.y_bins, self.y_bins)
-        ):
-            raise ValueError(
-                f"2-D histogram contribution `{self._file_name}` has an "
-                + "incompatible grid."
-            )
-
+    def add_data_contribution(self, contribution: Data, /) -> None:
+        self.validate_contribution(contribution)
+        contribution = cast(Histogram2D, contribution)
+        merge_realization_cross_products(
+            self.realiz_feature_mean,
+            self.realiz_cross_products,
+            self.realizs,
+            contribution.realiz_feature_mean,
+            contribution.realiz_cross_products,
+            contribution.realizs,
+        )
         self.counts[:] += contribution.counts
-        self._add_realizations(contribution)
-
-    def compute_histogram(self) -> None:
-        total = np.sum(self.counts)
-        if total == 0:
-            self.histogram.fill(0.0)
-            return
-
-        bin_areas = np.outer(np.diff(self.x_bins), np.diff(self.y_bins))
-        self.histogram[:] = self.counts / (total * bin_areas)
-
-    def compute_histogram_probabilities(self) -> None:
-        total = np.sum(self.counts)
-        if total == 0:
-            self.histogram.fill(0.0)
-            return
-
-        self.histogram[:] = self.counts / total
-
-    @override
-    def compute_statistics(self) -> None:
-        self.compute_histogram()
+        self.occupied_realiz_counts[:] += contribution.occupied_realiz_counts
+        super().add_data_contribution(contribution)
 
     def compute_average_x_curve(
         self,
@@ -593,25 +611,32 @@ class Histogram2D(Data):
         np.ndarray[tuple[int], np.dtype[np.floating]],
         np.ndarray[tuple[int], np.dtype[np.floating]],
     ]:
-        total = np.sum(self.counts)
-        if total == 0:
-            prob_x_and_y = np.zeros_like(self.histogram)
-        else:
-            prob_x_and_y = self.counts / total
-
-        prob_x = np.asarray(np.sum(prob_x_and_y, axis=1), dtype=np.float64)
-        prob_y_cnd_x = np.divide(
-            prob_x_and_y,
-            prob_x[:, None],
-            out=np.full_like(prob_x_and_y, np.nan),
-            where=prob_x[:, None] > 0,
+        return (
+            compute_bin_centers(self.x_bins),
+            self.conditional_average_vertical_values,
         )
 
-        y = compute_bin_centers(self.y_bins)
-        ave_y_cnd_x = np.asarray(
-            np.sum(prob_y_cnd_x * y[None, :], axis=1),
-            dtype=np.float64,
-        )
-
-        x = compute_bin_centers(self.x_bins)
-        return x, ave_y_cnd_x
+    @override
+    def validate_contribution(self, contribution: Data, /) -> None:
+        super().validate_contribution(contribution)
+        contribution = cast(Histogram2D, contribution)
+        attrs.validate(contribution)
+        contribution._validate_accumulators()
+        if (
+            contribution.x_support,
+            contribution.x_log_base,
+            contribution.x_num_bins,
+            contribution.y_support,
+            contribution.y_log_base,
+            contribution.y_num_bins,
+        ) != (
+            self.x_support,
+            self.x_log_base,
+            self.x_num_bins,
+            self.y_support,
+            self.y_log_base,
+            self.y_num_bins,
+        ):
+            raise ValueError(
+                f"2-D histogram contribution `{self.file_name}` has an incompatible grid.",
+            )
