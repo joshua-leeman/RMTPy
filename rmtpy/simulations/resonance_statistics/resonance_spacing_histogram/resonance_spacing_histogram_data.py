@@ -1,36 +1,34 @@
+from typing import cast, override
+
 import attrs
 
 from ....ensembles import ManyBodyEnsemble
+from ....grids import scale_support
+from ...base_data import Data
 from ...histograms import Histogram
-from ...statistics import scale_support
 
 RESONANCE_SPACING_SUPPORT_UNITS_MEAN: tuple[float, float] = (0.0, 4.0)
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class ResonanceSpacingHistogram(Histogram):
-    @classmethod
-    def create_raw(
-        cls,
-        *,
-        ensemble: ManyBodyEnsemble,
-    ) -> ResonanceSpacingHistogram:
-        global_mean_spacing = 2 * ensemble.spectral_radius / ensemble.dimension
+    global_mean_spacing: float = attrs.field(
+        default=1.0,
+        converter=float,
+        validator=attrs.validators.gt(0.0),
+    )
 
-        raw_resonance_spacing_histogram = ResonanceSpacingHistogram(
-            _file_name="resonance_spacing_histogram",
+    @classmethod
+    def create_raw(cls, *, ensemble: ManyBodyEnsemble) -> ResonanceSpacingHistogram:
+        global_mean_spacing = 2 * ensemble.spectral_radius / ensemble.dimension
+        return cls(
+            file_name="resonance_spacing_histogram",
             support=scale_support(
                 RESONANCE_SPACING_SUPPORT_UNITS_MEAN,
                 scale=global_mean_spacing,
             ),
+            global_mean_spacing=global_mean_spacing,
         )
-        metadata = {
-            "global_mean_spacing": global_mean_spacing,
-            "unfolding": "raw",
-        }
-        raw_resonance_spacing_histogram.attach_metadata(metadata)
-
-        return raw_resonance_spacing_histogram
 
     @classmethod
     def create_unfolded(
@@ -40,13 +38,16 @@ class ResonanceSpacingHistogram(Histogram):
         unfolding: str,
         polynomial_degree: int | None = None,
     ) -> ResonanceSpacingHistogram:
-        unfolded_resonance_spacing_histogram = ResonanceSpacingHistogram(
-            _file_name=file_name,
+        return cls(
+            file_name=file_name,
             support=RESONANCE_SPACING_SUPPORT_UNITS_MEAN,
+            unfolding=unfolding,
+            polynomial_degree=polynomial_degree,
         )
-        metadata: dict[str, int | str] = {"unfolding": unfolding}
-        if polynomial_degree is not None:
-            metadata["polynomial_degree"] = polynomial_degree
-        unfolded_resonance_spacing_histogram.attach_metadata(metadata)
 
-        return unfolded_resonance_spacing_histogram
+    @override
+    def validate_contribution(self, contribution: Data, /) -> None:
+        super().validate_contribution(contribution)
+        contribution = cast(ResonanceSpacingHistogram, contribution)
+        if contribution.global_mean_spacing != self.global_mean_spacing:
+            raise ValueError("Spacing contribution has an incompatible mean spacing.")

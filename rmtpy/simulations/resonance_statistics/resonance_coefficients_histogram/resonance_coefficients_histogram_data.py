@@ -2,7 +2,7 @@ from typing import ClassVar
 
 import attrs
 
-from ...statistics import CoefficientsHistogram
+from ...histograms import CoefficientsHistogram
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
