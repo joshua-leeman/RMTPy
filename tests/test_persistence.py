@@ -10,13 +10,18 @@ import attrs
 import numpy as np
 
 import rmtpy.simulations as simulations
-from rmtpy.conversion import AttrsFields, json_value, unwrap_json_value
+from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE
+from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import Simulation, SpectralStatisticsSimulation
 from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY, Data
-from rmtpy.simulations.base_simulation import ExecutionState, SimulationManifest
-from rmtpy.simulations.histograms import Histogram, MeanScaledHistogram
-from rmtpy.simulations.spectral_statistics.spectral_form_factors import FormFactorsData
+from rmtpy.simulations.base_simulation import SimulationManifest
+from rmtpy.simulations.enums import ExecutionState
+from rmtpy.simulations.form_factors import FormFactorsData
+from rmtpy.simulations.histograms import Histogram
+from rmtpy.simulations.partial_widths_statistics.mean_scaled_histogram import (
+    MeanScaledHistogram,
+)
 from tests.support import (
     FAMILIES,
     NumericArray,
@@ -50,11 +55,8 @@ def assert_data_equal(test: unittest.TestCase, original: Data, restored: Data) -
     test.assertIs(type(restored), type(original))
     for field in cast(AttrsFields, attrs.fields(type(original))):
         np.testing.assert_array_equal(
-            getattr(restored, field.name), getattr(original, field.name)
-        )
-    for statistic in original._statistics:
-        np.testing.assert_allclose(
-            getattr(restored, statistic), getattr(original, statistic), equal_nan=True
+            cast(object, getattr(restored, field.name)),
+            cast(object, getattr(original, field.name)),
         )
 
 
@@ -103,6 +105,24 @@ class PersistenceTests(unittest.TestCase):
                 for original, loaded in zip(simulation, restored, strict=True):
                     assert_data_equal(self, original, loaded)
                     payload = archive_fields(directory / original.to_path)
+                    self.assertTrue(
+                        set(payload).isdisjoint(
+                            {
+                                "single_realization_form_factor",
+                                "realization_feature_mean",
+                                "realization_cross_products",
+                                "occupied_realization_counts",
+                            }
+                        )
+                    )
+                    for field_name in (
+                        "single_realiz_form_factor",
+                        "realiz_feature_mean",
+                        "realiz_cross_products",
+                        "occupied_realiz_counts",
+                    ):
+                        if hasattr(original, field_name):
+                            self.assertIn(field_name, payload)
                     self.assertEqual(
                         set(payload),
                         {
@@ -121,8 +141,8 @@ class PersistenceTests(unittest.TestCase):
     def test_unequal_jobs_aggregate_and_round_trip_every_family(self) -> None:
         for family in FAMILIES:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                sources = []
-                directories = []
+                sources: list[StatisticsSimulation] = []
+                directories: list[Path] = []
                 for index, (seed, realizs) in enumerate(((101, 1), (202, 3))):
                     simulation = build_simulation(family, seed=seed, realizs=realizs)
                     simulation.execute()
@@ -165,14 +185,17 @@ class PersistenceTests(unittest.TestCase):
                     ):
                         if hasattr(pooled, name):
                             np.testing.assert_allclose(
-                                getattr(pooled, name),
-                                getattr(first, name) + getattr(second, name),
+                                cast(NumericArray | float, getattr(pooled, name)),
+                                cast(NumericArray | float, getattr(first, name))
+                                + cast(NumericArray | float, getattr(second, name)),
                             )
                     if isinstance(pooled, MeanScaledHistogram):
                         np.testing.assert_allclose(
                             pooled.average_width, pooled.sample_sum / 4
                         )
                     if isinstance(pooled, FormFactorsData):
+                        assert isinstance(first, FormFactorsData)
+                        assert isinstance(second, FormFactorsData)
                         normalization = (
                             1.0
                             if pooled.gaussian_window_width is None

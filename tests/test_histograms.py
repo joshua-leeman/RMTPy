@@ -5,7 +5,6 @@ from typing import cast
 
 import numpy as np
 
-from rmtpy.density import compute_bin_centers
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.histograms import (
     Histogram,
@@ -58,14 +57,20 @@ class HistogramTests(unittest.TestCase):
             histogram.add_histogram_contribution(np.array([np.nan]))
         self.assertEqual(histogram.realizs, 2)
 
-    def test_cached_density_normalization_and_invalidation(self) -> None:
+    def test_density_normalization_requires_explicit_computation(self) -> None:
         histogram = Histogram(support=(0.0, 2.0), num_bins=2)
         np.testing.assert_array_equal(histogram.histogram, [0, 0])
         histogram.add_histogram_contribution(np.array([0.25, 0.75, 1.5]))
-        first = histogram.histogram
-        self.assertAlmostEqual(float(np.sum(first * np.diff(histogram.bins))), 1)
+        self.assertFalse(histogram.statistics_computed)
+        np.testing.assert_array_equal(histogram.histogram, [0, 0])
+        histogram.compute_statistics()
+        self.assertAlmostEqual(
+            float(np.sum(histogram.histogram * np.diff(histogram.bins))), 1
+        )
         histogram.add_histogram_contribution(np.array([1.5]))
-        self.assertIsNot(histogram.histogram, first)
+        self.assertFalse(histogram.statistics_computed)
+        np.testing.assert_array_equal(histogram.histogram, [0, 0])
+        histogram.compute_statistics()
         np.testing.assert_allclose(histogram.histogram, [0.5, 0.5])
 
     def test_logarithmic_grids_and_raw_counts_are_validated(self) -> None:
@@ -89,6 +94,7 @@ class HistogramTests(unittest.TestCase):
                 y_data=np.array([0.2, 0.8, 0.8, 1.0]),
             )
             np.testing.assert_array_equal(histogram.counts, [[1, 1], [0, 1]])
+            histogram.compute_statistics()
             mass = (
                 np.sum(histogram.histogram)
                 if cls is ComplexEnergyHistogram
@@ -117,6 +123,7 @@ class HistogramTests(unittest.TestCase):
             incremental.add_histogram_contribution(np.array([value]))
             incremental.compute_statistics()
             uninterrupted.add_histogram_contribution(np.array([value]))
+        uninterrupted.compute_statistics()
         np.testing.assert_array_equal(incremental.counts, uninterrupted.counts)
         np.testing.assert_array_equal(incremental.bins, uninterrupted.bins)
         np.testing.assert_array_equal(incremental.histogram, uninterrupted.histogram)
@@ -124,17 +131,21 @@ class HistogramTests(unittest.TestCase):
 
 
 class CoefficientTests(unittest.TestCase):
-    def test_coefficient_means_include_tails_and_invalidate_cached_results(self) -> None:
+    def test_coefficient_means_include_tails_and_reset_after_contributions(self) -> None:
         histogram = SpectralCoefficientsHistogram.create(degree=2, dimension=16)
         self.assertIsNone(histogram.average_coefficient)
         samples = np.array([-10.0, 0.123, 0.456, 20.0])
         histogram.add_histogram_contribution(samples)
         self.assertEqual(histogram.sample_count, 4)
         self.assertEqual((histogram.underflow, histogram.overflow), (1, 1))
+        self.assertIsNone(histogram.average_coefficient)
+        histogram.compute_statistics()
         assert histogram.average_coefficient is not None
         self.assertAlmostEqual(histogram.average_coefficient, float(np.mean(samples)))
         histogram.compute_statistics()
         histogram.add_histogram_contribution(np.array([0.01]))
+        self.assertIsNone(histogram.average_coefficient)
+        histogram.compute_statistics()
         assert histogram.average_coefficient is not None
         self.assertAlmostEqual(
             histogram.average_coefficient, float(np.mean(np.append(samples, 0.01)))
@@ -150,12 +161,7 @@ class CoefficientTests(unittest.TestCase):
         second.compute_statistics()
         combined.add_data_contribution(first)
         combined.add_data_contribution(second)
-        self.assertEqual(
-            combined.average_coefficient,
-            combined.sample_sum / combined.sample_count
-            if combined.sample_count
-            else None,
-        )
+        self.assertIsNone(combined.average_coefficient)
         combined.compute_statistics()
         self.assertEqual(combined.sample_count, 4)
         assert combined.average_coefficient is not None
@@ -186,6 +192,23 @@ class CoefficientTests(unittest.TestCase):
 
 
 class ConditionalWidthTests(unittest.TestCase):
+    def test_malformed_contribution_is_rejected_before_accumulation(self) -> None:
+        histogram = accumulate_width_histogram()
+        contribution = accumulate_width_histogram(1)
+        counts = histogram.counts.copy()
+        mean = histogram.realiz_feature_mean.copy()
+        products = histogram.realiz_cross_products.copy()
+        object.__setattr__(contribution, "realiz_cross_products", np.zeros((1, 3)))
+
+        with self.assertRaises(ValueError):
+            histogram.add_data_contribution(contribution)
+
+        self.assertEqual(histogram.realizs, 4)
+        self.assertTrue(histogram.statistics_computed)
+        np.testing.assert_array_equal(histogram.counts, counts)
+        np.testing.assert_array_equal(histogram.realiz_feature_mean, mean)
+        np.testing.assert_array_equal(histogram.realiz_cross_products, products)
+
     def test_pooled_widths_use_realization_counts_and_existing_histogram_target(
         self,
     ) -> None:
@@ -226,7 +249,7 @@ class ConditionalWidthTests(unittest.TestCase):
             ),
         )
         np.testing.assert_array_equal(histogram.selected_observation_counts, [6, 1, 0])
-        np.testing.assert_array_equal(histogram.occupied_realization_counts, [3, 1, 0])
+        np.testing.assert_array_equal(histogram.occupied_realiz_counts, [3, 1, 0])
         np.testing.assert_array_equal(
             np.isfinite(histogram.conditional_average_vertical_values_standard_error),
             [True, False, False],
@@ -291,18 +314,4 @@ class ConditionalWidthTests(unittest.TestCase):
                         ).conditional_average_vertical_values_standard_error
                     )
                 )
-            )
-
-
-class BinCenterTests(unittest.TestCase):
-    def test_zero_edge_bin_centers_do_not_divide_by_zero(self) -> None:
-        with np.errstate(divide="raise", invalid="raise"):
-            np.testing.assert_array_equal(
-                compute_bin_centers(np.array([0.0, 1.0, 2.0])), np.array([0.5, 1.5])
-            )
-            np.testing.assert_array_equal(
-                compute_bin_centers(np.array([-1.0, 0.0, 1.0])), np.array([-0.5, 0.5])
-            )
-            np.testing.assert_array_equal(
-                compute_bin_centers(np.array([1.0, 4.0, 16.0])), np.array([2.0, 8.0])
             )

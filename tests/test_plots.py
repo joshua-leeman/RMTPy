@@ -2,6 +2,7 @@ import dataclasses
 import tempfile
 import unittest
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from copy import deepcopy
 from pathlib import Path
 from typing import cast, override
@@ -11,26 +12,28 @@ import attrs
 import matplotlib
 import numpy as np
 from matplotlib import pyplot as plt
+from matplotlib.figure import Figure
+from matplotlib.patches import Patch
 
 import rmtpy.simulations as simulations
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
+from rmtpy.simulations.form_factors import FormFactorsData
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
     ResonanceHistogramPlot,
 )
 from rmtpy.simulations.spectral_statistics import SpectralStatisticsSimulation
 from rmtpy.simulations.spectral_statistics.spectral_form_factors import (
-    FormFactorsData,
-    FormFactorsPlot,
+    SpectralFormFactorsPlot,
 )
 from rmtpy.simulations.spectral_statistics.spectral_histogram import SpectralHistogramPlot
 from rmtpy.simulations.time_delay_statistics import TimeDelayStatisticsSimulation
+from rmtpy.simulations.time_delay_statistics.spectral_form_factors_overlay import (
+    SpectralFormFactorsOverlay,
+)
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
     UnfoldedTimeDelayHistogramPlot,
-)
-from rmtpy.simulations.time_delay_statistics.time_delay_histogram.time_delay_histogram_plot import (
-    SpectralFormFactorsOverlay,
 )
 from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
     TransmissionCoefficientsData,
@@ -61,19 +64,57 @@ class OutputPlot(Plot[Data]):
     @override
     def plot(self, path: str | Path) -> None:
         self.build_figure()
-        _ = self.ax.plot([0.0, 1.0], [1.0, 2.0])
+        draw_line = cast(Callable[..., object], self.ax.plot)
+        _ = draw_line([0.0, 1.0], [1.0, 2.0])
         self.finish_plot(path)
 
 
 class PlotTests(unittest.TestCase):
+    def test_rendered_legend_uses_instance_styles_and_finalized_density_label(
+        self,
+    ) -> None:
+        simulation = build_simulation("spectral", max_degree=0)
+        assert isinstance(simulation, SpectralStatisticsSimulation)
+        simulation.execute()
+        plot = SpectralHistogramPlot(
+            data=simulation.raw_buffers.levels,
+            context=simulation.manifest,
+            histogram_color="Magenta",
+            pdf_color="ForestGreen",
+            pdf_width=2.5,
+        )
+
+        def save_figure(_figure: Figure, path: str | Path, **_options: object) -> None:
+            _ = Path(path).write_bytes(b"legend test")
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(Figure, "savefig", new=save_figure),
+        ):
+            plot.plot(directory)
+
+        legend = plot.ax.get_legend()
+        assert legend is not None
+        self.assertEqual(
+            tuple(text.get_text() for text in legend.get_texts()),
+            ("simulation", "polynomial weight"),
+        )
+        self.assertEqual(plot.ax.lines[0].get_color(), "ForestGreen")
+        self.assertEqual(plot.ax.lines[0].get_linewidth(), 2.5)
+        self.assertEqual(
+            cast(Patch, plot.legend.handles[0]).get_facecolor(),
+            (1.0, 0.0, 1.0, plot.histogram_alpha),
+        )
+
     @override
     def setUp(self) -> None:
         backend = matplotlib.get_backend()
         plt.switch_backend("Agg")
         self.addCleanup(plt.switch_backend, backend)
-        context = matplotlib.rc_context(
-            {"text.usetex": False, "font.family": "DejaVu Sans"}
+        rc_context = cast(
+            Callable[..., AbstractContextManager[None]], matplotlib.rc_context
         )
+        context = rc_context({"text.usetex": False, "font.family": "DejaVu Sans"})
         context.__enter__()
         self.addCleanup(context.__exit__, None, None, None)
         configuration = patch("rmtpy.simulations.base_plot._configure_matplotlib")
@@ -112,7 +153,7 @@ class PlotTests(unittest.TestCase):
                         )
                         np.testing.assert_allclose(
                             cast(FloatVector, plot.ax.lines[-1].get_ydata()),
-                            plot.data.single_realization_form_factor,
+                            plot.data.single_realiz_form_factor,
                         )
                     elif isinstance(plot.data, TransmissionCoefficientsData):
                         np.testing.assert_array_equal(
@@ -188,23 +229,29 @@ class PlotTests(unittest.TestCase):
     def test_uncertainty_bands_preserve_logarithmic_gaps_and_toggle(self) -> None:
         simulation = build_simulation("spectral")
         assert isinstance(simulation, SpectralStatisticsSimulation)
-        plot = FormFactorsPlot(
+        plot = SpectralFormFactorsPlot(
             data=simulation.raw_buffers.form_factors, context=simulation.manifest
         )
         plot.build_figure()
-        plot.ax.set_yscale("log")
+        set_yscale = cast(Callable[..., object], plot.ax.set_yscale)
+        _ = set_yscale("log")
         coordinates = np.arange(1.0, 7.0)
         means = np.array([2.0, 2.0, 0.5, 2.0, 2.0, 2.0])
         errors = np.array([0.2, 0.2, 1.0, np.nan, 0.3, 0.3])
-        with patch.object(plot.ax, "fill_between", wraps=plot.ax.fill_between) as fill:
+        with patch.object(
+            plot.ax,
+            "fill_between",
+            wraps=cast(Callable[..., object], plot.ax.fill_between),
+        ) as fill:
             plot.draw_uncertainty_band(coordinates, means, errors, color="Blue", zorder=2)
             arguments = fill.call_args
             assert arguments is not None
             np.testing.assert_array_equal(
-                arguments.kwargs["where"], [True, True, False, False, True, True]
+                cast(object, arguments.kwargs["where"]),
+                [True, True, False, False, True, True],
             )
             np.testing.assert_allclose(
-                arguments.args[1], [1.8, 1.8, np.nan, np.nan, 1.7, 1.7]
+                cast(FloatVector, arguments.args[1]), [1.8, 1.8, np.nan, np.nan, 1.7, 1.7]
             )
             plot.show_uncertainty = False
             plot.draw_uncertainty_band(coordinates, means, errors, color="Blue", zorder=2)

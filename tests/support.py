@@ -21,6 +21,11 @@ type ArchiveArray = np.ndarray[tuple[int, ...], np.dtype[np.generic]]
 type FloatArray = np.ndarray[tuple[int, ...], np.dtype[np.floating]]
 type ComplexArray = np.ndarray[tuple[int, ...], np.dtype[np.complexfloating]]
 type FloatVector = np.ndarray[tuple[int], np.dtype[np.floating]]
+
+
+type RealCurve = np.ndarray[tuple[int], np.dtype[np.floating]]
+
+
 type NumericArray = np.ndarray[
     tuple[int, ...], np.dtype[np.integer | np.floating | np.complexfloating]
 ]
@@ -42,6 +47,10 @@ FAMILIES: tuple[SimulationFamily, ...] = (
     "delays",
     "transmission",
 )
+
+
+def as_energy_argument(value: object) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+    return cast(np.ndarray[tuple[int], np.dtype[np.floating]], value)
 
 
 def build_ensemble(*, max_degree: int = 0, seed: int = 123) -> GOE:
