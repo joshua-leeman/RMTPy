@@ -33,7 +33,7 @@ ENSEMBLE_REGISTRY: dict[str, type[attrs.AttrsInstance]] = {}
 
 def _structure_hook_for_ensemble(
     source: SourceDict | RandomMatrixEnsemble,
-    _: object,
+    target_ensemble: type[RandomMatrixEnsemble],
 ) -> RandomMatrixEnsemble:
     if isinstance(source, RandomMatrixEnsemble):
         return source
@@ -52,9 +52,16 @@ def _structure_hook_for_ensemble(
         ensemble_cls = ENSEMBLE_REGISTRY[to_key_of_registry(ensemble_type)]
 
         ensemble_factory = cast(Callable[..., RandomMatrixEnsemble], ensemble_cls)
-        return ensemble_factory(**parameters)
+        ensemble = ensemble_factory(**parameters)
+    else:
+        raise TypeError("`source` is not a RandomMatrixEnsemble.")
 
-    raise TypeError("`source` is not a RandomMatrixEnsemble.")
+    if not isinstance(ensemble, target_ensemble):
+        raise TypeError(
+            f"Expected {target_ensemble.__name__}, got {type(ensemble).__name__}."
+        )
+
+    return ensemble
 
 
 def _unstructure_hook_for_ensemble(ensemble: RandomMatrixEnsemble) -> SourceDict:
@@ -101,7 +108,10 @@ class RandomMatrixEnsemble:
         ENSEMBLE_REGISTRY[to_key_of_registry(cls.__name__)] = cls
 
     @classmethod
-    def create(cls, src: SourceDict | RandomMatrixEnsemble) -> RandomMatrixEnsemble:
+    def create[EnsembleType: RandomMatrixEnsemble](
+        cls: type[EnsembleType],
+        src: SourceDict | EnsembleType,
+    ) -> EnsembleType:
         return RMT_CONVERTER.structure(src, cls)
 
     @cached_property
