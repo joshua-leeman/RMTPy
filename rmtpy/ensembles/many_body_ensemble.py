@@ -8,7 +8,8 @@ import numpy as np
 import scipy.linalg
 
 from ..conversion import RMT_CONVERTER, SourceDict
-from ..density import MAX_POLYNOMIAL_DEGREE, DensityModel, Support
+from ..density import MAX_POLYNOMIAL_DEGREE, DensityModel
+from ..grids import Support
 from ..polynomials import FloatFunction, OrthonormalPolynomials
 from ..universal import (
     connected_bulk_sff,

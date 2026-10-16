@@ -12,9 +12,8 @@ from ..conversion import (
     SourceDict,
     canonicalize_source_dict,
     to_key_of_registry,
-    to_latex,
-    to_path,
 )
+from ..naming import to_latex, to_path
 
 type SeedLike = (
     None
