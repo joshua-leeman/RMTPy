@@ -7,12 +7,26 @@ from scipy.interpolate import PchipInterpolator
 
 from ..density import (
     DensityModel,
-    array_of_floats,
     build_cdf_interpolator_from_pdf,
     unfold_values_with_cdf,
     unfold_widths_with_cdf,
 )
+from ..grids import array_of_floats
 from ..polynomials import FloatFunction
+
+POLYNOMIAL_DEGREE_MIN: int = 1
+
+
+POLYNOMIAL_DEGREE_STEP: int = 1
+
+
+def truncated_polynomial_degree_range(
+    *,
+    max_degree: int,
+    min_degree: int = POLYNOMIAL_DEGREE_MIN,
+    degree_step: int = POLYNOMIAL_DEGREE_STEP,
+) -> range:
+    return range(min_degree, max_degree + 1, degree_step)
 
 
 def unfold_values(
@@ -39,6 +53,31 @@ def unfold_widths(
         cdf=cdf,
         dimension=dimension,
     )
+
+
+def unfold_time_delays(
+    time_delays: np.ndarray[tuple[int], np.dtype[np.floating]],
+    *,
+    energy: float,
+    cdf: FloatFunction,
+    dimension: int,
+) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+    valid_time_delays = time_delays[np.isfinite(time_delays) & (time_delays > 0.0)]
+    if valid_time_delays.size == 0:
+        return valid_time_delays
+
+    reciprocal_widths = np.reciprocal(valid_time_delays)
+    unfolded_widths = unfold_widths(
+        reciprocal_widths,
+        centers=np.full_like(reciprocal_widths, energy),
+        cdf=cdf,
+        dimension=dimension,
+    )
+    valid_unfolded_widths = unfolded_widths[
+        np.isfinite(unfolded_widths) & (unfolded_widths > 0.0)
+    ]
+
+    return np.reciprocal(valid_unfolded_widths)
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
