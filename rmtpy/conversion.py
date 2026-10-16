@@ -5,6 +5,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -35,7 +36,7 @@ RMT_CONVERTER.register_structure_hook(np.dtype, _structure_dtype)
 RMT_CONVERTER.register_unstructure_hook(np.dtype, _unstructure_dtype)
 
 
-class StringEnum(StrEnum):
+class FunctionalStringEnum(StrEnum):
     @classmethod
     def has_value(cls, value: object, /) -> bool:
         return value in cls._value2member_map_
@@ -112,6 +113,27 @@ def to_path(instance: attrs.AttrsInstance, /, *, root: Path) -> Path:
             raise ValueError("Attribute 'dir_name' must be a string.")
 
     return root
+
+
+def replace_nested_seeds(value: object, *, replacement: object = None) -> object:
+    if isinstance(value, dict):
+        altered_dict: dict[str, object] = {}
+        for key, item in cast(dict[str, object], value).items():
+            if key == "seed":
+                altered_dict[key] = deepcopy(replacement)
+            else:
+                altered_dict[key] = replace_nested_seeds(item, replacement=replacement)
+
+        return altered_dict
+
+    if isinstance(value, list):
+        altered_list: list[object] = []
+        for item in cast(list[object], value):
+            altered_list.append(replace_nested_seeds(item, replacement=replacement))
+
+        return altered_list
+
+    return deepcopy(value)
 
 
 def canonicalize_source_dict(
