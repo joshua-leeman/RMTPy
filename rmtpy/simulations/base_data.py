@@ -1,261 +1,249 @@
-import json
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
-from typing import TypeAliasType, cast, get_args, get_origin, get_type_hints
+from typing import ClassVar, SupportsIndex, cast, get_args, get_type_hints, override
 
 import attrs
 import numpy as np
 
-from ..conversion import AttrsFields, import_rmtpy_object, numpy_savez_serializer
-from ..ensembles import RandomMatrixEnsemble
-
-SAVED_CLASS_MODULE: str = "__module__"
-SAVED_CLASS_QUALNAME: str = "__qualname__"
-
-
-def load_saved_data(directory: str | Path) -> dict[str, Data]:
-    loaded_data: dict[str, Data] = {}
-    for data_path in sorted(Path(directory).rglob("*_data.npz")):
-        data = Data.load(data_path)
-        if data.aggregation_key in loaded_data:
-            raise ValueError(f"Saved data `{data._file_name}` is duplicated.")
-
-        loaded_data[data.aggregation_key] = data
-
-    return loaded_data
+from ..conversion import (
+    AttrsFields,
+    FunctionalStringEnum,
+    import_rmtpy_object,
+    numpy_savez_serializer,
+)
 
 
-def graft_loaded_data(value: object, loaded_data: dict[str, Data]) -> object:
-    if isinstance(value, Data):
-        try:
-            replacement = loaded_data.pop(value.aggregation_key)
-        except KeyError as exc:
-            raise ValueError(f"Saved data `{value._file_name}` is missing.") from exc
-        if type(replacement) is not type(value):
-            raise TypeError(
-                f"Saved data `{value._file_name}` has class "
-                + f"`{type(replacement).__name__}`."
-            )
-
-        return replacement
-
-    if isinstance(value, RandomMatrixEnsemble):
-        return value
-
-    if isinstance(value, tuple):
-        items = cast(tuple[object, ...], value)
-        return tuple(graft_loaded_data(item, loaded_data) for item in items)
-
-    if isinstance(value, list):
-        items = cast(list[object], value)
-        return [graft_loaded_data(item, loaded_data) for item in items]
-
-    if attrs.has(type(value)):
-        for field in cast(AttrsFields, attrs.fields(type(value))):
-            current_attr = cast(object, getattr(value, field.name))
-            updated_attr = graft_loaded_data(current_attr, loaded_data)
-            if updated_attr is not current_attr:
-                object.__setattr__(value, field.name, updated_attr)
-
-        return value
-
-    return value
+class UnfoldingTypes(FunctionalStringEnum):
+    RAW = "raw"
+    WEIGHT = "weight"
+    VARIATE = "variate"
 
 
-def _decode_saved_value(
-    array: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
-    annotation: object,
-) -> object:
-    if annotation is None:
-        if array.ndim == 0:
-            return cast(object, array.item())
+MODULE_KEY: str = "__module__"
 
-        return array
+QUALNAME_KEY: str = "__qualname__"
 
-    while isinstance(annotation, TypeAliasType):
-        annotation = cast(object, annotation.__value__)
+DEFAULT_UNFOLDING_TYPE: str = UnfoldingTypes.RAW.value
 
-    origin = get_origin(annotation)
-    if origin is dict:
-        text = cast(object, array.item())
-        if not isinstance(text, str):
-            raise TypeError("Saved dictionary field is malformed.")
+DEFAULT_DATA_FILE_NAME: str = "data"
+DATA_FILE_NAME_ALIAS: str = "file_name"
 
-        mapping = cast(object, json.loads(text))
-        if not isinstance(mapping, dict):
-            raise TypeError("Saved dictionary field is malformed.")
 
-        decoded = cast(dict[object, object], mapping)
-        if not all(isinstance(key, str) for key in decoded):
-            raise TypeError("Saved dictionary field is malformed.")
-
-        return cast(dict[str, object], decoded)
-
-    if origin is np.ndarray:
-        return array
-
-    if origin is tuple or origin is list:
-        values = cast(object, array.tolist())
-        if not isinstance(values, list):
-            raise TypeError("Saved sequence field is malformed.")
-
-        items = cast(list[object], values)
-        if origin is tuple:
-            return tuple(items)
-
-        return items
-
-    if array.ndim != 0:
-        return array
-
-    value = cast(object, array.item())
-    if (
-        isinstance(value, float)
-        and math.isnan(value)
-        and (annotation is type(None) or type(None) in get_args(annotation))
-    ):
-        return None
-
-    return value
+def _validate_polynomial_degree(data: Data, _: object, degree: int | None) -> None:
+    if (data.unfolding == "variate") != (degree is not None):
+        raise ValueError("Only variate unfolding requires a polynomial degree.")
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class Data:
-    metadata: dict[str, object] = attrs.field(
-        factory=dict,
-        converter=dict,
-        repr=False,
-    )
+    _statistics: ClassVar[tuple[str, ...]] = ()
 
-    _file_name: str = attrs.field(
-        default="simulation",
-        alias="_file_name",
-        converter=str,
-    )
     realizs: int = attrs.field(
         default=0,
-        converter=int,
-        validator=attrs.validators.ge(0),
-        metadata={"archive_optional": True},
+        validator=(attrs.validators.instance_of(int), attrs.validators.ge(0)),
         repr=False,
     )
 
-    @property
-    def aggregation_key(self) -> str:
-        if self.metadata.get("unfolding") in {"average", "averaged"}:
-            return self._file_name.replace("_averaged_unfolded", "_average_unfolded")
+    unfolding: str = attrs.field(
+        default=DEFAULT_UNFOLDING_TYPE,
+        validator=attrs.validators.in_(UnfoldingTypes),
+    )
+    polynomial_degree: int | None = attrs.field(
+        default=None,
+        validator=attrs.validators.optional(
+            (
+                attrs.validators.instance_of(int),
+                attrs.validators.ge(1),
+                _validate_polynomial_degree,
+            ),
+        ),
+    )
 
-        return self._file_name
+    statistics_computed: bool = attrs.field(
+        default=False,
+        init=False,
+        repr=False,
+    )
 
-    @property
-    def to_path(self) -> Path:
-        return Path(self._file_name) / Path(f"{self._file_name}_data.npz")
+    file_name: str = attrs.field(
+        default=DEFAULT_DATA_FILE_NAME,
+        converter=str,
+        alias=DATA_FILE_NAME_ALIAS,
+    )
 
     @classmethod
-    def load[DataType: Data](
-        cls: type[DataType],
-        path: str | Path,
-        /,
-    ) -> DataType:
+    def load[DataType: Data](cls: type[DataType], path: str | Path, /) -> DataType:
         path = Path(path)
-
         if path.is_dir():
-            path = path / f"{path.name}_data.npz"
+            path /= f"{path.name}_data.npz"
         if path.suffix != ".npz" or not path.is_file():
             raise ValueError(f"Data archive `{path}` is malformed.")
 
-        with cast(np.lib.npyio.NpzFile, np.load(path, allow_pickle=False)) as archive:
-            if (
-                SAVED_CLASS_MODULE not in archive.files
-                or SAVED_CLASS_QUALNAME not in archive.files
-            ):
+        with cast(np.lib.npyio.NpzFile, np.load(path, allow_pickle=False)) as saved_data:
+            if MODULE_KEY not in saved_data.files or QUALNAME_KEY not in saved_data.files:
                 raise ValueError("Saved data class is missing.")
 
-            module_name = cast(str, archive[SAVED_CLASS_MODULE].item())
-            qualname = cast(str, archive[SAVED_CLASS_QUALNAME].item())
+            module_name = cast(str, saved_data[MODULE_KEY].item())
+            qualname = cast(str, saved_data[QUALNAME_KEY].item())
+            loaded_data_cls = import_rmtpy_object(qualname, module_name=module_name)
+            if (
+                not isinstance(loaded_data_cls, type)
+                or not issubclass(loaded_data_cls, Data)
+                or cls not in loaded_data_cls.__mro__
+            ):
+                raise TypeError(f"`{cls.__name__}` cannot load `{qualname}`.")
 
-            loaded = import_rmtpy_object(qualname, module_name=module_name)
-            if not isinstance(loaded, type) or not issubclass(loaded, Data):
-                raise TypeError(f"Saved data `{qualname}` is malformed.")
-            if cls is not Data and not issubclass(loaded, cls):
-                raise TypeError(f"`{cls.__name__}` cannot load `{loaded.__name__}`.")
-            if cls is Data and loaded is not Data:
-                return cast(DataType, loaded.load(path))
-
-            annotations = get_type_hints(loaded)
-            arguments: dict[str, object] = {}
-            for field in cast(AttrsFields, attrs.fields(loaded)):
-                if not field.init:
-                    continue
-                if field.name not in archive.files:
-                    if field.metadata.get("archive_optional") is True:
-                        continue
-                    raise ValueError(f"Saved data is missing `{field.name}`.")
-
-                saved_data = cast(
-                    np.ndarray[tuple[int, ...], np.dtype[np.generic]],
-                    archive[field.name],
+            data_fields = cast(AttrsFields, attrs.fields(loaded_data_cls))
+            data_field_names = {field.name for field in data_fields}
+            if set(saved_data.files) != data_field_names | {MODULE_KEY, QUALNAME_KEY}:
+                raise ValueError(
+                    "Saved data fields do not match the required structure: "
+                    + f"missing={tuple(data_field_names - set(saved_data.files))}, "
+                    + f"unexpected={tuple(set(saved_data.files) - data_field_names)}.",
                 )
-                annotation = cast(object, annotations.get(field.name, field.type))
-                alias = field.name if field.alias is None else field.alias
-                arguments[alias] = _decode_saved_value(saved_data, annotation)
 
-            data_factory = cast(Callable[..., Data], loaded)
-            data = data_factory(**arguments)
-            if data.metadata.get("unfolding") == "averaged":
-                data.metadata["unfolding"] = "average"
+            data_annotations = get_type_hints(loaded_data_cls)
+            loaded_data_field_values: dict[str, object] = {}
+            for field in data_fields:
+                array = saved_data[field.name]
+                value = cast(object, array.item()) if array.ndim == 0 else array
+                if (
+                    isinstance(value, float)
+                    and math.isnan(value)
+                    and (type(None) in get_args(data_annotations[field.name]))
+                ):
+                    value = None
+                loaded_data_field_values[field.name] = value
 
-            return cast(DataType, data)
+        data_factory = cast(Callable[..., Data], loaded_data_cls)
+        data_arguments = {
+            cast(str, field.alias): loaded_data_field_values[field.name]
+            for field in data_fields
+            if field.init
+        }
+        data = data_factory(**data_arguments)
 
-    def attach_metadata(self, new_metadata: Mapping[str, object], /) -> None:
-        self.metadata.update(new_metadata)
+        for field in data_fields:
+            if field.init:
+                continue
 
-    def _aggregation_metadata(self) -> dict[str, object]:
-        return self.metadata
+            loaded_field_value = loaded_data_field_values[field.name]
 
-    def _validate_contribution(self, contribution: Data, /) -> None:
+            default_field_value = cast(object, getattr(data, field.name))
+            if isinstance(default_field_value, np.ndarray):
+                if not isinstance(loaded_field_value, np.ndarray):
+                    raise ValueError(f"Field '{field.name}' must be a NumPy array.")
+
+                if loaded_field_value.shape != default_field_value.shape:
+                    raise ValueError(f"Invalid shape for field '{field.name}'.")
+
+                if loaded_field_value.dtype.kind != default_field_value.dtype.kind:
+                    raise ValueError(f"Invalid dtype for field '{field.name}'.")
+
+                if np.any(np.isinf(loaded_field_value)):
+                    raise ValueError(f"Field '{field.name}' contains infinite values.")
+
+                arrays_are_equal = np.array_equal(loaded_field_value, default_field_value)
+                if field.name not in data._statistics and not arrays_are_equal:
+                    raise ValueError(f"Saved ndnarray '{field.name}' is inconsistent.")
+
+            object.__setattr__(data, field.name, loaded_field_value)
+
+        attrs.validate(data)
+        return cast(DataType, data)
+
+    @property
+    def to_path(self) -> Path:
+        return Path(self.file_name) / f"{self.file_name}_data.npz"
+
+    def add_data_contribution(self, contribution: Data, /) -> None:
+        object.__setattr__(self, "realizs", self.realizs + contribution.realizs)
+        self.reset_statistics()
+
+    def validate_contribution(self, contribution: Data, /) -> None:
         if type(contribution) is not type(self):
             raise TypeError(
                 f"Cannot add `{type(contribution).__name__}` to "
-                + f"`{type(self).__name__}`."
+                + f"`{type(self).__name__}`.",
             )
-        if contribution.aggregation_key != self.aggregation_key:
+        if (
+            contribution.unfolding != self.unfolding
+            or contribution.polynomial_degree != self.polynomial_degree
+        ):
             raise ValueError(
-                f"Data contribution `{contribution._file_name}` does not match "
-                + f"`{self._file_name}`."
-            )
-        if contribution._aggregation_metadata() != self._aggregation_metadata():
-            raise ValueError(
-                f"Data contribution `{self._file_name}` has incompatible metadata."
+                f"Data contribution `{type(contribution).__name__}` is incompatible."
             )
 
-    def _add_realizations(self, contribution: Data, /) -> None:
-        object.__setattr__(self, "realizs", self.realizs + contribution.realizs)
-
-    def add_contribution(self, _contribution: Data, /) -> None:
-        raise NotImplementedError(
-            f"{type(self).__name__} has not implemented contribution aggregation."
-        )
+    def reset_statistics(self) -> None:
+        object.__setattr__(self, "statistics_computed", False)
 
     def compute_statistics(self) -> None:
-        raise NotImplementedError(
-            f"{type(self).__name__} has not implemented statistic finalization."
-        )
+        object.__setattr__(self, "statistics_computed", True)
+
+    def restore(self, saved_data: Data, /) -> None:
+        self.validate_contribution(saved_data)
+        attrs.validate(saved_data)
+        for field in cast(AttrsFields, attrs.fields(type(self))):
+            saved_value = cast(object, getattr(saved_data, field.name))
+            if not isinstance(saved_value, np.ndarray):
+                object.__setattr__(self, field.name, saved_value)
+            else:
+                copied_value = saved_value.copy()
+                copied_value.flags.writeable = saved_value.flags.writeable
+                object.__setattr__(self, field.name, copied_value)
 
     def save(self, *, directory: str | Path | None = None) -> None:
         path = self.to_path if directory is None else Path(directory) / self.to_path
-
         path.parent.mkdir(parents=True, exist_ok=True)
+
         payload = cast(
-            dict[str, np.ndarray[tuple[int, ...], np.dtype[np.generic]]],
+            dict[str, np.ndarray],
             attrs.asdict(self, value_serializer=numpy_savez_serializer),
         )
-        payload[SAVED_CLASS_MODULE] = np.array(type(self).__module__)
-        payload[SAVED_CLASS_QUALNAME] = np.array(type(self).__qualname__)
-
-        for name, array in payload.items():
-            if array.dtype.hasobject:
-                raise TypeError(f"Object array `{name}` is not supported.")
-
+        payload[MODULE_KEY] = np.array(type(self).__module__)
+        payload[QUALNAME_KEY] = np.array(type(self).__qualname__)
         np.savez_compressed(path, allow_pickle=False, **payload)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Data:
+        copied = type(self).__new__(type(self))
+        memo[id(self)] = copied
+        for field in cast(AttrsFields, attrs.fields(type(self))):
+            value = cast(object, getattr(self, field.name))
+            cloned = deepcopy(value, memo)
+            if isinstance(value, np.ndarray):
+                cast(np.ndarray, cloned).flags.writeable = value.flags.writeable
+            object.__setattr__(copied, field.name, cloned)
+
+        return copied
+
+    @override
+    def __reduce_ex__(
+        self,
+        _protocol: SupportsIndex,
+    ) -> tuple[Callable[..., object], tuple[object, ...]]:
+        state = {
+            field.name: cast(object, getattr(self, field.name))
+            for field in cast(AttrsFields, attrs.fields(type(self)))
+        }
+        read_only_arrays = tuple(
+            name
+            for name, value in state.items()
+            if isinstance(value, np.ndarray) and not value.flags.writeable
+        )
+
+        def restore_pickled_data(
+            data_type: type[Data],
+            state: dict[str, object],
+            read_only_arrays: tuple[str, ...],
+        ) -> Data:
+            data = data_type.__new__(data_type)
+            for name, value in state.items():
+                object.__setattr__(data, name, value)
+            for name in read_only_arrays:
+                cast(np.ndarray, getattr(data, name)).flags.writeable = False
+            return data
+
+        pickling_metadata = (type(self), state, read_only_arrays)
+        return restore_pickled_data, pickling_metadata
