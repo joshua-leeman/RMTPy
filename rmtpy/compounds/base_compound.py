@@ -133,11 +133,14 @@ def _validate_couplings_array(
 
 
 def _structure_hook_for_compound(
-    src: SourceDict | CompoundEnsemble,
-    _: object,
+    source: SourceDict | CompoundEnsemble,
+    target_compound: type[CompoundEnsemble],
 ) -> CompoundEnsemble:
-    if isinstance(src, dict):
-        compound_dict = canonicalize_source_dict(src, registry=COMPOUND_REGISTRY)
+    if isinstance(source, CompoundEnsemble):
+        return source
+
+    if isinstance(source, dict):
+        compound_dict = canonicalize_source_dict(source, registry=COMPOUND_REGISTRY)
 
         compound_type = compound_dict["type"]
         if not isinstance(compound_type, str):
@@ -147,11 +150,18 @@ def _structure_hook_for_compound(
         if not isinstance(parameters, dict):
             raise TypeError("Configuration `parameters` must be a dictionary.")
 
-        key = to_key_of_registry(compound_type)
-        compound_factory = cast(Callable[..., CompoundEnsemble], COMPOUND_REGISTRY[key])
-        return compound_factory(**parameters)
+        compound_cls = COMPOUND_REGISTRY[to_key_of_registry(compound_type)]
+        compound_factory = cast(Callable[..., CompoundEnsemble], compound_cls)
+        compound = compound_factory(**parameters)
+    else:
+        raise TypeError("`source` is not a CompoundEnsemble.")
 
-    return src
+    if not isinstance(compound, target_compound):
+        raise TypeError(
+            f"Expected {target_compound.__name__}, got {type(compound).__name__}."
+        )
+
+    return compound
 
 
 def _unstructure_hook_for_compound(compound: CompoundEnsemble) -> SourceDict:
@@ -214,7 +224,10 @@ class CompoundEnsemble:
         COMPOUND_REGISTRY[key] = cls
 
     @classmethod
-    def create(cls, src: SourceDict | CompoundEnsemble) -> CompoundEnsemble:
+    def create[CompoundType: CompoundEnsemble](
+        cls: type[CompoundType],
+        src: SourceDict | CompoundEnsemble,
+    ) -> CompoundType:
         return RMT_CONVERTER.structure(src, cls)
 
     @cached_property
