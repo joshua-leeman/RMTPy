@@ -1,55 +1,36 @@
 import dataclasses
 from pathlib import Path
-from typing import cast, override
+from typing import override
 
 import numpy as np
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
 
-from ....ensembles import ManyBodyEnsemble
-from ...base_data import Data
-from ...base_plot import (
-    ENSEMBLE_AVERAGED_CURVE_WIDTH,
-    SPACING_REFERENCE_LABELS,
-    UNFOLDING_LABELS_BY_TYPE,
-    Plot,
-    PlotAxes,
-    PlotLegend,
-    draw_spacing_references,
-    spacing_legend_handles,
-)
+from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
+from ...plot_axes import PlotAxes
+from ...plot_legend import PlotLegend
+from ...spacing_references import SPACING_REFERENCE_LABELS, spacing_legend_handles
+from .nn_spacings_histogram_data import SpacingsHistogram
 
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
 class SpacingsHistogramAxes(PlotAxes):
-    xticks: tuple[float, ...] = (0.0, 1.0, 2.0, 3.0, 4.0)  # units of mean spacing
-    xticks_minor: tuple[float, ...] = (0.5, 1.5, 2.5, 3.5)
+    xticks: tuple[float, ...] = (0.0, 1.0, 2.0)
+    xticks_minor: tuple[float, ...] = (0.5, 1.5)
     xlabel: str = r"$s / \Delta$"
-    xtick_labels: tuple[str, ...] = (
-        r"$0.0$",
-        r"$1.0$",
-        r"$2.0$",
-        r"$3.0$",
-        r"$4.0$",
-    )
+    xtick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$")
 
-    yticks: tuple[float, ...] = (0.5, 1.0)
-    yticks_minor: tuple[float, ...] = (0.25, 0.75)
+    yticks: tuple[float, ...] = (0.5, 1.0, 1.5)
+    yticks_minor: tuple[float, ...] = (0.25, 0.75, 1.25)
     ylabel: str = r"$P(s) \Delta$"
-    ytick_labels: tuple[str, ...] = (
-        r"$0.5$",
-        r"$1.0$",
-    )
+    ytick_labels: tuple[str, ...] = ("$0.5$", "$1.0$", "$1.5$")
 
 
-@dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
-class SpacingsHistogramPlot(Plot):
-    data: Data
+@dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
+class SpacingsHistogramPlot(Plot[SpacingsHistogram]):
     axes: PlotAxes = dataclasses.field(default_factory=SpacingsHistogramAxes)
     num_points: int = 1000
 
-    xlim: tuple[float, float] = (0.0, 4.0)  # units of mean spacing
-    ylim: tuple[float, float] = (0.0, 1.2)
+    xlim: tuple[float, float] = (0.0, 2.5)
+    ylim: tuple[float, float] = (0.0, 1.5)
 
     histogram_zorder: int = 1
     histogram_alpha: float = 0.5
@@ -60,24 +41,12 @@ class SpacingsHistogramPlot(Plot):
     surmise_width: float = ENSEMBLE_AVERAGED_CURVE_WIDTH
     surmise_alpha: float = 1.0
 
-    legend_labels: tuple[str, ...] = (histogram_legend, *SPACING_REFERENCE_LABELS)
-    legend_handles: tuple[Patch | Line2D, ...] = spacing_legend_handles(
-        histogram_color=histogram_color,
-        histogram_alpha=histogram_alpha,
-        width=surmise_width,
-        alpha=surmise_alpha,
-    )
-
     def set_derived_attributes(self) -> None:
         if self._derived_attributes_are_set:
             return
 
-        self.ensemble: ManyBodyEnsemble = self.store_manifest_arg(
-            "ensemble", ManyBodyEnsemble
-        )
-
-        self.legend_labels = (self.histogram_legend, *SPACING_REFERENCE_LABELS)
-        self.legend_handles = spacing_legend_handles(
+        legend_labels = (self.histogram_legend, *SPACING_REFERENCE_LABELS)
+        legend_handles = spacing_legend_handles(
             histogram_color=self.histogram_color,
             histogram_alpha=self.histogram_alpha,
             width=self.surmise_width,
@@ -85,19 +54,22 @@ class SpacingsHistogramPlot(Plot):
         )
 
         self.legend: PlotLegend = PlotLegend(
-            handles=self.legend_handles,
-            labels=self.legend_labels,
+            handles=legend_handles,
+            labels=legend_labels,
             loc="upper right",
             bbox=(0.94, 0.95),
         )
-        self.axes.title = "NNS PDF: " + self.ensemble.to_latex
 
-        mean_spacing = cast(float, self.data.metadata["global_mean_spacing"])
+        self.axes.title = "NNS PDF: " + self.ensemble.to_latex
+        mean_spacing = self.data.global_mean_spacing
 
         self.scale_limits_and_ticks(
             x=lambda value: value * mean_spacing,
             y=lambda value: value / mean_spacing,
         )
+
+        if self.data.unfolding != "raw":
+            self.axes.title = f"{self.unfolding_label} {self.axes.title}"
 
         self._derived_attributes_are_set: bool = True
 
@@ -114,10 +86,8 @@ class SpacingsHistogramPlot(Plot):
         )
 
         spacings = np.linspace(*self.xlim, self.num_points)
-        mean_spacing = cast(float, self.data.metadata["global_mean_spacing"])
-
-        draw_spacing_references(
-            self,
+        mean_spacing = self.data.global_mean_spacing
+        self.draw_spacing_references(
             spacings,
             mean_spacing=mean_spacing,
             width=self.surmise_width,
@@ -130,105 +100,17 @@ class SpacingsHistogramPlot(Plot):
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
 class UnfoldedSpacingsHistogramAxes(PlotAxes):
-    xticks: tuple[float, ...] = (0.0, 1.0, 2.0, 3.0, 4.0)
-    xticks_minor: tuple[float, ...] = (0.5, 1.5, 2.5, 3.5)
+    xticks: tuple[float, ...] = (0.0, 1.0, 2.0)
+    xticks_minor: tuple[float, ...] = (0.5, 1.5)
     xlabel: str = r"$\sigma$"
-    xtick_labels: tuple[str, ...] = (
-        r"$0.0$",
-        r"$1.0$",
-        r"$2.0$",
-        r"$3.0$",
-        r"$4.0$",
-    )
+    xtick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$")
 
-    yticks: tuple[float, ...] = (0.5, 1.0)
-    yticks_minor: tuple[float, ...] = (0.25, 0.75)
+    yticks: tuple[float, ...] = (0.5, 1.0, 1.5)
+    yticks_minor: tuple[float, ...] = (0.25, 0.75, 1.25)
     ylabel: str = r"$P(\sigma)$"
-    ytick_labels: tuple[str, ...] = (
-        r"$0.5$",
-        r"$1.0$",
-    )
+    ytick_labels: tuple[str, ...] = ("$0.5$", "$1.0$", "$1.5$")
 
 
-@dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
-class UnfoldedSpacingsHistogramPlot(Plot):
-    data: Data
+@dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
+class UnfoldedSpacingsHistogramPlot(SpacingsHistogramPlot):
     axes: PlotAxes = dataclasses.field(default_factory=UnfoldedSpacingsHistogramAxes)
-    num_points: int = 1000
-
-    xlim: tuple[float, float] = (0.0, 4.0)
-    ylim: tuple[float, float] = (0.0, 1.2)
-
-    histogram_zorder: int = 1
-    histogram_alpha: float = 0.5
-    histogram_color: str = "Orange"
-    histogram_legend: str = "simulation"
-
-    surmise_zorder: int = 2
-    surmise_width: float = ENSEMBLE_AVERAGED_CURVE_WIDTH
-    surmise_alpha: float = 1.0
-
-    legend_labels: tuple[str, ...] = (histogram_legend, *SPACING_REFERENCE_LABELS)
-    legend_handles: tuple[Patch | Line2D, ...] = spacing_legend_handles(
-        histogram_color=histogram_color,
-        histogram_alpha=histogram_alpha,
-        width=surmise_width,
-        alpha=surmise_alpha,
-    )
-
-    def set_derived_attributes(self) -> None:
-        if self._derived_attributes_are_set:
-            return
-
-        self.ensemble: ManyBodyEnsemble = self.store_manifest_arg(
-            "ensemble", ManyBodyEnsemble
-        )
-
-        self.legend_labels = (self.histogram_legend, *SPACING_REFERENCE_LABELS)
-        self.legend_handles = spacing_legend_handles(
-            histogram_color=self.histogram_color,
-            histogram_alpha=self.histogram_alpha,
-            width=self.surmise_width,
-            alpha=self.surmise_alpha,
-        )
-
-        self.legend: PlotLegend = PlotLegend(
-            handles=self.legend_handles,
-            labels=self.legend_labels,
-            loc="upper right",
-            bbox=(0.94, 0.95),
-        )
-
-        unfolding_type = cast(str, self.data.metadata["unfolding"])
-        unfolding_label = UNFOLDING_LABELS_BY_TYPE[unfolding_type]
-        if unfolding_type != "weight":
-            unfolding_degree = self.data.metadata["polynomial_degree"]
-            title = f"{unfolding_label}({unfolding_degree})-unfolded"
-        else:
-            title = f"{unfolding_label}-unfolded"
-        self.axes.title = f"{title} NNS PDF: {self.ensemble.to_latex}"
-
-        self._derived_attributes_are_set: bool = True
-
-    @override
-    def plot(self, path: str | Path) -> None:
-        self.set_derived_attributes()
-
-        self.build_figure()
-
-        self.draw_histogram(
-            color=self.histogram_color,
-            alpha=self.histogram_alpha,
-            zorder=self.histogram_zorder,
-        )
-
-        spacings = np.linspace(0, self.xlim[1], self.num_points)
-        draw_spacing_references(
-            self,
-            spacings,
-            width=self.surmise_width,
-            alpha=self.surmise_alpha,
-            zorder=self.surmise_zorder,
-        )
-
-        self.finish_plot(path=path)

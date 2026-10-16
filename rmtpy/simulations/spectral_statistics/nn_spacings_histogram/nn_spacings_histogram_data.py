@@ -1,7 +1,10 @@
+from typing import cast, override
+
 import attrs
 
 from ....ensembles import ManyBodyEnsemble
-from ....simulations.statistics import scale_support
+from ....grids import scale_support
+from ...base_data import Data
 from ...histograms import Histogram
 
 SPACING_SUPPORT_UNITS_MEAN: tuple[float, float] = (0.0, 4.0)
@@ -9,25 +12,20 @@ SPACING_SUPPORT_UNITS_MEAN: tuple[float, float] = (0.0, 4.0)
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class SpacingsHistogram(Histogram):
+    global_mean_spacing: float = attrs.field(
+        default=1.0,
+        converter=float,
+        validator=attrs.validators.gt(0.0),
+    )
+
     @classmethod
-    def create_raw(
-        cls,
-        *,
-        ensemble: ManyBodyEnsemble,
-    ) -> SpacingsHistogram:
+    def create_raw(cls, *, ensemble: ManyBodyEnsemble) -> SpacingsHistogram:
         global_mean_spacing = 2 * ensemble.spectral_radius / ensemble.dimension
-
-        raw_spacings_histogram = SpacingsHistogram(
-            _file_name="spacings_histogram",
-            support=scale_support(
-                SPACING_SUPPORT_UNITS_MEAN,
-                scale=global_mean_spacing,
-            ),
+        return cls(
+            file_name="spacings_histogram",
+            support=scale_support(SPACING_SUPPORT_UNITS_MEAN, scale=global_mean_spacing),
+            global_mean_spacing=global_mean_spacing,
         )
-        metadata = {"global_mean_spacing": global_mean_spacing}
-        raw_spacings_histogram.attach_metadata(metadata)
-
-        return raw_spacings_histogram
 
     @classmethod
     def create_unfolded(
@@ -37,13 +35,16 @@ class SpacingsHistogram(Histogram):
         unfolding: str,
         polynomial_degree: int | None = None,
     ) -> SpacingsHistogram:
-        unfolded_spacings_histogram = SpacingsHistogram(
-            _file_name=f"{file_name}",
+        return cls(
+            file_name=file_name,
             support=SPACING_SUPPORT_UNITS_MEAN,
+            unfolding=unfolding,
+            polynomial_degree=polynomial_degree,
         )
-        metadata: dict[str, int | str] = {"unfolding": unfolding}
-        if polynomial_degree is not None:
-            metadata["polynomial_degree"] = polynomial_degree
-        unfolded_spacings_histogram.attach_metadata(metadata)
 
-        return unfolded_spacings_histogram
+    @override
+    def validate_contribution(self, contribution: Data, /) -> None:
+        super().validate_contribution(contribution)
+        contribution = cast(SpacingsHistogram, contribution)
+        if contribution.global_mean_spacing != self.global_mean_spacing:
+            raise ValueError("Spacing contribution has an incompatible mean spacing.")
