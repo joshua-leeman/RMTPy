@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 import math
 from collections.abc import Callable, Iterator, Sequence
@@ -12,18 +13,14 @@ import numpy as np
 import scipy.linalg
 from scipy.special import jn_zeros
 
-from rmtpy.ensembles import SachdevYeKitaevEnsemble
-
 from ..conversion import (
     RMT_CONVERTER,
     SourceDict,
-    build_hashed_id,
     canonicalize_source_dict,
     to_key_of_registry,
-    to_latex,
-    to_path,
 )
 from ..density import DensityModel
+from ..ensembles import SachdevYeKitaevEnsemble
 from ..ensembles.many_body_ensemble import (
     ComplexHermitianMatrix,
     ManyBodyEnsemble,
@@ -32,7 +29,22 @@ from ..ensembles.many_body_ensemble import (
     UnitaryMatrix,
 )
 from ..ensembles.poisson_ensemble import PoissonEnsemble
+from ..naming import to_latex, to_path
 from ..universal import time_delay_pdf
+
+
+def build_hashed_id(
+    array: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
+    /,
+    *,
+    num_hex: int = 16,
+) -> str:
+    hash_object = hashlib.sha256()
+    hash_object.update(str(array.dtype).encode())
+    hash_object.update(str(array.shape).encode())
+    hash_object.update(array.tobytes())
+    return hash_object.hexdigest()[:num_hex]
+
 
 type ComplexEigenvalues = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
 type ComplexHamiltonian = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
@@ -529,7 +541,7 @@ class CompoundEnsemble:
         self,
         eigvecs: OrthogonalMatrix | UnitaryMatrix,
     ) -> tuple[CouplingMatrix, CouplingMatrix]:
-        rotated_coupling_matrix = eigvecs[:, : self.num_open_channels].copy()
+        rotated_coupling_matrix = eigvecs[: self.num_open_channels, :].T.conj()
         rotated_coupling_matrix *= self.couplings[None, :]
 
         if np.isrealobj(rotated_coupling_matrix):
