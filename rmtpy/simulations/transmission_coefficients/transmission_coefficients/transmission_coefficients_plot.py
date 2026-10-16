@@ -1,38 +1,27 @@
 import dataclasses
-from collections.abc import Callable
 from pathlib import Path
-from typing import cast, override
+from typing import override
 
 from matplotlib.lines import Line2D
 
-from ....compounds import CompoundEnsemble
-from ...base_data import Data
-from ...base_plot import (
-    ENSEMBLE_AVERAGED_CURVE_WIDTH,
-    Plot,
-    PlotAxes,
-    PlotLegend,
-    format_coupling_label,
-)
+from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot, format_coupling_label
+from ...plot_axes import PlotAxes
+from ...plot_legend import PlotLegend, curve_with_error_label
 from .transmission_coefficients_data import TransmissionCoefficientsData
 
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
 class TransmissionCoefficientsAxes(PlotAxes):
-    xticks: tuple[float, ...] = (-1.0, 0.0, 1.0)  # units of energy_0
+    xticks: tuple[float, ...] = (-1.0, 0.0, 1.0)
     xticks_minor: tuple[float, ...] = (-1.5, -0.5, 0.5, 1.5)
-    xlabel: str = r"$E / E_0$"
-    xtick_labels: tuple[str, ...] = (
-        r"$-1.0$",
-        r"$0.0$",
-        r"$+1.0$",
-    )
-    ylabel: str = r"$T_a(E)$"
+    xlabel: str = "$E / E_0$"
+    xtick_labels: tuple[str, ...] = ("$-1.0$", "$0.0$", "$+1.0$")
+
+    ylabel: str = "$T_a(E)$"
 
 
-@dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
-class TransmissionCoefficientsPlot(Plot):
-    data: Data
+@dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
+class TransmissionCoefficientsPlot(Plot[TransmissionCoefficientsData]):
     axes: PlotAxes = dataclasses.field(default_factory=TransmissionCoefficientsAxes)
 
     xlim: tuple[float, float] = (-1.8, 1.8)
@@ -43,48 +32,45 @@ class TransmissionCoefficientsPlot(Plot):
     line_alpha: float = 1.0
     line_color: str = "#7b2d26"
 
-    legend_handles: tuple[Line2D] = (
-        Line2D(
-            [0],
-            [0],
-            color=line_color,
-            alpha=line_alpha,
-            linewidth=line_width,
-        ),
-    )
-
     def set_derived_attributes(self) -> None:
         if self._derived_attributes_are_set:
             return
 
-        self.compound: CompoundEnsemble = self.store_manifest_arg(
-            "compound", CompoundEnsemble
+        legend_handles = (
+            Line2D(
+                [0],
+                [0],
+                color=self.line_color,
+                alpha=self.line_alpha,
+                linewidth=self.line_width,
+            ),
         )
+
         ensemble = self.compound.ensemble
-        channel_index = self.data.metadata["channel_index"]
+        channel_index = self.data.channel_index
 
+        self.scale_limits_and_ticks(
+            x=lambda value: (
+                value * ensemble.spectral_radius + sum(ensemble.spectral_support) / 2
+            ),
+            x_label_scale=ensemble.spectral_radius,
+        )
         self.xlim = ensemble.spectral_density.plot_range
-        self.axes.xticks = tuple(
-            value * ensemble.spectral_radius for value in self.axes.xticks
-        )
-        self.axes.xticks_minor = tuple(
-            value * ensemble.spectral_radius for value in self.axes.xticks_minor
-        )
-        self.axes.ylabel = rf"$T_{{{channel_index}}}(E)$"
-
+        self.axes.ylabel = f"$T_{{{channel_index}}}(E)$"
         coupling_label = format_coupling_label(self.compound)
 
         self.legend: PlotLegend = PlotLegend(
-            handles=self.legend_handles,
+            handles=legend_handles,
             labels=(coupling_label,),
             loc="upper right",
             bbox=(0.98, 0.95),
         )
+
         self.axes.title = (
             "Transmission Coefficients: "
             + ensemble.to_latex
-            + rf", $N_\text{{f}} = {{{self.compound.num_free_complex_fermions}}}$"
-            + rf", $a = {{{channel_index}}}$"
+            + f", $N_\\text{{f}} = {{{self.compound.num_free_complex_fermions}}}$"
+            + f", $a = {{{channel_index}}}$"
         )
 
         self._derived_attributes_are_set: bool = True
@@ -93,19 +79,30 @@ class TransmissionCoefficientsPlot(Plot):
     def plot(self, path: str | Path) -> None:
         self.set_derived_attributes()
 
-        if not isinstance(self.data, TransmissionCoefficientsData):
-            raise ValueError("Data must be a `TransmissionCoefficientsData` instance")
-
         self.build_figure()
 
-        plot = cast(Callable[..., object], self.ax.plot)
-        _ = plot(
+        self.draw_curve(
             self.data.energies,
             self.data.transmission_coefficients,
             color=self.line_color,
             alpha=self.line_alpha,
-            linewidth=self.line_width,
+            width=self.line_width,
             zorder=self.line_zorder,
+            label=self.axes.ylabel,
+        )
+        self.draw_uncertainty_band(
+            self.data.energies,
+            self.data.transmission_coefficients,
+            self.data.transmission_coefficients_standard_error,
+            color=self.line_color,
+            zorder=self.line_zorder,
+            legend_index=0,
+            legend_line=self.ax.lines[0],
+            legend_label=curve_with_error_label(
+                self.axes.ylabel,
+                f"\\delta_{{T_{{{self.data.channel_index}}}}}(E)",
+            )
+            + f", {self.legend.labels[0]}",
         )
 
         self.finish_plot(path=path)

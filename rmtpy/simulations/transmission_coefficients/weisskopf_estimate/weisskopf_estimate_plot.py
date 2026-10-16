@@ -1,39 +1,27 @@
 import dataclasses
-from collections.abc import Callable
 from pathlib import Path
-from typing import cast, override
+from typing import override
 
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FormatStrFormatter
 
-from ....compounds import CompoundEnsemble
-from ...base_data import Data
-from ...base_plot import (
-    ENSEMBLE_AVERAGED_CURVE_WIDTH,
-    Plot,
-    PlotAxes,
-    PlotLegend,
-    format_coupling_label,
-)
+from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot, format_coupling_label
+from ...plot_axes import PlotAxes
+from ...plot_legend import PlotLegend, curve_with_error_label
 from .weisskopf_estimate_data import WeisskopfEstimateData
 
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
 class WeisskopfEstimateAxes(PlotAxes):
-    xticks: tuple[float, ...] = (-1.0, 0.0, 1.0)  # units of energy_0
+    xticks: tuple[float, ...] = (-1.0, 0.0, 1.0)
     xticks_minor: tuple[float, ...] = (-0.5, 0.5)
-    xlabel: str = r"$E / E_0$"
-    xtick_labels: tuple[str, ...] = (
-        r"$-1.0$",
-        r"$0.0$",
-        r"$+1.0$",
-    )
-    ylabel: str = r"$\Gamma_{\mathrm{Weisskopf}}(E)$"
+    xlabel: str = "$E / E_0$"
+    xtick_labels: tuple[str, ...] = ("$-1.0$", "$0.0$", "$+1.0$")
+
+    ylabel: str = r"$\Gamma_{\mathrm{W}}(E)$"
 
 
-@dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
-class WeisskopfEstimatePlot(Plot):
-    data: Data
+@dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
+class WeisskopfEstimatePlot(Plot[WeisskopfEstimateData]):
     axes: PlotAxes = dataclasses.field(default_factory=WeisskopfEstimateAxes)
 
     xlim: tuple[float, float] = (-1.0, 1.0)
@@ -43,45 +31,42 @@ class WeisskopfEstimatePlot(Plot):
     line_alpha: float = 1.0
     line_color: str = "#28536b"
 
-    legend_handles: tuple[Line2D] = (
-        Line2D(
-            [0],
-            [0],
-            color=line_color,
-            alpha=line_alpha,
-            linewidth=line_width,
-        ),
-    )
-
     def set_derived_attributes(self) -> None:
         if self._derived_attributes_are_set:
             return
 
-        self.compound: CompoundEnsemble = self.store_manifest_arg(
-            "compound", CompoundEnsemble
+        legend_handles = (
+            Line2D(
+                [0],
+                [0],
+                color=self.line_color,
+                alpha=self.line_alpha,
+                linewidth=self.line_width,
+            ),
         )
+
         ensemble = self.compound.ensemble
 
+        self.scale_limits_and_ticks(
+            x=lambda value: (
+                value * ensemble.spectral_radius + sum(ensemble.spectral_support) / 2
+            ),
+            x_label_scale=ensemble.spectral_radius,
+        )
         self.xlim = ensemble.spectral_density.plot_range
-        self.axes.xticks = tuple(
-            value * ensemble.spectral_radius for value in self.axes.xticks
-        )
-        self.axes.xticks_minor = tuple(
-            value * ensemble.spectral_radius for value in self.axes.xticks_minor
-        )
-
         coupling_label = format_coupling_label(self.compound)
 
         self.legend: PlotLegend = PlotLegend(
-            handles=self.legend_handles,
+            handles=legend_handles,
             labels=(coupling_label,),
             loc="upper right",
             bbox=(0.74, 0.95),
         )
+
         self.axes.title = (
             "Weisskopf Estimate: "
             + ensemble.to_latex
-            + rf", $N_\text{{f}} = {{{self.compound.num_free_complex_fermions}}}$"
+            + f", $N_\\text{{f}} = {{{self.compound.num_free_complex_fermions}}}$"
         )
 
         self._derived_attributes_are_set: bool = True
@@ -90,21 +75,30 @@ class WeisskopfEstimatePlot(Plot):
     def plot(self, path: str | Path) -> None:
         self.set_derived_attributes()
 
-        if not isinstance(self.data, WeisskopfEstimateData):
-            raise ValueError("Data must be a `WeisskopfEstimateData` instance")
-
         self.build_figure()
 
-        self.ax.yaxis.set_major_formatter(FormatStrFormatter("%.1f"))
-
-        plot = cast(Callable[..., object], self.ax.plot)
-        _ = plot(
+        self.draw_curve(
             self.data.energies,
             self.data.weisskopf_estimate,
             color=self.line_color,
             alpha=self.line_alpha,
-            linewidth=self.line_width,
+            width=self.line_width,
             zorder=self.line_zorder,
+            label=self.axes.ylabel,
+        )
+        self.draw_uncertainty_band(
+            self.data.energies,
+            self.data.weisskopf_estimate,
+            self.data.weisskopf_estimate_standard_error,
+            color=self.line_color,
+            zorder=self.line_zorder,
+            legend_index=0,
+            legend_line=self.ax.lines[0],
+            legend_label=curve_with_error_label(
+                self.axes.ylabel,
+                r"\delta_{\Gamma_{\mathrm{W}}}(E)",
+            )
+            + f", {self.legend.labels[0]}",
         )
 
         self.finish_plot(path=path)
