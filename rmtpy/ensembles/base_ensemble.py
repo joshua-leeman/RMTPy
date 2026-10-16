@@ -50,7 +50,6 @@ def _structure_hook_for_ensemble(
             raise TypeError("Configuration `parameters` must be a dictionary.")
 
         ensemble_cls = ENSEMBLE_REGISTRY[to_key_of_registry(ensemble_type)]
-
         ensemble_factory = cast(Callable[..., RandomMatrixEnsemble], ensemble_cls)
         ensemble = ensemble_factory(**parameters)
     else:
