@@ -3,43 +3,55 @@ import os
 import re
 from collections.abc import Callable, Iterator
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import SupportsIndex, cast, override
 
 import attrs
 import numpy as np
 
-from ..conversion import (
-    AttrsFields,
-    FunctionalStringEnum,
-    SourceDict,
-    import_rmtpy_object,
-    insert_underscores,
-    json_value,
-    read_utc_time,
-    replace_nested_seeds,
-    to_key_of_registry,
-    to_path,
-    unwrap_json_value,
-)
+from ..conversion import AttrsFields, SourceDict, is_source_dict, to_key_of_registry
 from ..ensembles import RandomMatrixEnsemble
 from ..ensembles.base_ensemble import ENSEMBLE_REGISTRY
-from ..validators import is_source_dict
+from ..naming import insert_underscores, to_path
+from ..serialization import import_rmtpy_object, json_value, unwrap_json_value
 from .base_data import Data
-from .statistics import REALIZATIONS_METADATA
+from .enums import ExecutionState
+
+
+def read_utc_time() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def replace_nested_seeds(value: object, *, replacement: object = None) -> object:
+    if isinstance(value, dict):
+        altered_dict: dict[str, object] = {}
+        for key, item in cast(dict[str, object], value).items():
+            if key == "seed":
+                altered_dict[key] = deepcopy(replacement)
+            else:
+                altered_dict[key] = replace_nested_seeds(item, replacement=replacement)
+
+        return altered_dict
+
+    if isinstance(value, list):
+        altered_list: list[object] = []
+        for item in cast(list[object], value):
+            altered_list.append(replace_nested_seeds(item, replacement=replacement))
+
+        return altered_list
+
+    return deepcopy(value)
+
+
+REALIZATIONS_METADATA: dict[str, str] = {"dir_name": "realizs", "latex_name": "R"}
+
 
 DEFAULT_OUTPUT_ROOT: Path = Path("outputs")
 
 MANIFEST_FILE_NAME: str = "manifest.json"
 
 JOB_OUTPUT_DIRECTORY_PATTERN: re.Pattern[str] = re.compile(r"job_(?P<index>\d+)_outputs")
-
-
-class ExecutionState(FunctionalStringEnum):
-    NEW = "new"
-    RUNNING = "running"
-    COMPLETE = "complete"
-    FAILED = "failed"
 
 
 @attrs.frozen(kw_only=True, eq=True, weakref_slot=False)
