@@ -11,10 +11,7 @@ from ...ensembles import RandomMatrixEnsemble
 from ..base_data import Data
 from ..base_simulation import DEFAULT_OUTPUT_ROOT, Simulation
 from ..enums import ExecutionState
-from ..unfolding import (
-    TruncatedPolynomialCDFFactory,
-    truncated_polynomial_degree_range,
-)
+from ..unfolding import TruncatedPolynomialCDFFactory, truncated_polynomial_degree_range
 from .spectral_form_factors_overlay import SpectralFormFactorsOverlay
 from .time_delay_histogram import (
     TimeDelayHistogram,
