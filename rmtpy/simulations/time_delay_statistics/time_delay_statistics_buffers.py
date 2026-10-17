@@ -1,17 +1,16 @@
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 import attrs
 import numpy as np
 
 from ...polynomials import FloatFunction
 from ..base_data import Data
-from ..unfolding import (
-    unfold_time_delays,
-)
-from . import time_delay_statistics_simulation
-from .time_delay_histogram import (
-    TimeDelayHistogram,
-)
+from ..unfolding import unfold_time_delays
+from .time_delay_histogram import TimeDelayHistogram
+
+if TYPE_CHECKING:
+    from . import time_delay_statistics_simulation
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)

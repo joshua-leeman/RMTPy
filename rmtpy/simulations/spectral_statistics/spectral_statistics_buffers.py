@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from typing import override
+from typing import TYPE_CHECKING, override
 
 import attrs
 
@@ -7,9 +7,11 @@ from ...ensembles.many_body_ensemble import RealEigenvalues
 from ..base_data import Data
 from ..form_factors import FormFactorsData
 from ..statistics import nearest_neighbor_spacings
-from . import spectral_statistics_simulation
 from .nn_spacings_histogram import SpacingsHistogram
 from .spectral_histogram import SpectralHistogram
+
+if TYPE_CHECKING:
+    from . import spectral_statistics_simulation
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)

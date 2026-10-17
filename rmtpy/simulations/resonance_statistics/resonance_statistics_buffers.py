@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from typing import override
+from typing import TYPE_CHECKING, override
 
 import attrs
 import numpy as np
@@ -10,11 +10,13 @@ from ..base_data import Data
 from ..form_factors import FormFactorsData
 from ..statistics import nearest_neighbor_spacings
 from ..unfolding import unfold_values, unfold_widths
-from . import resonance_statistics_simulation
 from .complex_energy_histogram import ComplexEnergyHistogram
 from .resonance_histogram import ResonanceHistogram
 from .resonance_spacing_histogram import ResonanceSpacingHistogram
 from .width_histogram import WidthHistogram
+
+if TYPE_CHECKING:
+    from . import resonance_statistics_simulation
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
