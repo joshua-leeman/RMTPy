@@ -5,6 +5,7 @@ import numpy as np
 from scipy.special import gamma
 
 from .polynomials import gaussian_hermite_quadrature
+from .validators import validate_aligned_series
 
 
 def eigval_degeneracy(*, dyson_index: int) -> int:
@@ -104,14 +105,87 @@ def time_delay_pdf(
     heisenberg_time: float,
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
     taus = times / heisenberg_time
-    tau_plus = cast(float, (3 + np.sqrt(8)) / num_open_channels)
-    tau_minus = cast(float, (3 - np.sqrt(8)) / num_open_channels)
+    tau_plus = (3 + math.sqrt(8)) / num_open_channels
+    tau_minus = (3 - math.sqrt(8)) / num_open_channels
 
     pdf = np.zeros_like(times, dtype=np.result_type(times.dtype, np.float64))
 
-    in_support = (tau_minus < taus) & (taus < tau_plus)
-    pdf[in_support] = np.sqrt(
-        (tau_plus - taus[in_support]) * (taus[in_support] - tau_minus)
-    ) / (2 * np.pi * taus[in_support] ** 2 * heisenberg_time)
+    support = (tau_minus < taus) & (taus < tau_plus)
+    radicand = (tau_plus - taus[support]) * (taus[support] - tau_minus)
+    pdf[support] = np.sqrt(radicand) / (2 * np.pi * taus[support] ** 2 * heisenberg_time)
 
     return pdf
+
+
+def cdo_depolarization_parameter(
+    *,
+    dimension: int,
+    dyson_index: int,
+    cdo_form_factor: np.ndarray[tuple[int], np.dtype[np.floating]],
+) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+    universal_factor = dimension**2 / (dimension + 1) / (dimension + 2 / dyson_index)
+    return 1.0 - universal_factor * (1 - cdo_form_factor)
+
+
+def cdo_trace_distance(
+    *,
+    dimension: int,
+    dyson_index: int,
+    survival_prob: np.ndarray[tuple[int], np.dtype[np.floating]],
+    cdo_form_factor: np.ndarray[tuple[int], np.dtype[np.floating]],
+) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+    validate_aligned_series(cdo_form_factor, survival_prob)
+
+    depolarization = cdo_depolarization_parameter(
+        dimension=dimension,
+        dyson_index=dyson_index,
+        cdo_form_factor=cdo_form_factor,
+    )
+
+    leading_contribution = 1.0 + depolarization**2 - 2 * depolarization * survival_prob
+    subleading_contribution = (1.0 + depolarization) ** 2 / dimension
+
+    return leading_contribution + subleading_contribution
+
+
+def cdo_hilbert_schmidt_divergence(
+    *,
+    dimension: int,
+    dyson_index: int,
+    survival_prob: np.ndarray[tuple[int], np.dtype[np.floating]],
+    cdo_form_factor: np.ndarray[tuple[int], np.dtype[np.floating]],
+) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+    validate_aligned_series(cdo_form_factor, survival_prob)
+
+    depolarization = cdo_depolarization_parameter(
+        dimension=dimension,
+        dyson_index=dyson_index,
+        cdo_form_factor=cdo_form_factor,
+    )
+
+    radicand = (1.0 + depolarization) ** 2 - 4 * depolarization * survival_prob
+    leading_contribution = (1.0 - depolarization + np.sqrt(radicand)) / 2
+    subleading_contribution = -(1.0 - depolarization) / dimension
+
+    return leading_contribution + subleading_contribution
+
+
+def cdo_kullback_leibler_divergence(
+    *,
+    dimension: int,
+    dyson_index: int,
+    survival_prob: np.ndarray[tuple[int], np.dtype[np.floating]],
+    cdo_form_factor: np.ndarray[tuple[int], np.dtype[np.floating]],
+) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+    validate_aligned_series(cdo_form_factor, survival_prob)
+
+    depolarization = cdo_depolarization_parameter(
+        dimension=dimension,
+        dyson_index=dyson_index,
+        cdo_form_factor=cdo_form_factor,
+    )
+
+    regular_term = -survival_prob * np.log(1.0 + (dimension - 1) * depolarization)
+    singular_term = -(1.0 - survival_prob) * np.log(1.0 - depolarization)
+
+    return math.log(dimension) + regular_term + singular_term
