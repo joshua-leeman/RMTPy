@@ -1,4 +1,5 @@
 import json
+import math
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -147,7 +148,7 @@ def bounded_test_matrix(
     rng: np.random.Generator,
 ) -> None:
     del real_dtype
-    radius = 2 * std_dev * cast(float, np.sqrt(len(matrix)))
+    radius = 2 * std_dev * math.sqrt(len(matrix))
     matrix.fill(0.0)
     diagonal = radius * rng.uniform(-0.005, 0.005)
     off_diagonal = radius * rng.uniform(0.49, 0.51)

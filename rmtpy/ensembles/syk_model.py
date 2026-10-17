@@ -133,7 +133,7 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
     def std_dev(self) -> float:
         conventional_denominator = cast(int, self.num_majoranas ** (self.q - 1))
         variance_factor = math.factorial(self.q - 1) / conventional_denominator
-        return self.interaction_strength * cast(float, np.sqrt(variance_factor))
+        return self.interaction_strength * math.sqrt(variance_factor)
 
     @cached_property
     def majorana_fermion_basis(self) -> MajoranaFermionBasis:
@@ -158,7 +158,7 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
     @override
     def spectral_radius(self) -> float:
         radius_factor = math.comb(self.num_majoranas, self.q) / (1 - self.suppression)
-        return 2 * self.std_dev * cast(float, np.sqrt(radius_factor))
+        return 2 * self.std_dev * math.sqrt(radius_factor)
 
     @property
     @override

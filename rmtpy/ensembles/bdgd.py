@@ -1,6 +1,7 @@
+import math
 from collections.abc import Iterator
 from functools import cached_property
-from typing import ClassVar, cast, override
+from typing import ClassVar, override
 
 import attrs
 import numba
@@ -38,7 +39,7 @@ class BogoliubovDeGennesDEnsemble(WignerDysonEnsemble):
 
     @cached_property
     def std_dev(self) -> float:
-        return self.spectral_radius / 2 / cast(float, np.sqrt(self.dimension))
+        return self.spectral_radius / 2 / math.sqrt(self.dimension)
 
     @property
     @override

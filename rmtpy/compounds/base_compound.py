@@ -88,7 +88,7 @@ def order_compound_fields(
 def _compute_default_couplings(
     compound: CompoundEnsemble,
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    uniform_strength = cast(float, np.sqrt(compound.ensemble.spectral_radius))
+    uniform_strength = math.sqrt(compound.ensemble.spectral_radius)
     couplings = np.full(compound.num_open_channels, uniform_strength, order="C")
     couplings.flags.writeable = False
     return couplings
