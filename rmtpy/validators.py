@@ -28,6 +28,18 @@ def validate_array(
         )
 
 
+def validate_aligned_series(
+    series_1: np.ndarray[tuple[int], np.dtype[np.floating]],
+    series_2: np.ndarray[tuple[int], np.dtype[np.floating]],
+    /,
+) -> None:
+    if series_1.shape != series_2.shape:
+        raise ValueError(
+            "Aligned series must have identical shapes; "
+            + f"received {series_1.shape} and {series_2.shape}."
+        )
+
+
 def _validate_even_number(number: int) -> None:
     if number % 2 != 0:
         raise ValueError("`number` must be an even integer.")
