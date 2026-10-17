@@ -200,7 +200,7 @@ class TimeDelayHistogramPlot(Plot[TimeDelayHistogram]):
         scale = self.data.scale
 
         self.scale_limits_and_ticks(
-            x=lambda value: cast(float, ensemble.dimension**value * scale),
+            x=lambda value: cast(float, scale * ensemble.dimension**value),
         )
 
         if self.data.unfolding != "raw":
