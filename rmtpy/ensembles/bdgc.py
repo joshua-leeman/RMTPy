@@ -49,7 +49,10 @@ def build_symmetric_matrix(
 ) -> None:
     size = matrix.shape[0]
     for i in range(size):
-        matrix[i, i] = 2 * std_dev * rng.standard_normal(None, real_dtype)
+        matrix[i, i] = (math.sqrt(2) * std_dev) * (
+            rng.standard_normal(None, real_dtype)
+            + 1j * rng.standard_normal(None, real_dtype)
+        )
         matrix[i + 1 :, i] = std_dev * (
             rng.standard_normal(size - 1 - i, real_dtype)
             + 1j * rng.standard_normal(size - 1 - i, real_dtype)
