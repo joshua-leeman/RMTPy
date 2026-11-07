@@ -138,11 +138,11 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     ) -> Iterator[tuple[RealEigenvalues, OrthogonalMatrix | UnitaryMatrix]]:
         lapack_heev = self._pick_lapack_heev(use_complex_dtype=use_complex_dtype)
         for matrix in self.matrix_stream(realizs, use_complex_dtype=use_complex_dtype):
-            eigvals, eigvecs, _ = cast(
+            eigenvalues, eigenvectors, _ = cast(
                 tuple[RealEigenvalues, OrthogonalMatrix | UnitaryMatrix, object],
                 lapack_heev(matrix, compute_v=1, overwrite_a=True),
             )
-            yield eigvals, eigvecs
+            yield eigenvalues, eigenvectors
 
     def eigvals_stream(
         self,
@@ -152,11 +152,11 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     ) -> Iterator[RealEigenvalues]:
         lapack_heev = self._pick_lapack_heev(use_complex_dtype=use_complex_dtype)
         for matrix in self.matrix_stream(realizs, use_complex_dtype=use_complex_dtype):
-            eigvals, _, _ = cast(
+            eigenvalues, _, _ = cast(
                 tuple[RealEigenvalues, object, object],
                 lapack_heev(matrix, compute_v=0, overwrite_a=True),
             )
-            yield eigvals
+            yield eigenvalues
 
     def porter_thomas_distribution(
         self,
