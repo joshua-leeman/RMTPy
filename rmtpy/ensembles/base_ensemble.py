@@ -1,5 +1,5 @@
 import inspect
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from functools import cached_property
 from pathlib import Path
 from typing import ClassVar, cast
@@ -37,22 +37,13 @@ def _structure_hook_for_ensemble(
     if isinstance(source, RandomMatrixEnsemble):
         return source
 
-    if isinstance(source, dict):
-        ensemble_dict = canonicalize_source_dict(source, registry=ENSEMBLE_REGISTRY)
-
-        ensemble_type = ensemble_dict["type"]
-        if not isinstance(ensemble_type, str):
-            raise TypeError("Configuration `type` must be a string.")
-
-        parameters = ensemble_dict["parameters"]
-        if not isinstance(parameters, dict):
-            raise TypeError("Configuration `parameters` must be a dictionary.")
-
-        ensemble_cls = ENSEMBLE_REGISTRY[to_key_of_registry(ensemble_type)]
-        ensemble_factory = cast(Callable[..., RandomMatrixEnsemble], ensemble_cls)
-        ensemble = ensemble_factory(**parameters)
-    else:
+    if not isinstance(source, dict):
         raise TypeError("`source` is not a RandomMatrixEnsemble.")
+
+    ensemble_dict = canonicalize_source_dict(source, registry=ENSEMBLE_REGISTRY)
+    ensemble_type = cast(str, ensemble_dict["type"])
+    parameters = cast(dict[str, object], ensemble_dict["parameters"])
+    ensemble = ENSEMBLE_REGISTRY[to_key_of_registry(ensemble_type)](**parameters)
 
     if not isinstance(ensemble, target_ensemble):
         raise TypeError(
