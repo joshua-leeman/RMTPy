@@ -115,10 +115,7 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
 
     @classmethod
     @override
-    def create(
-        cls,
-        src: SourceDict | RandomMatrixEnsemble,
-    ) -> SachdevYeKitaevEnsemble:
+    def create(cls, src: SourceDict | RandomMatrixEnsemble) -> SachdevYeKitaevEnsemble:
         return RMT_CONVERTER.structure(src, cls)
 
     @cached_property
@@ -197,23 +194,6 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
     def token_name(self) -> str:
         parity = "even" if self.is_even_parity else "odd"
         return f"{super().token_name}_{self.q}_{parity}"
-
-    @override
-    def generate_matrix(
-        self,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
-        matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
-        self._build_matrix(
-            matrix,
-            self.real_dtype.type,
-            self.std_dev,
-            self._decomposed_q_monomials[0],
-            self._decomposed_q_monomials[1],
-            self.rng,
-        )
-        return matrix
 
     @override
     def matrix_stream(

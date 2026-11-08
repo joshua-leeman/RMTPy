@@ -43,16 +43,6 @@ class GaussianOrthogonalEnsemble(WignerDysonEnsemble):
         return GOE_DYSON_INDEX
 
     @override
-    def generate_matrix(
-        self,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
-        matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
-        build_goe_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
-        return matrix
-
-    @override
     def matrix_stream(
         self,
         realizs: int,

@@ -72,10 +72,7 @@ class PoissonEnsemble(ManyBodyEnsemble):
 
     @classmethod
     @override
-    def create(
-        cls,
-        src: SourceDict | RandomMatrixEnsemble,
-    ) -> PoissonEnsemble:
+    def create(cls, src: SourceDict | RandomMatrixEnsemble) -> PoissonEnsemble:
         return RMT_CONVERTER.structure(src, cls)
 
     @cached_property
@@ -104,47 +101,20 @@ class PoissonEnsemble(ManyBodyEnsemble):
 
     @property
     @override
+    def eigval_degeneracy(self) -> int:
+        return self.eigvec_ensemble.eigval_degeneracy
+
+    @property
+    @override
     def dyson_index(self) -> int:
         return POISSON_DYSON_INDEX
 
     def generate_eigenvalues(self) -> RealEigenvalues:
-        eigvals = self.rng.random(self.dimension, self.real_dtype.type)
-        eigvals -= 0.5
-        eigvals *= self.std_dev
-        return np.sort(eigvals)
-
-    @override
-    def generate_matrix(
-        self,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
-        symmetrizer = self._pick_symmetrizer(use_complex_dtype=use_complex_dtype)
-
-        lapack_heev = self._pick_lapack_heev(use_complex_dtype=use_complex_dtype)
-
-        _, eigvecs, _ = cast(
-            tuple[object, OrthogonalMatrix | UnitaryMatrix, object],
-            lapack_heev(
-                self.eigvec_ensemble.generate_matrix(
-                    use_complex_dtype=use_complex_dtype,
-                ),
-                compute_v=1,
-                overwrite_a=True,
-            ),
-        )
-        eigvals = self.generate_eigenvalues()
-
-        matrix = self.eigvec_ensemble._allocate_empty_memory_for_matrix(use_complex_dtype)
-        matrix.fill(0.0)
-
-        blas_her = self._pick_blas_her(use_complex_dtype=use_complex_dtype)
-        for mu in range(self.dimension):
-            blas_her(cast(float, eigvals[mu]), x=eigvecs[:, mu], a=matrix, overwrite_a=1)
-
-        symmetrizer(matrix)
-
-        return matrix
+        degeneracy = self.eigvec_ensemble.eigval_degeneracy
+        eigenvalues = self.rng.random(self.dimension // degeneracy, self.real_dtype.type)
+        eigenvalues -= 0.5
+        eigenvalues *= self.std_dev
+        return np.repeat(np.sort(eigenvalues), degeneracy)
 
     @override
     def matrix_stream(
@@ -153,22 +123,20 @@ class PoissonEnsemble(ManyBodyEnsemble):
         *,
         use_complex_dtype: bool = False,
     ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
-        symmetrizer = self._pick_symmetrizer(use_complex_dtype=use_complex_dtype)
-
-        matrix = self.eigvec_ensemble._allocate_empty_memory_for_matrix(use_complex_dtype)
-        matrix.fill(0.0)
-
         blas_her = self._pick_blas_her(use_complex_dtype=use_complex_dtype)
-        for eigvals, eigvecs in self.eigsys_stream(
-            realizs,
-            use_complex_dtype=use_complex_dtype,
+        symmetrizer = self._pick_symmetrizer(use_complex_dtype=use_complex_dtype)
+        matrix = self.eigvec_ensemble._allocate_empty_memory_for_matrix(use_complex_dtype)
+        for eigenvalues, eigenvectors in self.eigsys_stream(
+            realizs, use_complex_dtype=use_complex_dtype
         ):
             matrix.fill(0.0)
-            for mu in range(self.dimension):
+            for index in range(self.dimension):
                 blas_her(
-                    cast(float, eigvals[mu]), x=eigvecs[:, mu], a=matrix, overwrite_a=1
+                    cast(float, eigenvalues[index]),
+                    x=eigenvectors[:, index],
+                    a=matrix,
+                    overwrite_a=1,
                 )
-
             symmetrizer(matrix)
 
             yield matrix
@@ -180,10 +148,10 @@ class PoissonEnsemble(ManyBodyEnsemble):
         *,
         use_complex_dtype: bool = False,
     ) -> Iterator[tuple[RealEigenvalues, OrthogonalMatrix | UnitaryMatrix]]:
-        for _, eigvecs in self.eigvec_ensemble.eigsys_stream(
+        for _, eigenvectors in self.eigvec_ensemble.eigsys_stream(
             realizs, use_complex_dtype=use_complex_dtype
         ):
-            yield self.generate_eigenvalues(), eigvecs
+            yield self.generate_eigenvalues(), eigenvectors
 
     @override
     def eigvals_stream(

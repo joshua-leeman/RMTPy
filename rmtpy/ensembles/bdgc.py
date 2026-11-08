@@ -84,16 +84,6 @@ class BogoliubovDeGennesCEnsemble(WignerDysonEnsemble):
         return BDGC_TOKEN_NAME
 
     @override
-    def generate_matrix(
-        self,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> ComplexHermitianMatrix:
-        matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
-        build_bdgc_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
-        return matrix
-
-    @override
     def matrix_stream(
         self,
         realizs: int,

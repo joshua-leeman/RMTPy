@@ -114,14 +114,6 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         return rf"{{{super().latex_name}}}(N_\text{{m}} = {{{self.num_majoranas}}})"
 
     @abstractmethod
-    def generate_matrix(
-        self,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
-        raise NotImplementedError()
-
-    @abstractmethod
     def matrix_stream(
         self,
         realizs: int,
@@ -129,6 +121,13 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         use_complex_dtype: bool = False,
     ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
         raise NotImplementedError()
+
+    def generate_matrix(
+        self,
+        *,
+        use_complex_dtype: bool = False,
+    ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
+        return next(self.matrix_stream(1, use_complex_dtype=use_complex_dtype))
 
     def eigsys_stream(
         self,
