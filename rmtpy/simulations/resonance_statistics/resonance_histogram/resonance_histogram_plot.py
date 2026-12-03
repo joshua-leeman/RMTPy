@@ -1,53 +1,30 @@
 import dataclasses
 from pathlib import Path
-from typing import cast, override
+from typing import override
 
 import numpy as np
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-from ....ensembles import PoissonEnsemble, SachdevYeKitaevEnsemble
-from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot, format_coupling_label
+from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
+from ...density_plotting import configure_density_range, polynomial_weight_label
 from ...histograms import CoefficientsHistogram, finalized_coefficient_means
-from ...plot_axes import PlotAxes, latex_tick_labels, minor_ticks, nice_major_ticks
+from ...plot_axes import (
+    EnergyHistogramAxes,
+    PlotAxes,
+    latex_tick_labels,
+    minor_ticks,
+    nice_major_ticks,
+)
 from ...plot_legend import PlotLegend
 from .resonance_histogram_data import ResonanceHistogram
 
-_Y_AXIS_PADDING: float = 0.05
 _NUM_Y_MAJOR_INTERVALS: int = 5
-_POLYNOMIAL_WEIGHT_LEGEND: str = "polynomial weight"
 
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
-class ResonanceHistogramAxes(PlotAxes):
-    xticks: tuple[float, ...] = (-1.0, 0.0, 1.0)
-    xticks_minor: tuple[float, ...] = (-0.5, 0.5)
-    xlabel: str = r"$\mathcal{E} / E_0$"
-    xtick_labels: tuple[str, ...] = ("$-1.0$", "$0.0$", "$+1.0$")
-
-    yticks: tuple[float, ...] = (0.0, 1.0, 2.0)
-    yticks_minor: tuple[float, ...] = (0.0, 1.0, 2.0)
-    ylabel: str = r"$\pi E_0 \ensavg{\rho(\mathcal{E})}$"
-    ytick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$")
-
-    pois_yticks: tuple[float, ...] = (0.0, 1.0, 2.0, 3.0)
-    pois_yticks_minor: tuple[float, ...] = (0.5, 1.5, 2.5)
-    pois_ytick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$", "$3.0$")
-
-    syk2_yticks: tuple[float, ...] = tuple(range(6))
-    syk2_yticks_minor: tuple[float, ...] = tuple(value + 0.5 for value in range(6))
-    syk2_ytick_labels: tuple[str, ...] = (
-        "$0.0$",
-        "$1.0$",
-        "$2.0$",
-        "$3.0$",
-        "$4.0$",
-        "$5.0$",
-    )
-
-    syk4_yticks: tuple[float, ...] = tuple(range(3))
-    syk4_yticks_minor: tuple[float, ...] = tuple(value + 0.5 for value in range(3))
-    syk4_ytick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$")
+class ResonanceHistogramAxes(EnergyHistogramAxes):
+    pass
 
 
 @dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
@@ -61,10 +38,7 @@ class ResonanceHistogramPlot(Plot[ResonanceHistogram]):
         dataclasses.field(default=None, init=False, repr=False)
     )
     xlim: tuple[float, float] = (-1.2, 1.2)
-    ylim: tuple[float, float] = (0.0, 2.6)
-    pois_ylim: tuple[float, float] = (0.0, 1.25)
-    syk2_ylim: tuple[float, float] = (0.0, 4.0)
-    syk4_ylim: tuple[float, float] = (0.0, 2.5)
+    ylim: tuple[float, float] = (0.0, 3.25)
 
     histogram_zorder: int = 1
     histogram_alpha: float = 0.5
@@ -80,10 +54,11 @@ class ResonanceHistogramPlot(Plot[ResonanceHistogram]):
     num_points: int = 1000
 
     def set_derived_attributes(self) -> None:
+        _ = self._custom_ylim
         if self._derived_attributes_are_set:
             return
 
-        legend_labels = (self.histogram_legend, self.pdf_legend)
+        legend_labels = (self.monte_carlo_label(self.histogram_legend), self.pdf_legend)
         legend_handles = (
             Patch(color=self.histogram_color, alpha=self.histogram_alpha),
             Line2D([0], [0], color=self.pdf_color, linewidth=self.pdf_width),
@@ -97,33 +72,8 @@ class ResonanceHistogramPlot(Plot[ResonanceHistogram]):
             loc="upper right",
             bbox=(0.99, 0.95),
         )
-        coupling_label = format_coupling_label(self.compound)
 
-        self.axes.title = (
-            "Resonance PDF: "
-            + ensemble.to_latex
-            + f", $N_\\text{{f}} = {{{self.compound.num_free_complex_fermions}}}$"
-            + f", {{{coupling_label}}}"
-        )
-        axes = cast(ResonanceHistogramAxes, self.axes)
-
-        if isinstance(ensemble, PoissonEnsemble):
-            self.ylim = self.pois_ylim
-            axes.ytick_labels = axes.pois_ytick_labels
-            axes.yticks = axes.pois_yticks
-            axes.yticks_minor = axes.pois_yticks_minor
-        elif isinstance(ensemble, SachdevYeKitaevEnsemble):
-            if ensemble.q == 2:
-                self.ylim = self.syk2_ylim
-                axes.ytick_labels = axes.syk2_ytick_labels
-                axes.yticks = axes.syk2_yticks
-                axes.yticks_minor = axes.syk2_yticks_minor
-            elif ensemble.q == 4:
-                self.ylim = self.syk4_ylim
-                axes.ytick_labels = axes.syk4_ytick_labels
-                axes.yticks = axes.syk4_yticks
-                axes.yticks_minor = axes.syk4_yticks_minor
-
+        self.axes.title = self.simulation_title("Resonance PDF")
         self.scale_limits_and_ticks(
             x=lambda value: (
                 value * ensemble.spectral_radius + sum(ensemble.spectral_support) / 2
@@ -135,7 +85,10 @@ class ResonanceHistogramPlot(Plot[ResonanceHistogram]):
 
         if ensemble.max_spectral_polynomial_degree == 0:
             self._resonance_pdf = resonance_density.weight_pdf(self._resonance_centers)
-            self.legend.labels = (self.legend.labels[0], _POLYNOMIAL_WEIGHT_LEGEND)
+            self.legend.labels = (
+                self.legend.labels[0],
+                polynomial_weight_label(self.ensemble),
+            )
         else:
             coefficients = finalized_coefficient_means(
                 self.coefficient_histograms,
@@ -149,7 +102,7 @@ class ResonanceHistogramPlot(Plot[ResonanceHistogram]):
                     self._resonance_centers,
                     coeffs=coefficients,
                 )
-                self.legend.labels = (self.legend.labels[0], r"$\ensavg{\rho(E)}$")
+                self.legend.labels = (self.legend.labels[0], r"$\overline{\rho(E)}$")
 
         if self._resonance_pdf is not None and (
             not np.all(np.isfinite(self._resonance_pdf))
@@ -164,25 +117,13 @@ class ResonanceHistogramPlot(Plot[ResonanceHistogram]):
         )
         density_peak = max(histogram_peak, pdf_peak)
 
-        if density_peak > 0.0:
-            dimensionless_peak = np.pi * ensemble.spectral_radius * density_peak
-            axes.yticks = nice_major_ticks(
-                0.0,
-                dimensionless_peak * (1.0 + _Y_AXIS_PADDING),
-                num_intervals=_NUM_Y_MAJOR_INTERVALS,
-            )
-            self.ylim = (0.0, axes.yticks[-1])
-            axes.yticks_minor = minor_ticks(axes.yticks)
-            axes.ytick_labels = latex_tick_labels(axes.yticks, show_positive_sign=False)
-
-        self.scale_limits_and_ticks(
-            y=lambda value: value / np.pi / ensemble.spectral_radius,
-        )
+        configure_density_range(self, density_peak=density_peak)
 
         self._derived_attributes_are_set: bool = True
 
     @override
     def plot(self, path: str | Path) -> None:
+        _ = self._custom_ylim
         if not self._derived_attributes_are_set:
             self.set_derived_attributes()
 
@@ -202,7 +143,7 @@ class ResonanceHistogramPlot(Plot[ResonanceHistogram]):
                 alpha=self.pdf_alpha,
                 width=self.pdf_width,
                 zorder=self.pdf_zorder,
-                label=self.pdf_legend,
+                label=self.legend.labels[1],
             )
 
         self.finish_plot(path=path)
@@ -212,12 +153,12 @@ class ResonanceHistogramPlot(Plot[ResonanceHistogram]):
 class UnfoldedResonanceHistogramAxes(PlotAxes):
     xticks: tuple[float, ...] = (-0.5, 0.0, 0.5)
     xticks_minor: tuple[float, ...] = (-0.25, 0.25)
-    xlabel: str = r"$\xi / D$"
+    xlabel: str = r"$\xi_\mu / D$"
     xtick_labels: tuple[str, ...] = ("$-0.5$", "$0.0$", "$+0.5$")
 
     yticks: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5)
-    yticks_minor: tuple[float, ...] = (0.25, 0.75, 1.25, 1.75)
-    ylabel: str = r"$D \ensavg{\rho(\xi)}$"
+    yticks_minor: tuple[float, ...] = (0.25, 0.75, 1.25)
+    ylabel: str = r"$D \widehat{f}_\Xi$"
     ytick_labels: tuple[str, ...] = ("$0.0$", "$0.5$", "$1.0$", "$1.5$")
 
 
@@ -227,7 +168,7 @@ class UnfoldedResonanceHistogramPlot(Plot[ResonanceHistogram]):
     num_points: int = 1000
 
     xlim: tuple[float, float] = (-0.6, 0.6)
-    ylim: tuple[float, float] = (0.0, 1.625)
+    ylim: tuple[float, float] = (0.0, 1.5)
 
     histogram_zorder: int = 1
     histogram_alpha: float = 0.5
@@ -238,13 +179,14 @@ class UnfoldedResonanceHistogramPlot(Plot[ResonanceHistogram]):
     pdf_width: float = ENSEMBLE_AVERAGED_CURVE_WIDTH
     pdf_alpha: float = 1.0
     pdf_color: str = "Black"
-    pdf_legend: str = "theory"
+    pdf_legend: str = "uniform"
 
     def set_derived_attributes(self) -> None:
+        _ = self._custom_ylim
         if self._derived_attributes_are_set:
             return
 
-        legend_labels = (self.histogram_legend, self.pdf_legend)
+        legend_labels = (self.monte_carlo_label(self.histogram_legend), self.pdf_legend)
         legend_handles = (
             Patch(color=self.histogram_color, alpha=self.histogram_alpha),
             Line2D([0], [0], color=self.pdf_color, linewidth=self.pdf_width),
@@ -258,14 +200,20 @@ class UnfoldedResonanceHistogramPlot(Plot[ResonanceHistogram]):
             loc="upper right",
             bbox=(0.94, 0.95),
         )
-        coupling_label = format_coupling_label(self.compound)
         title = self.unfolding_label
 
-        self.axes.title = (
-            f"{title} Resonance PDF: {ensemble.to_latex}"
-            + f", $N_\\text{{f}} = {{{self.compound.num_free_complex_fermions}}}$"
-            + f", {{{coupling_label}}}"
-        )
+        self.axes.title = self.simulation_title(f"{title} Resonance PDF")
+
+        peak = float(np.max(self.data.histogram, initial=0)) * ensemble.dimension
+        if not self._custom_ylim and peak > self.ylim[1]:
+            self.axes.yticks = nice_major_ticks(
+                0, peak, num_intervals=_NUM_Y_MAJOR_INTERVALS
+            )
+            self.axes.yticks_minor = minor_ticks(self.axes.yticks)
+            self.axes.ytick_labels = latex_tick_labels(
+                self.axes.yticks, show_positive_sign=False
+            )
+            self.ylim = (0, self.axes.yticks[-1])
 
         self.scale_limits_and_ticks(
             x=lambda value: value * ensemble.dimension,
@@ -298,7 +246,7 @@ class UnfoldedResonanceHistogramPlot(Plot[ResonanceHistogram]):
             alpha=self.pdf_alpha,
             width=self.pdf_width,
             zorder=self.pdf_zorder,
-            label=self.pdf_legend,
+            label=self.legend.labels[1],
         )
 
         self.finish_plot(path=path)

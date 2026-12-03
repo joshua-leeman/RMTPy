@@ -1,8 +1,4 @@
 from .width_histogram_data import WidthHistogram
-from .width_histogram_plot import UnfoldedWidthHistogramPlot, WidthHistogramPlot
+from .width_histogram_plot import WidthHistogramPlot
 
-__all__ = [
-    "UnfoldedWidthHistogramPlot",
-    "WidthHistogram",
-    "WidthHistogramPlot",
-]
+__all__ = ["WidthHistogram", "WidthHistogramPlot"]

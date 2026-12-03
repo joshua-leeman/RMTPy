@@ -3,7 +3,4 @@ from .resonance_form_factors_plot import (
     UnfoldedResonanceFormFactorsPlot,
 )
 
-__all__ = [
-    "ResonanceFormFactorsPlot",
-    "UnfoldedResonanceFormFactorsPlot",
-]
+__all__ = ["ResonanceFormFactorsPlot", "UnfoldedResonanceFormFactorsPlot"]
