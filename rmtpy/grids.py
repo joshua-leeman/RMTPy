@@ -1,6 +1,7 @@
 import math
+import operator
 from collections.abc import Iterable, Sequence
-from typing import cast
+from typing import SupportsIndex, cast
 
 import numpy as np
 
@@ -21,6 +22,49 @@ def to_increasing_energy_grid(
 
     energies_array.flags.writeable = False
     return energies_array
+
+
+def refine_energy_grid_near_zero(
+    energies: np.ndarray[tuple[int], np.dtype[np.floating]],
+    /,
+    *,
+    half_width: float = 0.5,
+    scale: float = 0.005,
+    num_points: SupportsIndex = 101,
+) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
+    original = to_increasing_energy_grid(energies)
+    if not original[0] <= 0.0 <= original[-1]:
+        raise ValueError("`energies` must span zero.")
+    for name, value in (("half_width", half_width), ("scale", scale)):
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"`{name}` must be finite and positive.")
+    if isinstance(num_points, (bool, np.bool_)):
+        raise ValueError("`num_points` must be an odd integer of at least three.")
+    try:
+        count = operator.index(num_points)
+    except TypeError as error:
+        raise ValueError(
+            "`num_points` must be an odd integer of at least three."
+        ) from error
+    if count < 3 or count % 2 == 0:
+        raise ValueError("`num_points` must be an odd integer of at least three.")
+
+    ratio = float(half_width) / float(scale)
+    if ratio > np.finfo(np.float64).max / 2:
+        stretch = math.log(half_width) - math.log(scale) + math.log(2.0)
+        unit = np.linspace(0.0, 1.0, (count + 1) // 2)
+        positive = half_width * np.exp((unit - 1.0) * stretch)
+        positive *= -np.expm1(-2.0 * unit * stretch)
+    elif ratio == 0.0:
+        positive = half_width * np.linspace(0.0, 1.0, (count + 1) // 2)
+    else:
+        positive = scale * np.sinh(np.linspace(0.0, np.arcsinh(ratio), (count + 1) // 2))
+    positive[0], positive[-1] = 0.0, half_width
+    central = np.concatenate((-positive[:0:-1], positive))
+    central = central[(central >= original[0]) & (central <= original[-1])]
+    refined = np.unique(np.concatenate((original, central)))
+    refined[refined == 0.0] = 0.0
+    return to_increasing_energy_grid(refined)
 
 
 def to_support_pair(support: Iterable[float], /) -> tuple[float, float]:

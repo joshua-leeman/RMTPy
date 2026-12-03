@@ -9,6 +9,15 @@ from matplotlib.ticker import LogLocator, MaxNLocator
 
 from .histograms import Histogram
 
+MAJOR_TICK_STEPS: tuple[float, ...] = (1.0, 2.0, 2.5, 5.0, 10.0)
+
+
+def power_of_ten_labels(exponents: Sequence[float]) -> tuple[str, ...]:
+    return tuple(
+        "$10^{0}$" if exponent == 0 else rf"$10^{{{int(exponent):d}}}$"
+        for exponent in exponents
+    )
+
 
 class Spine(Protocol):
     def set_linewidth(self, width: float) -> object: ...
@@ -17,13 +26,11 @@ class Spine(Protocol):
 class ConfigurableAxes(Protocol):
     @property
     def spines(self) -> Mapping[str, Spine]: ...
-
     def get_xscale(self) -> str: ...
-
     def get_yscale(self) -> str: ...
-
+    def get_ylim(self) -> tuple[float, float]: ...
+    def set_ylim(self, limits: tuple[float, float], /) -> object: ...
     def set_title(self, title: str, *, fontsize: float = ...) -> object: ...
-
     def set_xlabel(self, xlabel: str, *, fontsize: float = ...) -> object: ...
 
     def set_ylabel(
@@ -34,9 +41,7 @@ class ConfigurableAxes(Protocol):
         rotation: float = ...,
         labelpad: float = ...,
     ) -> object: ...
-
     def set_xticks(self, ticks: Sequence[float], *, minor: bool = False) -> object: ...
-
     def set_yticks(self, ticks: Sequence[float], *, minor: bool = False) -> object: ...
 
     def set_xticklabels(
@@ -70,9 +75,6 @@ class ConfigurableAxes(Protocol):
         length: float = ...,
         labelsize: float = ...,
     ) -> object: ...
-
-
-MAJOR_TICK_STEPS: tuple[float, ...] = (1.0, 2.0, 2.5, 5.0, 10.0)
 
 
 def nice_major_ticks(
@@ -171,11 +173,10 @@ def configure_coefficient_histogram_axes(
     horizontal_padding = 0.5 * major_tick_step(axes.xticks)
     xlim = (axes.xticks[0] - horizontal_padding, axes.xticks[-1] + horizontal_padding)
     axes.xticks_minor = minor_ticks(axes.xticks)
-    axes.xtick_labels = latex_tick_labels(axes.xticks, show_positive_sign=True)
+    axes.xtick_labels = latex_tick_labels(axes.xticks, show_positive_sign=False)
 
     histogram_peak = float(np.max(data.histogram, initial=0.0))
-    padded_peak = histogram_peak * (1.0 + 0.05)
-    y_tick_target = padded_peak if padded_peak > 0.0 else 1.0
+    y_tick_target = histogram_peak if histogram_peak > 0.0 else 1.0
     axes.yticks = nice_major_ticks(0.0, y_tick_target)
     ylim = (0.0, axes.yticks[-1])
     axes.yticks_minor = minor_ticks(axes.yticks)
@@ -237,6 +238,18 @@ class PlotAxes:
     ytick_labels: tuple[str, ...] = ()
 
     def configure(self, axes: ConfigurableAxes) -> None:
+        vertical_limits = axes.get_ylim()
+        lower, upper = sorted(vertical_limits)
+        ytick_indices = tuple(
+            index for index, tick in enumerate(self.yticks) if lower <= tick <= upper
+        )
+        yticks = tuple(self.yticks[index] for index in ytick_indices)
+        ytick_labels = (
+            tuple(self.ytick_labels[index] for index in ytick_indices)
+            if self.ytick_labels
+            else ()
+        )
+        yticks_minor = tuple(tick for tick in self.yticks_minor if lower <= tick <= upper)
         for spine in axes.spines.values():
             _ = spine.set_linewidth(self.axes_width)
 
@@ -251,7 +264,7 @@ class PlotAxes:
         if self.xticks:
             _ = axes.set_xticks(self.xticks)
         if self.yticks:
-            _ = axes.set_yticks(self.yticks)
+            _ = axes.set_yticks(yticks)
 
         if self.xticks_minor:
             _ = axes.set_xticks(self.xticks_minor, minor=True)
@@ -267,9 +280,9 @@ class PlotAxes:
             )
 
         if self.yticks_minor:
-            _ = axes.set_yticks(self.yticks_minor, minor=True)
-        elif is_log_log and len(self.yticks) > 1:
-            y_tick_pairs = zip(self.yticks, self.yticks[1:], strict=False)
+            _ = axes.set_yticks(yticks_minor, minor=True)
+        elif is_log_log and len(yticks) > 1:
+            y_tick_pairs = zip(yticks, yticks[1:], strict=False)
             y_minor_ticks = tuple(
                 math.sqrt(left_tick * right_tick)
                 for left_tick, right_tick in y_tick_pairs
@@ -304,24 +317,52 @@ class PlotAxes:
             _ = axes.tick_params(axis="x", labelsize=self.tick_fontsize)
 
         if self.ytick_labels:
-            _ = axes.set_yticklabels(self.ytick_labels, fontsize=self.tick_fontsize)
+            _ = axes.set_yticklabels(ytick_labels, fontsize=self.tick_fontsize)
         else:
             _ = axes.tick_params(axis="y", labelsize=self.tick_fontsize)
+
+        _ = axes.set_ylim(vertical_limits)
 
 
 @dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
 class LogDimensionTimeAxes(PlotAxes):
     xticks: tuple[float, ...] = (0.0, 0.5, 1.0)
-    xlabel: str = "$u = t / t_0$"
+    xlabel: str = r"$\log_D (N_\text{m} t / t_0)$"
     xtick_labels: tuple[str, ...] = (
-        r"$N_\text{m}^{-1}$",
-        r"$D^{1/2} N_\text{m}^{-1}$",
-        r"$D N_\text{m}^{-1}$",
+        r"$0.0$",
+        r"$0.5$",
+        r"$1.0$",
     )
 
 
 @dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
 class LogDimensionUnfoldedTimeAxes(PlotAxes):
     xticks: tuple[float, ...] = (-1.0, -0.5, 0.0)
-    xlabel: str = r"$\upsilon = \tau / \tau_\text{\tiny H}$"
-    xtick_labels: tuple[str, ...] = ("$D^{-1}$", "$D^{-1/2}$", "$1$")
+    xlabel: str = r"$\log_D (\tau / \tau_\text{\tiny H})$"
+    xtick_labels: tuple[str, ...] = ("$-1.0$", "$-0.5$", "$0.0$")
+
+
+@dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
+class EnergyHistogramAxes(PlotAxes):
+    xticks: tuple[float, ...] = (-1.0, 0.0, 1.0)
+    xticks_minor: tuple[float, ...] = (-0.5, 0.5)
+    xlabel: str = r"$E_\mu / E_0$"
+    xtick_labels: tuple[str, ...] = ("$-1.0$", "$0.0$", "$+1.0$")
+
+    yticks: tuple[float, ...] = (0.0, 1.0, 2.0, 3.0)
+    yticks_minor: tuple[float, ...] = (0.5, 1.5, 2.5)
+    ylabel: str = r"$\pi E_0 \widehat{f}_{E_\mu}$"
+    ytick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$", "$3.0$")
+
+
+@dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
+class SpacingHistogramAxes(PlotAxes):
+    xticks: tuple[float, ...] = (0.0, 1.0, 2.0)
+    xticks_minor: tuple[float, ...] = (0.5, 1.5)
+    xlabel: str = r"$s / \overline{s}$"
+    xtick_labels: tuple[str, ...] = ("", "$1.0$", "$2.0$")
+
+    yticks: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5)
+    yticks_minor: tuple[float, ...] = (0.25, 0.75, 1.25)
+    ylabel: str = r"$\overline{s}\,\widehat{f}_S$"
+    ytick_labels: tuple[str, ...] = ("$0.0$", "$0.5$", "$1.0$", "$1.5$")

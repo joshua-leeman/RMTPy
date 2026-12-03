@@ -62,6 +62,10 @@ class Data:
         converter=str,
         alias=DATA_FILE_NAME_ALIAS,
     )
+    output_subdirectory: str = attrs.field(
+        default="",
+        validator=attrs.validators.matches_re(r"[A-Za-z0-9_]*\Z"),
+    )
 
     @classmethod
     def load[DataType: Data](cls: type[DataType], path: str | Path, /) -> DataType:
@@ -87,11 +91,12 @@ class Data:
 
             data_fields = cast(AttrsFields, attrs.fields(loaded_data_cls))
             data_field_names = {field.name for field in data_fields}
-            if set(saved_data.files) != data_field_names | {MODULE_KEY, QUALNAME_KEY}:
+            archive_fields = set(saved_data.files)
+            if archive_fields != data_field_names | {MODULE_KEY, QUALNAME_KEY}:
                 raise ValueError(
-                    "Saved data fields do not match the required structure: "
-                    + f"missing={tuple(data_field_names - set(saved_data.files))}, "
-                    + f"unexpected={tuple(set(saved_data.files) - data_field_names)}.",
+                    "Saved data fields do not match the required structure; rerun the simulation: "
+                    + f"missing={tuple(data_field_names - archive_fields)}, "
+                    + f"unexpected={tuple(archive_fields - data_field_names - {MODULE_KEY, QUALNAME_KEY})}.",
                 )
 
             data_annotations = get_type_hints(loaded_data_cls)
@@ -146,55 +151,9 @@ class Data:
 
     @property
     def to_path(self) -> Path:
-        return Path(self.file_name) / f"{self.file_name}_data.npz"
-
-    def add_data_contribution(self, contribution: Data, /) -> None:
-        object.__setattr__(self, "realizs", self.realizs + contribution.realizs)
-        self.reset_statistics()
-
-    def validate_contribution(self, contribution: Data, /) -> None:
-        if type(contribution) is not type(self):
-            raise TypeError(
-                f"Cannot add `{type(contribution).__name__}` to "
-                + f"`{type(self).__name__}`.",
-            )
-        if (
-            contribution.unfolding != self.unfolding
-            or contribution.polynomial_degree != self.polynomial_degree
-        ):
-            raise ValueError(
-                f"Data contribution `{type(contribution).__name__}` is incompatible."
-            )
-
-    def reset_statistics(self) -> None:
-        object.__setattr__(self, "statistics_computed", False)
-
-    def compute_statistics(self) -> None:
-        object.__setattr__(self, "statistics_computed", True)
-
-    def restore(self, saved_data: Data, /) -> None:
-        self.validate_contribution(saved_data)
-        attrs.validate(saved_data)
-        for field in cast(AttrsFields, attrs.fields(type(self))):
-            saved_value = cast(object, getattr(saved_data, field.name))
-            if not isinstance(saved_value, np.ndarray):
-                object.__setattr__(self, field.name, saved_value)
-            else:
-                copied_value = saved_value.copy()
-                copied_value.flags.writeable = saved_value.flags.writeable
-                object.__setattr__(self, field.name, copied_value)
-
-    def save(self, *, directory: str | Path | None = None) -> None:
-        path = self.to_path if directory is None else Path(directory) / self.to_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        payload = cast(
-            dict[str, np.ndarray],
-            attrs.asdict(self, value_serializer=numpy_savez_serializer),
+        return (
+            Path(self.output_subdirectory) / self.file_name / f"{self.file_name}_data.npz"
         )
-        payload[MODULE_KEY] = np.array(type(self).__module__)
-        payload[QUALNAME_KEY] = np.array(type(self).__qualname__)
-        np.savez_compressed(path, allow_pickle=False, **payload)
 
     def __deepcopy__(self, memo: dict[int, object]) -> Data:
         copied = type(self).__new__(type(self))
@@ -223,17 +182,75 @@ class Data:
             if isinstance(value, np.ndarray) and not value.flags.writeable
         )
 
-        def restore_pickled_data(
-            data_type: type[Data],
-            state: dict[str, object],
-            read_only_arrays: tuple[str, ...],
-        ) -> Data:
-            data = data_type.__new__(data_type)
-            for name, value in state.items():
-                object.__setattr__(data, name, value)
-            for name in read_only_arrays:
-                cast(np.ndarray, getattr(data, name)).flags.writeable = False
-            return data
-
         pickling_metadata = (type(self), state, read_only_arrays)
         return restore_pickled_data, pickling_metadata
+
+    def add_data_contribution(self, contribution: Data, /) -> None:
+        object.__setattr__(self, "realizs", self.realizs + contribution.realizs)
+        self._invalidate_statistics()
+
+    def validate_contribution(self, contribution: Data, /) -> None:
+        if type(contribution) is not type(self):
+            raise TypeError(
+                f"Cannot add `{type(contribution).__name__}` to "
+                + f"`{type(self).__name__}`.",
+            )
+        if (
+            contribution.unfolding != self.unfolding
+            or contribution.polynomial_degree != self.polynomial_degree
+        ):
+            raise ValueError(
+                f"Data contribution `{type(contribution).__name__}` is incompatible."
+            )
+
+    def reset_statistics(self) -> None:
+        object.__setattr__(self, "statistics_computed", False)
+        if hasattr(self, "theory_computed"):
+            object.__setattr__(self, "theory_computed", False)
+
+    def compute_statistics(self) -> None:
+        object.__setattr__(self, "statistics_computed", True)
+
+    def restore(self, saved_data: Data, /) -> None:
+        self.validate_contribution(saved_data)
+        attrs.validate(saved_data)
+        for field in cast(AttrsFields, attrs.fields(type(self))):
+            saved_value = cast(object, getattr(saved_data, field.name))
+            if not isinstance(saved_value, np.ndarray):
+                object.__setattr__(self, field.name, saved_value)
+            else:
+                copied_value = saved_value.copy()
+                copied_value.flags.writeable = saved_value.flags.writeable
+                object.__setattr__(self, field.name, copied_value)
+
+    def save(self, *, directory: str | Path | None = None) -> None:
+        path = self.to_path if directory is None else Path(directory) / self.to_path
+        self._save_archive(path)
+
+    def _invalidate_statistics(self) -> None:
+        if self.statistics_computed:
+            self.reset_statistics()
+
+    def _save_archive(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        payload = cast(
+            dict[str, np.ndarray],
+            attrs.asdict(self, value_serializer=numpy_savez_serializer),
+        )
+        payload[MODULE_KEY] = np.array(type(self).__module__)
+        payload[QUALNAME_KEY] = np.array(type(self).__qualname__)
+        np.savez_compressed(path, allow_pickle=False, **payload)
+
+
+def restore_pickled_data(
+    data_type: type[Data],
+    state: dict[str, object],
+    read_only_arrays: tuple[str, ...],
+) -> Data:
+    data = data_type.__new__(data_type)
+    for name, value in state.items():
+        object.__setattr__(data, name, value)
+    for name in read_only_arrays:
+        cast(np.ndarray, getattr(data, name)).flags.writeable = False
+    return data

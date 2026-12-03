@@ -4,13 +4,14 @@ from typing import Literal, cast
 
 from matplotlib.artist import Artist
 from matplotlib.axes import Axes
+from matplotlib.container import ErrorbarContainer
 from matplotlib.legend import Legend
 from matplotlib.legend_handler import HandlerTuple
 
 type LegendAlignment = Literal["left", "center", "right"]
 
 
-type LegendHandle = Artist | tuple[Artist, ...]
+type LegendHandle = Artist | ErrorbarContainer | tuple[Artist, ...]
 
 
 type LegendLocation = Literal[
@@ -61,10 +62,3 @@ class PlotLegend:
             if self.on_black_background:
                 for text in legend.get_texts():
                     text.set_color("white")
-
-
-def curve_with_error_label(label: str, standard_error: str, /) -> str:
-    if label.startswith("$") and label.endswith("$") and (label.count("$") == 2):
-        return f"{label[:-1]} \\pm {standard_error}$"
-
-    return f"{label} $\\pm {standard_error}$"

@@ -10,6 +10,10 @@ type FloatFunction = Callable[
     np.ndarray[tuple[int], np.dtype[np.floating]],
 ]
 
+NUM_QUADRATURES_CACHED: int = 8
+
+DEFAULT_QUADRATURE_DEGREE: int = 64
+
 
 class OrthonormalPolynomials(Protocol):
     def __call__(
@@ -19,11 +23,6 @@ class OrthonormalPolynomials(Protocol):
         *,
         degree: int,
     ) -> np.ndarray[tuple[int, int], np.dtype[np.floating]]: ...
-
-
-NUM_QUADRATURES_CACHED = 8
-
-DEFAULT_QUADRATURE_DEGREE = 64
 
 
 @lru_cache(maxsize=NUM_QUADRATURES_CACHED)

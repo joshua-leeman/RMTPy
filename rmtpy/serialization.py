@@ -9,7 +9,7 @@ from typing import cast
 import attrs
 import numpy as np
 
-from .conversion import AttrsFields, SourceDict
+from .conversion import SourceDict, source_parameters
 
 TYPE_KEY: str = "__rmtpy_manifest_type__"
 
@@ -29,13 +29,10 @@ def import_rmtpy_object(qualname: str, *, module_name: str) -> object:
 
 
 def source_dict(instance: attrs.AttrsInstance, /) -> SourceDict:
-    fields = cast(AttrsFields, attrs.fields(type(instance)))
     return {
         "type": type(instance).__name__,
         "parameters": {
-            field.name: json_value(cast(object, getattr(instance, field.name)))
-            for field in fields
-            if field.init
+            name: json_value(value) for name, value in source_parameters(instance).items()
         },
     }
 

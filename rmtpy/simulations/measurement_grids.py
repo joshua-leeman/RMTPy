@@ -1,0 +1,1 @@
+NUM_ENERGY_POINTS: int = 27

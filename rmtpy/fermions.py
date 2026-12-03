@@ -1,6 +1,7 @@
 import math
+from collections.abc import Iterable
 from functools import cached_property
-from itertools import combinations
+from itertools import chain, combinations, islice
 from typing import cast
 
 import attrs
@@ -176,79 +177,61 @@ def build_conjugated_compound_coupling_matrix(
     coupling_strengths: np.ndarray[tuple[int], np.dtype[np.floating]],
     creation_operators: MajoranaFermions,
     vacuum_state: sparse.csr_array,
-    block_slice: ParityBlockSlice,  # | FermionNumberBlockSlice,
-    dyson_index: int,
-    charge_conjugation_unitary: sparse.csr_array | None = None,
+    block_slice: ParityBlockSlice,
 ) -> sparse.csc_array:
     num_complex_fermions = len(creation_operators)
     num_open_channels = math.comb(num_complex_fermions, num_free_complex_fermions)
+    return _build_conjugated_compound_coupling_matrix(
+        occupations=combinations(range(num_complex_fermions), num_free_complex_fermions),
+        num_open_channels=num_open_channels,
+        coupling_strengths=coupling_strengths,
+        creation_operators=creation_operators,
+        vacuum_state=vacuum_state,
+        block_slice=block_slice,
+    )
 
+
+def _build_conjugated_compound_coupling_matrix(
+    *,
+    occupations: Iterable[tuple[int, ...]],
+    num_open_channels: int,
+    coupling_strengths: np.ndarray[tuple[int], np.dtype[np.floating]],
+    creation_operators: MajoranaFermions,
+    vacuum_state: sparse.csr_array,
+    block_slice: ParityBlockSlice,
+) -> sparse.csc_array:
     if coupling_strengths.shape != (num_open_channels,):
         raise ValueError(
             "`coupling_strengths` must contain one coupling per generated "
             + f"operator string; expected shape ({num_open_channels},), "
             + f"got {coupling_strengths.shape}."
         )
-    elif dyson_index == 4 and num_open_channels % 2 != 0:
-        raise ValueError(
-            "`dyson_index` == 4 requires an even number of open channels; "
-            + f"got {num_open_channels}."
-        )
-    elif dyson_index == 4 and not np.allclose(
-        coupling_strengths[::2], coupling_strengths[1::2]
-    ):
-        raise ValueError(
-            "`dyson_index` == 4 requires equal coupling strengths within each "
-            + "Kramers pair."
-        )
 
     coupling_matrix_columns: list[sparse.csr_array] = []
-    for indices in combinations(range(num_complex_fermions), num_free_complex_fermions):
+    for indices in occupations:
         state = vacuum_state
         for index in reversed(indices):
             state = creation_operators[index].dot(state)
-
-        if dyson_index == 1 and charge_conjugation_unitary is not None:
-            state = cast(sparse.csr_array, state / np.sqrt(2))
-            state += charge_conjugation_unitary.dot(state)
 
         coupling_matrix_columns.append(state[block_slice[0]])
 
     coupling_matrix = sparse.hstack(coupling_matrix_columns, format="csr")
 
-    if dyson_index == 4:
-        if charge_conjugation_unitary is None:
-            raise ValueError("Symplectic channels require charge conjugation.")
-
-        coupling_strengths = np.repeat(coupling_strengths[::2], 2)
-
-        pauli_1 = sparse.csr_array([[0, 1], [1, 0]])
-        swap_adjacent_columns = sparse.kron(
-            sparse.eye_array(num_open_channels // 2, format="csr"), pauli_1
-        )
-        coupling_matrix_columns_swapped = coupling_matrix.dot(swap_adjacent_columns)
-        charge_block = charge_conjugation_unitary[block_slice[0], :][:, block_slice[1]]
-
-        column_signs = np.ones(num_open_channels)
-        column_signs[1::2] = -1
-        coupling_matrix = coupling_matrix.dot(sparse.diags(column_signs, format="csr"))
-
-        coupling_matrix += charge_block.dot(coupling_matrix_columns_swapped)
-        coupling_matrix = cast(sparse.csr_matrix, coupling_matrix / np.sqrt(2))
-
     coupling_matrix = coupling_matrix.multiply(coupling_strengths).tocsr()
 
-    if np.allclose(np.imag(coupling_matrix.data), 0.0):
+    if not np.any(np.imag(coupling_matrix.data)):
         coupling_matrix = coupling_matrix.real
 
-    return cast(sparse.csc_array, coupling_matrix.transpose())
+    return cast(sparse.csc_array, coupling_matrix.conj().transpose())
 
 
 def build_decomposed_width_matrix(
     *,
     conjugated_coupling_matrix: sparse.csc_array,
 ) -> WidthMatrixDecomposed:
-    width_matrix = conjugated_coupling_matrix.transpose() @ conjugated_coupling_matrix
+    width_matrix = (
+        conjugated_coupling_matrix.conj().transpose() @ conjugated_coupling_matrix
+    )
     width_matrix_coo = width_matrix.tocoo()
 
     num_nonzeros = len(width_matrix_coo.data)
@@ -352,7 +335,6 @@ class MajoranaFermionBasis:
         *,
         num_free_complex_fermions: int,
         coupling_strengths: np.ndarray[tuple[int], np.dtype[np.floating]],
-        dyson_index: int = 2,
     ) -> sparse.csc_array:
         return build_conjugated_compound_coupling_matrix(
             num_free_complex_fermions=num_free_complex_fermions,
@@ -360,6 +342,35 @@ class MajoranaFermionBasis:
             creation_operators=self.complex_fermions[1],
             vacuum_state=self.vacuum_state,
             block_slice=self.parity_block_slice,
-            dyson_index=dyson_index,
-            charge_conjugation_unitary=self.charge_conjugation_unitary,
+        )
+
+    def build_conjugated_compound_coupling_matrix_for_channels(
+        self,
+        *,
+        num_open_channels: int,
+        coupling_strengths: np.ndarray[tuple[int], np.dtype[np.floating]],
+    ) -> sparse.csc_array:
+        if isinstance(num_open_channels, (bool, np.bool_)) or not isinstance(
+            num_open_channels, (int, np.integer)
+        ):
+            raise TypeError("`num_open_channels` must be an integer.")
+        if not 1 <= num_open_channels <= self.dimension // 2:
+            raise ValueError(
+                "`num_open_channels` must be between 1 and the parity-sector "
+                f"dimension {self.dimension // 2}, got {num_open_channels}."
+            )
+        particle_numbers = range(
+            0 if self.is_even_parity else 1, self.num_complex_fermions + 1, 2
+        )
+        occupations = chain.from_iterable(
+            combinations(range(self.num_complex_fermions), number)
+            for number in particle_numbers
+        )
+        return _build_conjugated_compound_coupling_matrix(
+            occupations=islice(occupations, int(num_open_channels)),
+            num_open_channels=int(num_open_channels),
+            coupling_strengths=coupling_strengths,
+            creation_operators=self.complex_fermions[1],
+            vacuum_state=self.vacuum_state,
+            block_slice=self.parity_block_slice,
         )

@@ -29,6 +29,17 @@ def to_key_of_registry(string: str, /) -> str:
     return re.sub(r"[_ ]", "", string).lower()
 
 
+def source_parameters(instance: attrs.AttrsInstance, /) -> dict[str, object]:
+    return {
+        (field.alias or field.name): cast(object, getattr(instance, field.name))
+        for field in cast(AttrsFields, attrs.fields(type(instance)))
+        if field.init
+        and not (
+            field.metadata.get("omit_if_none") and getattr(instance, field.name) is None
+        )
+    }
+
+
 def is_source_dict(_inst: object, _attr: object, configuration: object) -> None:
     if not isinstance(configuration, dict):
         raise TypeError("`configuration` must be a dict.")
@@ -72,11 +83,19 @@ def canonicalize_source_dict(
         raise ValueError(f"Unknown configuration type {type_name!r}.") from exc
 
     fields = cast(AttrsFields, attrs.fields(registered_cls))
-    init_field_names = {field.name for field in fields if field.init}
+    normalize = getattr(registered_cls, "_normalize_source_parameters", None)
+    if normalize is not None:
+        parameters = normalize(parameters)
+    init_field_names = {field.alias or field.name for field in fields if field.init}
+    required_field_names = {
+        field.alias or field.name
+        for field in fields
+        if field.init and not field.metadata.get("omit_if_none")
+    }
     parameter_names = set(parameters)
 
-    if parameter_names != init_field_names:
-        missing_init_fields = tuple(sorted(init_field_names - parameter_names))
+    if not required_field_names <= parameter_names <= init_field_names:
+        missing_init_fields = tuple(sorted(required_field_names - parameter_names))
         extra_parameters = tuple(sorted(parameter_names - init_field_names))
         raise ValueError(
             f"Invalid parameters for {registered_cls.__name__}: "

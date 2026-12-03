@@ -40,10 +40,6 @@ def validate_aligned_series(
         )
 
 
-def _validate_even_number(number: int) -> None:
+def is_even_number(_inst: object, _attr: object, number: int) -> None:
     if number % 2 != 0:
         raise ValueError("`number` must be an even integer.")
-
-
-def is_even_number(_inst: object, _attr: object, number: int) -> None:
-    _validate_even_number(number)

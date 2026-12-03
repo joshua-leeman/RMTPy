@@ -9,9 +9,9 @@ type SpacingReference = tuple[
 
 
 SPACING_REFERENCES: tuple[SpacingReference, ...] = (
-    ("GOE", 1, "#0072B2", "solid"),
-    ("GUE", 2, "#009E73", "dashed"),
-    ("GSE", 4, "#CC79A7", "dashdot"),
+    ("GOE surmise", 1, "#0072B2", "solid"),
+    ("GUE surmise", 2, "#009E73", "dashed"),
+    ("GSE surmise", 4, "#CC79A7", "dashdot"),
     ("Poisson", 0, "#000000", "dotted"),
 )
 
@@ -22,7 +22,11 @@ SPACING_REFERENCE_LABELS: tuple[str, ...] = tuple(
 
 
 def spacing_legend_handles(
-    *, histogram_color: str, histogram_alpha: float, width: float, alpha: float
+    *,
+    histogram_color: str,
+    histogram_alpha: float,
+    width: float,
+    alpha: float,
 ) -> tuple[Patch | Line2D, ...]:
     histogram_handle = Patch(color=histogram_color, alpha=histogram_alpha)
     reference_handles = tuple(
