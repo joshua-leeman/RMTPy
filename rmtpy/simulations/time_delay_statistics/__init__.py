@@ -1,4 +1,5 @@
 from .time_delay_statistics_simulation import (
+    TimeDelayStatisticsResult,
     TimeDelayStatisticsSimulation,
     load_time_delay_statistics_simulation,
     plot_time_delay_statistics_simulation,
@@ -6,6 +7,7 @@ from .time_delay_statistics_simulation import (
 )
 
 __all__ = [
+    "TimeDelayStatisticsResult",
     "TimeDelayStatisticsSimulation",
     "load_time_delay_statistics_simulation",
     "plot_time_delay_statistics_simulation",

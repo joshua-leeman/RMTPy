@@ -3,7 +3,6 @@ from pathlib import Path
 from typing import cast
 
 import attrs
-import numpy as np
 
 from ...ensembles import ManyBodyEnsemble
 from ...serialization import json_value
@@ -81,9 +80,11 @@ class SpectralFormFactorsOverlay:
 
         time_support = (data.bins[0], data.bins[-1])
         form_factor_support = (form_factors.times[0], form_factors.times[-1])
-        if not np.allclose(time_support, form_factor_support, rtol=1e-12, atol=0.0):
+        if max(time_support[0], form_factor_support[0]) >= min(
+            time_support[1], form_factor_support[1]
+        ):
             raise ValueError(
-                "Spectral form-factor and time-delay data ranges do not match.",
+                "Spectral form-factor and time-delay ranges do not overlap.",
             )
 
         return form_factors
