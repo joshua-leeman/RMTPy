@@ -50,7 +50,7 @@ def run_partial_widths_statistics_simulation(
     return simulation
 
 
-def _normalize_width_indices(
+def to_width_indices(
     width_indices: Iterable[Iterable[int]],
 ) -> tuple[tuple[int, ...], ...]:
     return tuple(
@@ -94,7 +94,7 @@ def _validate_width_indices(
 class PartialWidthsStatisticsSimulation(Simulation):
     compound: CompoundEnsemble = attrs.field(converter=CompoundEnsemble.create)
     width_indices: tuple[tuple[int, ...], ...] = attrs.field(
-        converter=_normalize_width_indices,
+        converter=to_width_indices,
         validator=_validate_width_indices,
     )
 
@@ -129,6 +129,10 @@ class PartialWidthsStatisticsSimulation(Simulation):
         return super()._root_for_outputs / self.compound.to_path
 
     @override
+    def __iter__(self) -> Iterator[Data]:
+        yield from self.width_histogram_buffers
+
+    @override
     def plot(self, directory: str | Path, /) -> None:
         if self.execution_state is not ExecutionState.COMPLETE:
             raise RuntimeError("A simulation may be plotted only after execution.")
@@ -154,19 +158,16 @@ class PartialWidthsStatisticsSimulation(Simulation):
     @override
     def _execute(self) -> None:
         for partial_widths in self.compound.partial_widths_stream(realizs=self.realizs):
-            for histogram in self.width_histogram_buffers:
-                if isinstance(histogram, PartialWidthHistogram):
-                    width = float(cast(np.floating, partial_widths[histogram.index]))
-                else:
-                    widths = cast(
-                        np.ndarray[tuple[int], np.dtype[np.floating]],
-                        partial_widths[histogram.state_index],
-                    )
-                    width = float(np.sum(widths))
-                histogram.add_histogram_contribution(np.array([width], dtype=np.float64))
+            self._accumulate_partial_widths(partial_widths)
 
         self._finalize()
 
-    @override
-    def __iter__(self) -> Iterator[Data]:
-        yield from self.width_histogram_buffers
+    def _accumulate_partial_widths(
+        self, partial_widths: np.ndarray[tuple[int, int], np.dtype[np.floating]]
+    ) -> None:
+        for histogram in self.width_histogram_buffers:
+            if isinstance(histogram, PartialWidthHistogram):
+                width = float(cast(np.floating, partial_widths[histogram.index]))
+            else:
+                width = float(np.sum(partial_widths[histogram.state_index]))
+            histogram.add_histogram_contribution(np.array([width], dtype=np.float64))

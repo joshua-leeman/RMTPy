@@ -38,6 +38,10 @@ class MeanScaledHistogram(Histogram):
         bins.flags.writeable = False
         object.__setattr__(self, "_raw_bins", bins)
 
+    @property
+    def index(self) -> tuple[int, ...]:
+        return (self.state_index,)
+
     @override
     def compute_statistics(self) -> None:
         average = self.sample_sum / self.realizs if self.realizs else 0.0
@@ -60,10 +64,6 @@ class MeanScaledHistogram(Histogram):
         bins = self._raw_bins.copy()
         bins.flags.writeable = False
         object.__setattr__(self, "bins", bins)
-
-    @property
-    def index(self) -> tuple[int, ...]:
-        return (self.state_index,)
 
     @override
     def add_histogram_contribution(
