@@ -15,7 +15,7 @@ BDGC_INITIALISM: str = "BdGC"
 
 BDGC_DYSON_INDEX: int = 2
 
-BDGC_LATEX_NAME: str = "\\text{{BdG(C)}}"
+BDGC_LATEX_NAME: str = "\\mathrm{BdG(C)}"
 
 BDGC_TOKEN_NAME: str = "BdG_C"
 
@@ -76,7 +76,7 @@ class BogoliubovDeGennesCEnsemble(WignerDysonEnsemble):
     @property
     @override
     def latex_name(self) -> str:
-        return rf"{{{BDGC_LATEX_NAME}}}({{{self.num_majoranas}}})"
+        return rf"{BDGC_LATEX_NAME}({self.num_majoranas})"
 
     @property
     @override

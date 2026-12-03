@@ -174,11 +174,10 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
     @property
     @override
     def latex_name(self) -> str:
-        parity = "even" if self.is_even_parity else "odd"
+        parity = "+" if self.is_even_parity else "-"
         return (
-            rf"{{\text{{{type(self).initialism}}}}}_{{q = {self.q}}}"
-            rf"^\text{{{parity}}}"
-            rf"(N_\text{{m}} = {{{self.num_majoranas}}})"
+            rf"\mathrm{{{type(self).initialism}}}^{{{parity}}}_{{{self.q}}}"
+            rf"({self.num_majoranas})"
         )
 
     @property

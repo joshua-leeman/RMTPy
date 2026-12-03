@@ -121,7 +121,7 @@ class RandomMatrixEnsemble:
 
     @property
     def latex_name(self) -> str:
-        return f"\\text{{{type(self).initialism}}}"
+        return f"\\mathrm{{{type(self).initialism}}}"
 
     @property
     def token_name(self) -> str:
