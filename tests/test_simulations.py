@@ -6,7 +6,6 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
-from rmtpy.compounds import CompoundEnsemble
 from rmtpy.simulations import (
     SpectralStatisticsSimulation,
     TransmissionCoefficientsSimulation,
@@ -15,16 +14,27 @@ from rmtpy.simulations.enums import ExecutionState
 from rmtpy.simulations.partial_widths_statistics import PartialWidthsStatisticsSimulation
 from rmtpy.simulations.resonance_statistics import ResonanceStatisticsSimulation
 from rmtpy.simulations.time_delay_statistics import TimeDelayStatisticsSimulation
+from tests.scattering_support import mock_references
 from tests.support import (
     FAMILIES,
     as_energy_argument,
     build_compound,
     build_simulation,
+    fake_scattering_stream,
     simulation_ensemble,
 )
 
 
 class SimulationWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(mock_references())
+        self.enterContext(
+            patch(
+                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
+                5,
+            )
+        )
+
     def test_every_family_runs_with_real_goe_and_syk_sources(self) -> None:
         for family in FAMILIES:
             for source in ("GOE", "SYK"):
@@ -54,7 +64,13 @@ class SimulationWorkflowTests(unittest.TestCase):
                         self.assertEqual(
                             tuple(
                                 buffers.polynomial_degree
-                                for buffers in simulation.var_unfolded_buffers
+                                for buffers in (
+                                    simulation.results[1.0]
+                                    if isinstance(
+                                        simulation, TimeDelayStatisticsSimulation
+                                    )
+                                    else simulation
+                                ).var_unfolded_buffers
                             ),
                             (1, 2),
                         )
@@ -129,27 +145,42 @@ class SimulationWorkflowTests(unittest.TestCase):
         for indices in ((), (0, 0), (-1,), (2,)):
             with self.subTest(channel_indices=indices), self.assertRaises(ValueError):
                 _ = TransmissionCoefficientsSimulation(
-                    compound=compound, channel_indices=indices, realizs=1
+                    correlation_indices=((0, 0, 0, 0),),
+                    coupling_multipliers=(1.0,),
+                    compound=compound,
+                    channel_indices=indices,
+                    realizs=1,
                 )
         for indices in (True, 0.5, (0, 1.0)):
             with self.subTest(channel_indices=indices), self.assertRaises(TypeError):
                 _ = TransmissionCoefficientsSimulation(
-                    compound=compound, channel_indices=indices, realizs=1
+                    correlation_indices=((0, 0, 0, 0),),
+                    coupling_multipliers=(1.0,),
+                    compound=compound,
+                    channel_indices=indices,
+                    realizs=1,
                 )
         ordered = TransmissionCoefficientsSimulation(
-            compound=compound, channel_indices=np.array([1, 0]), realizs=1
+            correlation_indices=((0, 0, 0, 0),),
+            coupling_multipliers=(1.0,),
+            compound=compound,
+            channel_indices=np.array([1, 0]),
+            realizs=1,
         )
         self.assertEqual(ordered.channel_indices, (1, 0))
         energies = np.array([-0.25, 0.25])
         delays = TimeDelayStatisticsSimulation(
-            compound=compound, energies=energies, realizs=1
+            coupling_multipliers=(1.0,), compound=compound, energies=energies, realizs=1
         )
         energies[0] = -1.0
         np.testing.assert_array_equal(delays.energies, [-0.25, 0.25])
         for invalid in ((), ((0.0, 0.1),), (np.nan,), (np.inf,), (0.1, 0.1)):
             with self.subTest(energies=invalid), self.assertRaises(ValueError):
                 _ = TimeDelayStatisticsSimulation(
-                    compound=compound, energies=as_energy_argument(invalid), realizs=1
+                    coupling_multipliers=(1.0,),
+                    compound=compound,
+                    energies=as_energy_argument(invalid),
+                    realizs=1,
                 )
         for family in FAMILIES:
             with self.subTest(family=family), self.assertRaises(ValueError):
@@ -157,15 +188,15 @@ class SimulationWorkflowTests(unittest.TestCase):
 
     def test_malformed_scattering_stream_fails_execution(self) -> None:
         simulation = TransmissionCoefficientsSimulation(
-            compound=build_compound(), channel_indices=(0,), realizs=1
+            correlation_indices=((0, 0, 0, 0),),
+            coupling_multipliers=(1.0,),
+            compound=build_compound(),
+            channel_indices=(0,),
+            realizs=1,
         )
         matrices = np.zeros((len(simulation.energies), 1, 1), dtype=np.complex128)
         with (
-            patch.object(
-                CompoundEnsemble,
-                "scattering_matrix_stream",
-                return_value=iter(((matrices, np.empty(0)),)),
-            ),
+            fake_scattering_stream(return_value=iter(((matrices, np.empty(0)),))),
             self.assertRaises(ValueError),
         ):
             simulation.execute()

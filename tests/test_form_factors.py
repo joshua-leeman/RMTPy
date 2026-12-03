@@ -1,10 +1,9 @@
 import unittest
-from typing import cast
 
 import numpy as np
 
 from rmtpy.simulations.form_factors import FormFactorsData
-from tests.support import FloatVector, RealCurve
+from tests.support import FloatVector
 
 type ComplexCurve = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
 type RealFeatureRealizations = np.ndarray[tuple[int, int, int], np.dtype[np.floating]]
@@ -42,7 +41,7 @@ def accumulate(
         gaussian_window_width=width,
     )
     for sample in samples:
-        data.compute_moment_contributions(cast(FloatVector, sample))
+        data.compute_moment_contributions(sample)
     data.compute_statistics()
     return data
 
@@ -73,64 +72,56 @@ def direct_estimates(
     else:
         weights = np.exp(-(samples**2) / (2 * data.gaussian_window_width**2))
         amplitude_scale = data.dimension
-        diagonal = cast(RealCurve, np.sum(weights**2, axis=1) / data.dimension)
-    amplitudes = cast(
-        ComplexRealizations,
+        diagonal = np.sum(weights**2, axis=1) / data.dimension
+    amplitudes = (
         np.sum(
             weights[:, :, None]
             * np.exp(-1j * samples[:, :, None] * (data.times / degeneracy)),
             axis=1,
         )
-        / amplitude_scale,
+        / amplitude_scale
     )
-    powers = cast(RealRealizations, np.abs(amplitudes) ** 2)
+    powers = np.abs(amplitudes) ** 2
     q = float(np.mean(diagonal))
-    ordinary = cast(RealCurve, np.mean(powers, axis=0))
-    connected = cast(RealCurve, np.var(amplitudes, axis=0, ddof=1))
+    ordinary = np.mean(powers, axis=0)
+    connected = np.var(amplitudes, axis=0, ddof=1)
     estimates = {
         "form_factor": ordinary / (degeneracy * q),
         "connected_form_factor": connected / (degeneracy * q),
-        "single_realiz_form_factor": cast(RealCurve, powers[0]) / (degeneracy * q),
+        "single_realiz_form_factor": powers[0] / (degeneracy * q),
     }
     if data.gaussian_window_width is None:
-        estimates["form_factor_standard_error"] = cast(
-            RealCurve, np.std(powers, axis=0, ddof=1)
-        ) / (np.sqrt(realizs) * degeneracy)
+        estimates["form_factor_standard_error"] = np.std(powers, axis=0, ddof=1) / (
+            np.sqrt(realizs) * degeneracy
+        )
         leave_one_out = np.array(
             [
-                cast(
-                    RealCurve,
-                    np.var(np.delete(amplitudes, index, axis=0), axis=0, ddof=1),
-                )
+                np.var(np.delete(amplitudes, index, axis=0), axis=0, ddof=1)
                 for index in range(realizs)
             ]
         )
         estimates["connected_form_factor_standard_error"] = (
-            np.sqrt((realizs - 1) * cast(RealCurve, np.var(leave_one_out, axis=0)))
-            / degeneracy
+            np.sqrt((realizs - 1) * np.var(leave_one_out, axis=0)) / degeneracy
         )
     else:
-        features = cast(
-            RealFeatureRealizations,
-            np.stack(
-                (
-                    amplitudes.real,
-                    amplitudes.imag,
-                    powers,
-                    np.broadcast_to(diagonal[:, None], powers.shape),
-                ),
-                axis=-1,
+        features = np.stack(
+            (
+                amplitudes.real,
+                amplitudes.imag,
+                powers,
+                np.broadcast_to(diagonal[:, None], powers.shape),
             ),
+            axis=-1,
         )
-        centered = features - cast(RealRealizations, np.mean(features, axis=0))
-        covariance_of_mean = cast(
-            RealFeatureRealizations, np.einsum("rti,rtj->tij", centered, centered)
-        ) / (realizs * (realizs - 1))
+        centered = features - np.mean(features, axis=0)
+        covariance_of_mean = np.einsum("rti,rtj->tij", centered, centered) / (
+            realizs * (realizs - 1)
+        )
         ordinary_gradient = np.zeros((data.num_times, 4))
         ordinary_gradient[:, 2] = 1 / (degeneracy * q)
         ordinary_gradient[:, 3] = -ordinary / (degeneracy * q**2)
         factor = realizs / (realizs - 1)
-        amplitude_mean = cast(ComplexCurve, np.mean(amplitudes, axis=0))
+        amplitude_mean = np.mean(amplitudes, axis=0)
         connected_gradient = np.column_stack(
             (
                 -2 * factor * amplitude_mean.real / (degeneracy * q),
@@ -143,10 +134,7 @@ def direct_estimates(
             ("form_factor_standard_error", ordinary_gradient),
             ("connected_form_factor_standard_error", connected_gradient),
         ):
-            variance = cast(
-                RealCurve,
-                np.einsum("ti,tij,tj->t", gradient, covariance_of_mean, gradient),
-            )
+            variance = np.einsum("ti,tij,tj->t", gradient, covariance_of_mean, gradient)
             estimates[name] = np.sqrt(np.maximum(variance, 0))
     return estimates
 
@@ -155,9 +143,7 @@ class FormFactorStateTests(unittest.TestCase):
     def test_uncertainty_requires_enough_realizations_and_repeated_spectra_have_zero_error(
         self,
     ) -> None:
-        realization_levels = cast(
-            RealRealizations, np.array([[-0.7, 0.2], [-0.3, 0.8], [-0.9, 0.5]])
-        )
+        realization_levels = np.array([[-0.7, 0.2], [-0.3, 0.8], [-0.9, 0.5]])
         for realization_count in range(4):
             with self.subTest(realization_count=realization_count):
                 form_factors = accumulate_form_factors(
@@ -185,9 +171,7 @@ class FormFactorStateTests(unittest.TestCase):
                             np.isnan(form_factors.connected_form_factor_standard_error)
                         )
                     )
-        form_factors = accumulate_form_factors(
-            np.tile(cast(RealCurve, realization_levels[0]), (5, 1))
-        )
+        form_factors = accumulate_form_factors(np.tile(realization_levels[0], (5, 1)))
         np.testing.assert_array_equal(
             form_factors.form_factor_standard_error, np.zeros(4)
         )
@@ -198,61 +182,38 @@ class FormFactorStateTests(unittest.TestCase):
     def test_nearly_identical_amplitudes_and_shifted_merge(self) -> None:
         for perturbation_scale in (1e-06, 1e-09, 1e-12):
             with self.subTest(perturbation_scale=perturbation_scale):
-                realization_levels = cast(
-                    RealRealizations,
-                    np.array([0.2, 0.8])[None, :]
-                    + perturbation_scale * np.arange(7)[:, None] * np.array([1.0, -0.4]),
-                )
+                realization_levels = np.array([0.2, 0.8])[
+                    None, :
+                ] + perturbation_scale * np.arange(7)[:, None] * np.array([1.0, -0.4])
                 form_factors = accumulate_form_factors(realization_levels)
-                amplitudes = cast(
-                    ComplexRealizations,
-                    np.exp(
-                        -1j * realization_levels[:, :, None] * form_factors.times
-                    ).mean(axis=1),
-                )
-                shifted_amplitudes = cast(ComplexRealizations, amplitudes - amplitudes[0])
-                direct_centered_variance = cast(
-                    RealCurve, np.var(shifted_amplitudes, axis=0, ddof=1)
-                )
+                amplitudes = np.exp(
+                    -1j * realization_levels[:, :, None] * form_factors.times
+                ).mean(axis=1)
+                shifted_amplitudes = amplitudes - amplitudes[0]
+                direct_centered_variance = np.var(shifted_amplitudes, axis=0, ddof=1)
                 np.testing.assert_allclose(
                     form_factors.connected_form_factor,
                     direct_centered_variance,
                     rtol=1e-12,
                     atol=0,
                 )
-                retained_variances = cast(
-                    RealRealizations,
-                    np.array(
-                        [
-                            cast(
-                                RealCurve,
-                                np.var(
-                                    np.delete(shifted_amplitudes, realization, axis=0),
-                                    axis=0,
-                                    ddof=1,
-                                ),
-                            )
-                            for realization in range(7)
-                        ]
-                    ),
-                )
-                direct_error = cast(
-                    RealCurve,
-                    np.sqrt(
-                        6
-                        / 7
-                        * cast(
-                            RealCurve,
-                            np.sum(
-                                (
-                                    retained_variances
-                                    - cast(RealCurve, retained_variances.mean(axis=0))
-                                )
-                                ** 2,
-                                axis=0,
-                            ),
+                retained_variances = np.array(
+                    [
+                        np.var(
+                            np.delete(shifted_amplitudes, realization, axis=0),
+                            axis=0,
+                            ddof=1,
                         )
-                    ),
+                        for realization in range(7)
+                    ]
+                )
+                direct_error = np.sqrt(
+                    6
+                    / 7
+                    * np.sum(
+                        (retained_variances - retained_variances.mean(axis=0)) ** 2,
+                        axis=0,
+                    )
                 )
                 np.testing.assert_allclose(
                     form_factors.connected_form_factor_standard_error,
@@ -307,7 +268,7 @@ class FormFactorTests(unittest.TestCase):
                     expected = direct_estimates(SPECTRA, data)
                     for name in CURVES:
                         np.testing.assert_allclose(
-                            cast(RealCurve, getattr(data, name)),
+                            getattr(data, name),
                             expected[name],
                             rtol=1e-12,
                             atol=1e-14,
@@ -315,31 +276,20 @@ class FormFactorTests(unittest.TestCase):
                     np.testing.assert_array_equal(SPECTRA, original)
                     if width is not None:
                         weights = np.exp(-(SPECTRA**2) / (2 * width**2))
-                        amplitudes = cast(
-                            ComplexRealizations,
-                            np.mean(
-                                weights[:, :, None]
-                                * np.exp(
-                                    -1j * SPECTRA[:, :, None] * (data.times / degeneracy)
-                                ),
-                                axis=1,
+                        amplitudes = np.mean(
+                            weights[:, :, None]
+                            * np.exp(
+                                -1j * SPECTRA[:, :, None] * (data.times / degeneracy)
                             ),
+                            axis=1,
                         )
-                        per_realization_normalization = cast(
-                            RealCurve,
-                            (
-                                np.mean(
-                                    cast(RealRealizations, np.abs(amplitudes) ** 2)
-                                    / (
-                                        cast(RealCurve, np.sum(weights**2, axis=1))[
-                                            :, None
-                                        ]
-                                        / 4
-                                    ),
-                                    axis=0,
-                                )
-                                / degeneracy
-                            ),
+                        per_realization_normalization = (
+                            np.mean(
+                                (np.abs(amplitudes) ** 2)
+                                / (np.sum(weights**2, axis=1)[:, None] / 4),
+                                axis=0,
+                            )
+                            / degeneracy
                         )
                         self.assertFalse(
                             np.allclose(data.form_factor, per_realization_normalization)
@@ -365,7 +315,7 @@ class FormFactorTests(unittest.TestCase):
                     expected = direct_estimates(SPECTRA, full)
                     for name in CURVES:
                         np.testing.assert_allclose(
-                            cast(RealCurve, getattr(merged, name)),
+                            getattr(merged, name),
                             expected[name],
                             rtol=1e-12,
                             atol=1e-14,

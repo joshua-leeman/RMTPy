@@ -1,10 +1,12 @@
 import json
+import pickle
 import tempfile
 import unittest
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 import attrs
 import numpy as np
@@ -14,7 +16,7 @@ from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import Simulation, SpectralStatisticsSimulation
-from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY, Data
+from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY
 from rmtpy.simulations.base_simulation import SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
 from rmtpy.simulations.form_factors import FormFactorsData
@@ -22,15 +24,21 @@ from rmtpy.simulations.histograms import Histogram
 from rmtpy.simulations.partial_widths_statistics.mean_scaled_histogram import (
     MeanScaledHistogram,
 )
+from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
+    TransmissionCoefficientsData,
+)
+from tests.scattering_support import mock_references
 from tests.support import (
     FAMILIES,
     NumericArray,
     SimulationFamily,
     StatisticsSimulation,
     archive_fields,
+    assert_data_equal,
     build_simulation,
     json_mapping,
     manifest_section,
+    no_references,
     no_sampling,
     simulation_ensemble,
 )
@@ -41,6 +49,8 @@ RUNNERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "widths": simulations.run_partial_widths_statistics_simulation,
     "delays": simulations.run_time_delay_statistics_simulation,
     "transmission": simulations.run_transmission_coefficients_simulation,
+    "cdo": simulations.run_cdo_estimate_simulation,
+    "correlations": simulations.run_scattering_correlations_simulation,
 }
 LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "spectral": simulations.load_spectral_statistics_simulation,
@@ -48,19 +58,21 @@ LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "widths": simulations.load_partial_widths_statistics_simulation,
     "delays": simulations.load_time_delay_statistics_simulation,
     "transmission": simulations.load_transmission_coefficients_simulation,
+    "cdo": simulations.load_cdo_estimate_simulation,
+    "correlations": simulations.load_scattering_correlations_simulation,
 }
 
 
-def assert_data_equal(test: unittest.TestCase, original: Data, restored: Data) -> None:
-    test.assertIs(type(restored), type(original))
-    for field in cast(AttrsFields, attrs.fields(type(original))):
-        np.testing.assert_array_equal(
-            cast(object, getattr(restored, field.name)),
-            cast(object, getattr(original, field.name)),
+class PersistenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(mock_references())
+        self.enterContext(
+            patch(
+                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
+                5,
+            )
         )
 
-
-class PersistenceTests(unittest.TestCase):
     def test_nondefault_form_factor_state_round_trips(self) -> None:
         data = FormFactorsData(
             dimension=4,
@@ -79,10 +91,45 @@ class PersistenceTests(unittest.TestCase):
                 restored = FormFactorsData.load(Path(root) / data.to_path)
             assert_data_equal(self, data, restored)
 
+    def test_syk_round_trips_with_and_without_the_former_q_directory(self) -> None:
+        for family in ("spectral", "correlations"):
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
+                simulation = build_simulation(
+                    family, source="SYK", realizs=3, max_degree=0
+                )
+                simulation.execute()
+                directory = simulation.save(root)
+                parts = directory.relative_to(root).parts
+                self.assertFalse(any(part.startswith("q_") for part in parts))
+                with no_sampling(), no_references():
+                    restored = Simulation.load(directory)
+                self.assertEqual(restored.manifest, simulation.manifest)
+                for original, loaded in zip(simulation, restored, strict=True):
+                    assert_data_equal(self, original, loaded)
+
+                split = parts.index("max_polydeg_0") + 1
+                legacy_directory = Path(root, *parts[:split], "q_4", *parts[split:])
+                legacy_directory.parent.mkdir(parents=True)
+                _ = directory.rename(legacy_directory)
+                with no_sampling(), no_references():
+                    restored = Simulation.load(legacy_directory)
+                self.assertEqual(restored.to_path, simulation.to_path)
+                self.assertEqual(restored.manifest, simulation.manifest)
+                parameters = manifest_section(
+                    restored.manifest.configuration, "parameters"
+                )
+                if family == "correlations":
+                    parameters = manifest_section(parameters, "compound", "parameters")
+                self.assertEqual(
+                    manifest_section(parameters, "ensemble", "parameters")["q"], 4
+                )
+                for original, loaded in zip(simulation, restored, strict=True):
+                    assert_data_equal(self, original, loaded)
+
     def test_public_run_and_load_helpers_round_trip_every_family(self) -> None:
         for family in FAMILIES:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                configuration = build_simulation(family)
+                configuration = build_simulation(family, coupling_multipliers=(0.5, 1.0))
                 arguments = {
                     field.name: getattr(configuration, field.name)
                     for field in cast(AttrsFields, attrs.fields(type(configuration)))
@@ -92,9 +139,12 @@ class PersistenceTests(unittest.TestCase):
                 manifest_paths = tuple(Path(root).rglob("manifest.json"))
                 self.assertEqual(len(manifest_paths), 1)
                 directory = manifest_paths[0].parent
-                with no_sampling():
+                with no_sampling(), no_references():
                     restored = LOADERS[family](directory=directory)
                     generic = Simulation.load(directory)
+                for clone in (deepcopy(restored), pickle.loads(pickle.dumps(restored))):
+                    for original, copied in zip(simulation, clone, strict=True):
+                        assert_data_equal(self, original, copied)
                 self.assertEqual(restored.manifest, simulation.manifest)
                 self.assertEqual(
                     simulation_ensemble(restored).rng_state,
@@ -105,24 +155,6 @@ class PersistenceTests(unittest.TestCase):
                 for original, loaded in zip(simulation, restored, strict=True):
                     assert_data_equal(self, original, loaded)
                     payload = archive_fields(directory / original.to_path)
-                    self.assertTrue(
-                        set(payload).isdisjoint(
-                            {
-                                "single_realization_form_factor",
-                                "realization_feature_mean",
-                                "realization_cross_products",
-                                "occupied_realization_counts",
-                            }
-                        )
-                    )
-                    for field_name in (
-                        "single_realiz_form_factor",
-                        "realiz_feature_mean",
-                        "realiz_cross_products",
-                        "occupied_realiz_counts",
-                    ):
-                        if hasattr(original, field_name):
-                            self.assertIn(field_name, payload)
                     self.assertEqual(
                         set(payload),
                         {
@@ -144,7 +176,12 @@ class PersistenceTests(unittest.TestCase):
                 sources: list[StatisticsSimulation] = []
                 directories: list[Path] = []
                 for index, (seed, realizs) in enumerate(((101, 1), (202, 3))):
-                    simulation = build_simulation(family, seed=seed, realizs=realizs)
+                    simulation = build_simulation(
+                        family,
+                        seed=seed,
+                        realizs=realizs,
+                        coupling_multipliers=(0.5, 1.0),
+                    )
                     simulation.execute()
                     directories.append(
                         simulation.save(Path(root) / f"job_{index}_outputs")
@@ -210,6 +247,18 @@ class PersistenceTests(unittest.TestCase):
                             pooled.fourier_amplitude_reference,
                             first.fourier_amplitude_reference,
                         )
+                    if isinstance(pooled, TransmissionCoefficientsData):
+                        assert isinstance(first, TransmissionCoefficientsData)
+                        self.assertEqual(
+                            len(pooled.theory_energies), len(first.theory_energies)
+                        )
+                        np.testing.assert_allclose(
+                            pooled.theory_transmission_coefficients,
+                            first.theory_transmission_coefficients,
+                        )
+                        self.assertTrue(
+                            np.all(np.isfinite(pooled.theory_transmission_coefficients))
+                        )
                     assert_data_equal(self, pooled, loaded)
                 self.assertTrue(all(directory.is_dir() for directory in directories))
 
@@ -265,10 +314,14 @@ class PersistenceTests(unittest.TestCase):
             directory = simulation.save(root)
             path = directory / next(iter(simulation)).to_path
             payload = archive_fields(path)
-            payload["energies"] = cast(NumericArray, payload["energies"]) + 0.01
-            np.savez(path, allow_pickle=False, **payload)
-            with self.assertRaises(ValueError):
-                _ = Simulation.load(directory)
+            for field in ("energies", "theory_energies"):
+                malformed = dict(payload)
+                changed = np.array(payload[field], dtype=float)
+                changed[1:-1] += 0.0001
+                malformed[field] = changed
+                np.savez(path, allow_pickle=False, **malformed)
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    _ = Simulation.load(directory)
 
     def test_aggregation_rejects_incompatible_and_incomplete_outputs(self) -> None:
         for mismatch in ("configuration", "dtype", "state", "missing", "ambiguous"):
@@ -302,6 +355,23 @@ class PersistenceTests(unittest.TestCase):
                     _ = SpectralStatisticsSimulation.aggregate(root)
         with tempfile.TemporaryDirectory() as root, self.assertRaises(ValueError):
             _ = Simulation.aggregate(root)
+
+    def test_all_manifests_are_validated_before_loading_data(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            for index in range(2):
+                simulation = build_simulation(
+                    "spectral", seed=index, max_degree=index, realizs=1
+                )
+                simulation.execute()
+                _ = simulation.save(Path(root) / f"job_{index}_outputs")
+            with (
+                patch.object(
+                    Simulation, "load", side_effect=AssertionError("Early load")
+                ) as load,
+                self.assertRaisesRegex(ValueError, "incompatible configuration"),
+            ):
+                _ = SpectralStatisticsSimulation.aggregate(root)
+            load.assert_not_called()
 
     def test_restore_invalidates_caches_and_checks_data_compatibility(self) -> None:
         source = Histogram(support=(0.0, 1.0), num_bins=2)

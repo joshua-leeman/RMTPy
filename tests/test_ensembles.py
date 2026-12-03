@@ -1,7 +1,9 @@
 import math
 import unittest
 from itertools import combinations
+from typing import cast
 
+import attrs
 import numpy as np
 
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, Poisson
@@ -30,6 +32,68 @@ def create_ensemble(
 
 
 class EnsembleTests(unittest.TestCase):
+    def test_gaussian_entry_covariance_is_invariant_under_basis_rotation(self) -> None:
+        # A real two-coordinate rotation is an allowed transformation in all
+        # three classes (with its conjugate partner in the GSE representation).
+        rotation = np.array([[1.0, 1.0], [-1.0, 1.0]]) / math.sqrt(2)
+        for ensemble_type in (GOE, GUE, GSE):
+            for dtype in ("complex64", "complex128"):
+                with self.subTest(ensemble=ensemble_type.__name__, dtype=dtype):
+                    ensemble = ensemble_type(num_majoranas=8, seed=501, dtype=dtype)
+                    num_components = 3 if ensemble_type is GOE else 4
+                    samples = np.empty((20000, num_components))
+                    rotated = np.empty_like(samples)
+                    for index, matrix in enumerate(ensemble.matrix_stream(len(samples))):
+                        block = matrix[:2, :2] / ensemble.std_dev
+                        transformed = rotation @ block @ rotation.T
+                        samples[index, :3] = block[(0, 1, 1), (0, 1, 0)].real
+                        rotated[index, :3] = transformed[(0, 1, 1), (0, 1, 0)].real
+                        if num_components == 4:
+                            samples[index, 3:] = block[1:2, 0].imag
+                            rotated[index, 3:] = transformed[1:2, 0].imag
+                    expected = np.diag([2.0, 2.0, 1.0, 1.0][:num_components])
+                    for values in (samples, rotated):
+                        mean = cast(
+                            np.ndarray[tuple[int], np.dtype[np.float64]],
+                            values.mean(axis=0),
+                        )
+                        np.testing.assert_allclose(mean, 0, atol=0.04)
+                        np.testing.assert_allclose(
+                            np.cov(values, rowvar=False), expected, atol=0.08, rtol=0
+                        )
+
+    def test_bdgc_pairing_covariance_is_invariant_under_phase_rotation(self) -> None:
+        for num_majoranas in (4, 8):
+            for dtype in ("complex64", "complex128"):
+                with self.subTest(num_majoranas=num_majoranas, dtype=dtype):
+                    ensemble = BdGC(num_majoranas=num_majoranas, seed=502, dtype=dtype)
+                    halfway = ensemble.dimension // 2
+                    rows, columns = np.triu_indices(halfway)
+                    phase = np.exp(1j * math.pi / 8)
+                    # U = diag(e^(i theta) I, e^(-i theta) I) preserves
+                    # particle-hole symmetry and sends B to e^(2i theta) B.
+                    rotation = np.diag([phase] * halfway + [phase.conjugate()] * halfway)
+                    samples = np.empty((20000, 2 * len(rows)))
+                    rotated = np.empty_like(samples)
+                    for index, matrix in enumerate(ensemble.matrix_stream(len(samples))):
+                        block = matrix[:halfway, halfway:] / ensemble.std_dev
+                        entries = block[rows, columns]
+                        samples[index] = np.concatenate((entries.real, entries.imag))
+                        transformed = rotation @ matrix @ rotation.conj().T
+                        block = transformed[:halfway, halfway:] / ensemble.std_dev
+                        entries = block[rows, columns]
+                        rotated[index] = np.concatenate((entries.real, entries.imag))
+                    expected = np.diag(np.tile(np.where(rows == columns, 2.0, 1.0), 2))
+                    for values in (samples, rotated):
+                        mean = cast(
+                            np.ndarray[tuple[int], np.dtype[np.float64]],
+                            values.mean(axis=0),
+                        )
+                        np.testing.assert_allclose(mean, 0, atol=0.06)
+                        np.testing.assert_allclose(
+                            np.cov(values, rowvar=False), expected, atol=0.12, rtol=0
+                        )
+
     def test_seeded_generation_streaming_and_eigensystems(self) -> None:
         for ensemble_type in (GOE, GUE, GSE, BdGC, BdGD, Poisson, SYK):
             for dtype in ("complex64", "complex128"):
@@ -131,23 +195,129 @@ class EnsembleTests(unittest.TestCase):
                         ensemble.eigval_degeneracy, 2 if expected_beta == 4 else 1
                     )
 
+    def test_poisson_eigenvalues_preserve_selected_degeneracy(self) -> None:
+        for flag in ("GOE", "GUE", "GSE"):
+            for dtype in ("complex64", "complex128"):
+                with self.subTest(flag=flag, dtype=dtype):
+                    ensemble = Poisson(
+                        num_majoranas=8, eigvec_ensemble_flag=flag, dtype=dtype, seed=12
+                    )
+                    degeneracy = 2 if flag == "GSE" else 1
+                    self.assertEqual(ensemble.eigval_degeneracy, degeneracy)
+                    self.assertEqual(ensemble.dyson_index, 0)
+                    for eigenvalues in ensemble.eigvals_stream(3):
+                        self.assertEqual(eigenvalues.shape, (ensemble.dimension,))
+                        self.assertEqual(eigenvalues.dtype, ensemble.real_dtype)
+                        self.assertTrue(np.all(np.diff(eigenvalues) >= 0))
+                        self.assertTrue(
+                            np.all(np.abs(eigenvalues) <= ensemble.spectral_radius)
+                        )
+                        self.assertEqual(
+                            len(np.unique(eigenvalues)), ensemble.dimension // degeneracy
+                        )
+                        if degeneracy == 2:
+                            np.testing.assert_array_equal(
+                                eigenvalues[::2], eigenvalues[1::2]
+                            )
+
     def test_poisson_preserves_drawn_spectra_and_basis_rng(self) -> None:
         for flag in ("GOE", "GUE", "GSE"):
-            with self.subTest(flag=flag):
-                ensemble = Poisson(num_majoranas=6, eigvec_ensemble_flag=flag, seed=12)
-                control = Poisson(num_majoranas=6, eigvec_ensemble_flag=flag, seed=12)
-                self.assertIs(ensemble.rng, ensemble.eigvec_ensemble.rng)
-                matrices = ensemble.matrix_stream(3)
-                eigensystems = control.eigsys_stream(3)
-                for _ in range(3):
-                    matrix = next(matrices).copy()
-                    eigenvalues, _ = next(eigensystems)
+            for dtype in ("complex64", "complex128"):
+                for use_complex_dtype in (False, True):
+                    with self.subTest(
+                        flag=flag, dtype=dtype, use_complex_dtype=use_complex_dtype
+                    ):
+                        ensemble = Poisson(
+                            num_majoranas=8,
+                            eigvec_ensemble_flag=flag,
+                            dtype=dtype,
+                            seed=12,
+                        )
+                        streamed = attrs.evolve(ensemble)
+                        control = attrs.evolve(ensemble)
+                        self.assertIs(ensemble.rng, ensemble.eigvec_ensemble.rng)
+                        matrices = streamed.matrix_stream(
+                            3, use_complex_dtype=use_complex_dtype
+                        )
+                        eigensystems = control.eigsys_stream(
+                            3, use_complex_dtype=use_complex_dtype
+                        )
+                        tolerance = 2e-05 if dtype == "complex64" else 1e-11
+                        for _ in range(3):
+                            matrix = ensemble.generate_matrix(
+                                use_complex_dtype=use_complex_dtype
+                            )
+                            eigenvalues, eigenvectors = next(eigensystems)
+                            expected_dtype = (
+                                ensemble.real_dtype
+                                if flag == "GOE" and not use_complex_dtype
+                                else ensemble.complex_dtype
+                            )
+                            self.assertEqual(matrix.dtype, expected_dtype)
+                            np.testing.assert_allclose(
+                                matrix, next(matrices), atol=tolerance
+                            )
+                            np.testing.assert_allclose(
+                                np.linalg.eigvalsh(matrix), eigenvalues, atol=tolerance
+                            )
+                            np.testing.assert_allclose(
+                                matrix @ eigenvectors,
+                                eigenvectors * eigenvalues,
+                                atol=tolerance,
+                            )
+                            np.testing.assert_allclose(
+                                eigenvectors.conj().T @ eigenvectors,
+                                np.eye(ensemble.dimension),
+                                atol=tolerance,
+                            )
+
+    def test_poisson_gse_matrices_preserve_kramers_symmetry(self) -> None:
+        for num_majoranas in (4, 8):
+            for dtype in ("complex64", "complex128"):
+                with self.subTest(num_majoranas=num_majoranas, dtype=dtype):
+                    ensemble = Poisson(
+                        num_majoranas=num_majoranas,
+                        eigvec_ensemble_flag="GSE",
+                        dtype=dtype,
+                        seed=18,
+                    )
+                    halfway = ensemble.dimension // 2
+                    identity = np.eye(halfway)
+                    zeros = np.zeros_like(identity)
+                    symplectic_form = np.block([[zeros, identity], [-identity, zeros]])
+                    tolerance = 2e-05 if dtype == "complex64" else 1e-11
+                    matrix = ensemble.generate_matrix()
+                    eigenvalues = np.linalg.eigvalsh(matrix)
+                    np.testing.assert_allclose(matrix, matrix.conj().T, atol=tolerance)
                     np.testing.assert_allclose(
-                        np.linalg.eigvalsh(matrix), eigenvalues, atol=1e-11
+                        matrix,
+                        -symplectic_form @ matrix.conj() @ symplectic_form,
+                        atol=tolerance,
                     )
-                    self.assertTrue(
-                        np.all(np.abs(eigenvalues) <= ensemble.spectral_radius)
+                    np.testing.assert_allclose(
+                        eigenvalues[::2], eigenvalues[1::2], atol=tolerance
                     )
+
+    def test_poisson_streams_yield_requested_number(self) -> None:
+        for flag in ("GOE", "GUE", "GSE"):
+            for dtype in ("complex64", "complex128"):
+                for realizs in (0, 1, 3):
+                    with self.subTest(flag=flag, dtype=dtype, realizs=realizs):
+                        ensemble = Poisson(
+                            num_majoranas=6,
+                            eigvec_ensemble_flag=flag,
+                            dtype=dtype,
+                            seed=12,
+                        )
+                        self.assertEqual(
+                            len(list(ensemble.eigvals_stream(realizs))), realizs
+                        )
+                        self.assertEqual(
+                            len(list(ensemble.eigsys_stream(realizs))), realizs
+                        )
+                        self.assertEqual(
+                            len(list(ensemble.matrix_stream(realizs))), realizs
+                        )
 
     def test_physical_scale_and_invalid_ensemble_parameters(self) -> None:
         for ensemble_type in (GOE, GUE, GSE, BdGC, BdGD, Poisson, SYK):

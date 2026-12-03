@@ -1,5 +1,4 @@
 import unittest
-from typing import cast
 
 import numpy as np
 
@@ -9,7 +8,6 @@ from rmtpy.density import (
 )
 from rmtpy.ensembles import GOE, SYK, PoissonEnsemble
 from rmtpy.grids import validate_support
-from tests.support import FloatVector
 
 
 class DensityTests(unittest.TestCase):
@@ -52,13 +50,8 @@ class DensityTests(unittest.TestCase):
         ):
             np.testing.assert_allclose(
                 ensemble.spectral_density.compute_variate_coeffs(sample),
-                cast(
-                    FloatVector,
-                    np.mean(
-                        ensemble.spectral_density.evaluate_orthonormal_polynomials(
-                            sample
-                        ),
-                        axis=1,
-                    ),
+                np.mean(
+                    ensemble.spectral_density.evaluate_orthonormal_polynomials(sample),
+                    axis=1,
                 ),
             )

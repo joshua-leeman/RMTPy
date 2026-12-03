@@ -1,14 +1,17 @@
 import unittest
 from copy import deepcopy
-from typing import cast, override
+from typing import override
 from unittest.mock import patch
 
+import attrs
 import numpy as np
 
+from rmtpy.ensembles import Poisson
 from rmtpy.simulations import (
     SpectralStatisticsSimulation,
 )
 from rmtpy.simulations.enums import ExecutionState
+from rmtpy.simulations.form_factors import FormFactorsData
 from rmtpy.simulations.histograms import Histogram
 from rmtpy.simulations.statistics import (
     nearest_neighbor_spacings,
@@ -18,7 +21,7 @@ from rmtpy.simulations.unfolding import (
     unfold_values,
 )
 from tests.support import (
-    ComplexArray,
+    assert_coefficient_histograms,
     bounded_test_matrix,
     build_ensemble,
     histogram_counts,
@@ -38,10 +41,7 @@ def form_factor_moments(
     second_moment = np.zeros(len(times), dtype=np.float64)
     single_realiz_form_factor = np.zeros(len(times), dtype=np.float64)
     for index, sample in enumerate(samples):
-        contribution = cast(
-            ComplexArray,
-            np.sum(np.exp(-1j * np.outer(sample, times)), axis=0) / len(sample),
-        )
+        contribution = np.sum(np.exp(-1j * np.outer(sample, times)), axis=0) / len(sample)
         first_moment += contribution
         second_moment += np.abs(contribution) ** 2
         if index == 0:
@@ -57,6 +57,43 @@ class SpectralSamplingTests(unittest.TestCase):
         )
         _ = matrix_patch.start()
         self.addCleanup(matrix_patch.stop)
+
+    def test_poisson_gse_statistics_account_for_kramers_degeneracy(self) -> None:
+        ensemble = Poisson(
+            num_majoranas=8,
+            eigvec_ensemble_flag="GSE",
+            seed=314159,
+            max_spectral_polynomial_degree=1,
+        )
+        simulation = SpectralStatisticsSimulation(ensemble=ensemble, realizs=2)
+        control = attrs.evolve(ensemble)
+        eigenvalue_samples = tuple(control.eigvals_stream(simulation.realizs))
+        simulation.execute()
+
+        expected_spacings = tuple(
+            np.repeat(np.diff(eigenvalues[::2]) / 2, 2)
+            for eigenvalues in eigenvalue_samples
+        )
+        self.assertTrue(np.all(np.concatenate(expected_spacings) > 0))
+        histogram = simulation.raw_buffers.nn_spacings
+        np.testing.assert_array_equal(
+            histogram.counts, histogram_counts(expected_spacings, bins=histogram.bins)
+        )
+        self.assertEqual(
+            np.sum(histogram.counts),
+            simulation.realizs * (simulation.ensemble.dimension - 2),
+        )
+        for data in simulation:
+            if isinstance(data, FormFactorsData):
+                self.assertEqual(data.degeneracy, 2)
+
+        form_factors = simulation.raw_buffers.form_factors
+        _, second_moment, _ = form_factor_moments(
+            eigenvalue_samples, times=form_factors.times / 2
+        )
+        np.testing.assert_allclose(
+            form_factors.form_factor, second_moment / (2 * simulation.realizs)
+        )
 
     def test_seeded_accumulation_unfolding_and_finalization_match_control(self) -> None:
         simulation = SpectralStatisticsSimulation(
@@ -78,39 +115,9 @@ class SpectralSamplingTests(unittest.TestCase):
         self.assertEqual(simulation.ensemble.rng_state, control.rng_state)
         self.assertEqual(simulation.manifest.rng["initial_state"], initial_rng_state)
         self.assertEqual(simulation.manifest.rng["final_state"], control.rng_state)
-        for degree, histogram in enumerate(simulation.coefficient_buffers, start=1):
-            expected_samples = tuple(
-                coefficients[degree : degree + 1] for coefficients in coefficient_samples
-            )
-            expected_coefficients = np.concatenate(expected_samples)
-            self.assertEqual(histogram.realizs, simulation.realizs)
-            np.testing.assert_array_equal(
-                histogram.counts, histogram_counts(expected_samples, bins=histogram.bins)
-            )
-            self.assertEqual(
-                np.sum(histogram.counts) + histogram.underflow + histogram.overflow,
-                simulation.realizs,
-            )
-            self.assertEqual(
-                histogram.underflow,
-                int(
-                    np.count_nonzero(
-                        expected_coefficients < cast(np.floating, histogram.bins[0])
-                    )
-                ),
-            )
-            self.assertEqual(
-                histogram.overflow,
-                int(
-                    np.count_nonzero(
-                        expected_coefficients >= cast(np.floating, histogram.bins[-1])
-                    )
-                ),
-            )
-            self.assertAlmostEqual(
-                np.sum(histogram.histogram * np.diff(histogram.bins)),
-                1.0 if np.sum(histogram.counts) else 0.0,
-            )
+        assert_coefficient_histograms(
+            self, simulation.coefficient_buffers, coefficient_samples
+        )
         np.testing.assert_array_equal(
             simulation.raw_buffers.levels.counts,
             histogram_counts(eigenvalue_samples, bins=simulation.raw_buffers.levels.bins),

@@ -1,5 +1,6 @@
 import unittest
 from collections.abc import Callable
+from itertools import product
 from typing import cast
 
 import numpy as np
@@ -16,7 +17,9 @@ class CompoundTests(unittest.TestCase):
             with self.subTest(source=source.__name__):
                 couplings = np.array([0.5, 1.0, 1.5])
                 compound = CompoundEnsemble(
-                    ensemble=source(num_majoranas=6, seed=18), couplings=couplings
+                    num_free_complex_fermions=1,
+                    ensemble=source(num_majoranas=6, seed=18),
+                    couplings=couplings,
                 )
                 control = source(num_majoranas=6, seed=18)
                 stream = compound.effective_hamiltonian_stream(2)
@@ -36,7 +39,9 @@ class CompoundTests(unittest.TestCase):
         for flag in ("GOE", "GUE", "GSE"):
             with self.subTest(flag=flag):
                 compound = PoissonCompoundEnsemble(
-                    ensemble=Poisson(num_majoranas=6, eigvec_ensemble_flag=flag, seed=73)
+                    num_free_complex_fermions=1,
+                    ensemble=Poisson(num_majoranas=6, eigvec_ensemble_flag=flag, seed=73),
+                    symmetry_preserving_contacts=False,
                 )
                 for matrix in (
                     compound.generate_effective_hamiltonian(),
@@ -54,50 +59,76 @@ class CompoundTests(unittest.TestCase):
                     )
                     self.assertTrue(np.all(np.linalg.eigvals(matrix).imag <= 1e-11))
 
-    def test_syk_channels_enforce_parity_and_kramers_pairing(self) -> None:
-        for num_majoranas, even_parity, free_fermions in (
-            (6, False, 1),
-            (6, True, 2),
-            (8, True, 2),
-            (12, False, 1),
+    def test_syk_channels_preserve_parity_and_canonical_openings(self) -> None:
+        for (num_majoranas, even_parity, free_fermions), dtype in product(
+            ((6, False, 1), (6, True, 2), (8, True, 2), (12, False, 1)),
+            ("complex64", "complex128"),
         ):
-            with self.subTest(num_majoranas=num_majoranas, parity=even_parity):
+            with self.subTest(
+                num_majoranas=num_majoranas, parity=even_parity, dtype=dtype
+            ):
                 ensemble = SYK(
-                    num_majoranas=num_majoranas, q=4, is_even_parity=even_parity, seed=11
+                    num_majoranas=num_majoranas,
+                    q=4,
+                    is_even_parity=even_parity,
+                    dtype=dtype,
+                    seed=11,
                 )
                 compound = SYKCompoundEnsemble(
-                    ensemble=ensemble, num_free_complex_fermions=free_fermions
+                    symmetry_preserving_contacts=False,
+                    ensemble=ensemble,
+                    num_free_complex_fermions=free_fermions,
                 )
                 conjugated = compound.conjugated_coupling_matrix.toarray()
+                self.assertIn(
+                    conjugated.dtype, (ensemble.real_dtype, ensemble.complex_dtype)
+                )
                 self.assertEqual(
                     conjugated.shape, (compound.num_open_channels, ensemble.dimension)
                 )
                 self.assertTrue(np.any(conjugated))
                 control = SYK(
-                    num_majoranas=num_majoranas, q=4, is_even_parity=even_parity, seed=11
+                    num_majoranas=num_majoranas,
+                    q=4,
+                    is_even_parity=even_parity,
+                    dtype=dtype,
+                    seed=11,
                 )
                 expected = control.generate_matrix(use_complex_dtype=True) - 0.5j * (
                     conjugated.conj().T @ conjugated
                 )
                 np.testing.assert_allclose(
-                    compound.generate_effective_hamiltonian(), expected, atol=1e-11
+                    compound.generate_effective_hamiltonian(),
+                    expected,
+                    atol=2e-6 if dtype == "complex64" else 1e-11,
                 )
         mismatch = SYKCompoundEnsemble(
-            ensemble=SYK(num_majoranas=8, q=4), num_free_complex_fermions=1
+            symmetry_preserving_contacts=False,
+            ensemble=SYK(num_majoranas=8, q=4),
+            num_free_complex_fermions=1,
         )
         with self.assertRaises(ValueError):
             _ = mismatch.conjugated_coupling_matrix
         symplectic = SYK(num_majoranas=12, q=4)
         couplings = np.ones(6)
         couplings[0] = 2.0
-        with self.assertRaises(ValueError):
-            _ = SYKCompoundEnsemble(
-                ensemble=symplectic, num_free_complex_fermions=1, couplings=couplings
-            ).conjugated_coupling_matrix
-        with self.assertRaises(ValueError):
-            _ = SYKCompoundEnsemble(
-                ensemble=symplectic, num_free_complex_fermions=2
-            ).conjugated_coupling_matrix
+        compound = SYKCompoundEnsemble(
+            symmetry_preserving_contacts=False,
+            ensemble=SYK(num_majoranas=12, q=4, is_even_parity=False),
+            num_free_complex_fermions=1,
+            couplings=couplings,
+        )
+        coupling = compound.conjugated_coupling_matrix
+        np.testing.assert_allclose(
+            (coupling @ coupling.conj().T).toarray(), np.diag(couplings**2)
+        )
+        odd = SYKCompoundEnsemble(
+            symmetry_preserving_contacts=False,
+            ensemble=symplectic,
+            num_free_complex_fermions=2,
+        )
+        self.assertEqual(odd.num_open_channels, 15)
+        odd.validate_canonical_channels()
 
     def test_reaction_scattering_and_delay_matrices_match_dense_resolvents(self) -> None:
         energies = np.array([-0.4, 0.3])
@@ -106,6 +137,7 @@ class CompoundTests(unittest.TestCase):
 
                 def compound(source: type[GOE] | type[GUE] = source) -> CompoundEnsemble:
                     return CompoundEnsemble(
+                        num_free_complex_fermions=1,
                         ensemble=source(num_majoranas=6, seed=99),
                         couplings=np.array([0.5, 0.8, 1.1]),
                     )
@@ -180,7 +212,10 @@ class CompoundTests(unittest.TestCase):
             with self.subTest(source=source.__name__):
                 couplings = np.array([0.5, 0.8, 1.1])
                 compound = CompoundEnsemble(
-                    ensemble=source(num_majoranas=6, seed=92), couplings=couplings
+                    num_free_complex_fermions=1,
+                    ensemble=source(num_majoranas=6, seed=92),
+                    couplings=couplings,
+                    symmetry_preserving_contacts=False,
                 )
                 control = source(num_majoranas=6, seed=92)
                 eigenvalues, eigenvectors = next(control.eigsys_stream(1))
@@ -197,15 +232,23 @@ class CompoundTests(unittest.TestCase):
 
     def test_couplings_are_copied_and_validated(self) -> None:
         values = np.array([0.5, 0.8])
-        compound = CompoundEnsemble(ensemble=GOE(num_majoranas=4), couplings=values)
+        compound = CompoundEnsemble(
+            num_free_complex_fermions=1, ensemble=GOE(num_majoranas=4), couplings=values
+        )
         values[0] = 9.0
         np.testing.assert_array_equal(compound.couplings, [0.5, 0.8])
         self.assertFalse(np.shares_memory(values, compound.couplings))
         create = cast(Callable[..., CompoundEnsemble], CompoundEnsemble)
         for invalid in (np.nan, np.inf, -1.0, [1.0], [1.0, np.nan], [1.0, -1.0]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                _ = create(ensemble=GOE(num_majoranas=4), couplings=invalid)
-        scalar = create(ensemble=GOE(num_majoranas=4), couplings=0.8)
+                _ = create(
+                    ensemble=GOE(num_majoranas=4),
+                    num_free_complex_fermions=1,
+                    couplings=invalid,
+                )
+        scalar = create(
+            ensemble=GOE(num_majoranas=4), num_free_complex_fermions=1, couplings=0.8
+        )
         np.testing.assert_array_equal(scalar.couplings, [0.8, 0.8])
 
     def test_complex_rotation_preserves_its_eigenvectors(self) -> None:

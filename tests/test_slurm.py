@@ -21,6 +21,7 @@ from rmtpy.simulations import (
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.base_simulation import MANIFEST_FILE_NAME
+from rmtpy.simulations.coupling_sweep import CouplingSweepSimulation
 from rmtpy.simulations.enums import ExecutionState
 from slurm.cli import SlurmArguments, build_parser, generate_from_arguments
 from slurm.cluster import (
@@ -45,14 +46,23 @@ from slurm.runtime import (
     run_production_rank,
 )
 from slurm.script import render_job_script, write_job_script
-from tests.support import json_mapping, no_sampling
+from tests.scattering_support import mock_references
+from tests.support import json_mapping, manifest_section, no_sampling
 
 SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
     "spectral-statistics": {"gaussian_window_width_fraction": 0.15},
-    "resonance-statistics": {"gaussian_window_width_fraction": 0.15},
+    "resonance-statistics": {
+        "gaussian_window_width_fraction": 0.15,
+        "epsilon_over_d": [-0.4, 0.0, 0.4],
+        "theory_epsilon_over_d": [-0.4, 0.0, 0.4],
+        "theory_inner_order": 16,
+    },
     "partial-widths-statistics": {"width_indices": [[0, 0], [1, 1], [0]]},
     "time-delay-statistics": {"energies": [-0.25, 0.0, 0.25]},
-    "transmission-coefficients": {"channel_indices": [1, 0]},
+    "transmission-coefficients": {
+        "channel_indices": [1, 0],
+        "correlation_indices": [[0, 0, 0, 0]],
+    },
 }
 
 
@@ -71,11 +81,16 @@ def create_spec(
         "seed": [123, 456],
     }
     if ensemble == "SYK":
-        source.update(q=4, parity=True)
+        source.update(q=4, parity=family != "transmission-coefficients")
     return ScientificSpec.create(
         simulation=family,
         ensemble=source,
-        compound=None if family == "spectral-statistics" else {"Nf": 2, "v": 0.5},
+        compound=None
+        if family == "spectral-statistics"
+        else {
+            "Nf": 1 if family == "transmission-coefficients" and ensemble == "SYK" else 2,
+            "v": 0.5,
+        },
         simulation_arguments=SIMULATION_ARGUMENTS[family],
         realizs_per_task=2,
         tasks=2,
@@ -246,7 +261,9 @@ class ScientificSpecificationTests(unittest.TestCase):
                         simulation=family,
                         ensemble=ensemble,
                         compound=None if family == "spectral-statistics" else {"Nf": 2},
-                        simulation_arguments={},
+                        simulation_arguments={}
+                        if family == "spectral-statistics"
+                        else SIMULATION_ARGUMENTS["resonance-statistics"],
                         realizs_per_task=2,
                         tasks=2,
                     )
@@ -482,6 +499,15 @@ class SlurmScriptTests(unittest.TestCase):
 
 
 class DistributedRuntimeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(mock_references())
+        self.enterContext(
+            patch(
+                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
+                5,
+            )
+        )
+
     def test_generated_script_executes_all_three_stages(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
@@ -540,7 +566,13 @@ class DistributedRuntimeTests(unittest.TestCase):
                 workspace = prepare_workspace(directory / "workspace", spec)
                 self.assertEqual(load_spec(workspace), spec)
                 _ = run_ranks(workspace)
-                expected = Simulation.aggregate(workspace / PRODUCTION_DIRECTORY_NAME)
+                policy = cast(
+                    dict[str, object], spec.manifest.configuration["parameters"]
+                ).get("compute_theory")
+                expected = Simulation.aggregate(
+                    workspace / PRODUCTION_DIRECTORY_NAME,
+                    compute_theory=cast(bool | None, policy),
+                )
                 with no_sampling(), patch.dict(os.environ, SLURM_JOB_ID="offline-test"):
                     destination = merge_production(workspace)
                     restored = Simulation.load(destination)
@@ -636,6 +668,27 @@ class DistributedRuntimeTests(unittest.TestCase):
                 self.assertTrue(workspace.exists())
                 self.assertFalse((directory / "results").exists())
 
+    def test_rank_validation_precedes_aggregation(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            workspace = prepare_workspace(
+                directory / "workspace", create_spec(directory / "results", max_degree=0)
+            )
+            _ = run_ranks(workspace)
+            (
+                workspace / PRODUCTION_DIRECTORY_NAME / "job_1_outputs" / COMPLETE_MARKER
+            ).unlink()
+            with (
+                patch.object(
+                    Simulation, "aggregate", side_effect=AssertionError("Early merge")
+                ) as aggregate,
+                self.assertRaisesRegex(ValueError, "rank 1 did not complete"),
+            ):
+                _ = merge_production(workspace)
+            aggregate.assert_not_called()
+            self.assertTrue(workspace.is_dir())
+            self.assertFalse((directory / "results").exists())
+
     def test_save_and_plot_failures_retain_contributions(self) -> None:
         for stage in ("save", "plot"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as root:
@@ -691,6 +744,75 @@ class DistributedRuntimeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _ = load_spec(directory)
             self.assertFalse((directory / WORKSPACE_MARKER).exists())
+
+
+class SweepConfigurationTests(unittest.TestCase):
+    def test_transmission_requires_correlation_selection(self):
+        with self.assertRaisesRegex(ValueError, "correlation_indices"):
+            ScientificSpec.create(
+                simulation="transmission-coefficients",
+                ensemble=dict(name="GOE", N=8, seed=4, max_degree=0),
+                simulation_arguments=dict(channel_indices=[0]),
+                realizs_per_task=3,
+                tasks=2,
+            )
+
+    def test_slurm_registers_and_serializes_simulation_level_inputs(self):
+        for family, args in (
+            (
+                "transmission-coefficients",
+                dict(
+                    channel_indices=[0],
+                    correlation_indices=[[0, 0, 0, 0]],
+                    theory_inner_order=16,
+                    theory_atol=1e-8,
+                    theory_rtol=1e-7,
+                ),
+            ),
+            (
+                "time-delay-statistics",
+                dict(
+                    energies=[0.0],
+                    raw_log_delay_range=[-3, 3],
+                    delay_num_bins=40,
+                ),
+            ),
+            (
+                "scattering-correlations",
+                dict(
+                    correlation_indices=[[0, 0, 0, 0]],
+                    epsilon_over_gamma_w=[0.0, 1.0],
+                    absorption=0.2,
+                    inelastic_indices=[],
+                    jackknife_blocks=3,
+                ),
+            ),
+        ):
+            spec = ScientificSpec.create(
+                simulation=family,
+                ensemble=dict(name="GUE", N=8, seed=4, max_degree=0),
+                compound=dict(Nf=1, v=0.8),
+                simulation_arguments=dict(coupling_multipliers=[10, 1, 0.1], **args),
+                realizs_per_task=3,
+                tasks=2,
+                plot=False,
+            )
+            simulation = spec.manifest.create_simulation()
+            self.assertEqual(simulation.realizs, 6)
+            assert isinstance(simulation, CouplingSweepSimulation)
+            self.assertEqual(tuple(simulation.results), (10, 1, 0.1))
+            if family == "transmission-coefficients":
+                for name in ("theory_inner_order", "theory_atol", "theory_rtol"):
+                    self.assertEqual(getattr(simulation, name), args[name])
+            if family == "time-delay-statistics":
+                self.assertFalse(hasattr(simulation, "raw_linear_delay_range"))
+                self.assertFalse(hasattr(simulation, "unfolded_linear_delay_range"))
+            self.assertNotIn(
+                "coupling_multipliers",
+                manifest_section(
+                    spec.manifest.configuration, "parameters", "compound", "parameters"
+                ),
+            )
 
 
 if __name__ == "__main__":

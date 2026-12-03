@@ -1,15 +1,12 @@
 import dataclasses
 import tempfile
-import unittest
 from collections.abc import Callable
-from contextlib import AbstractContextManager
 from copy import deepcopy
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
 import attrs
-import matplotlib
 import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
@@ -18,6 +15,8 @@ from matplotlib.patches import Patch
 import rmtpy.simulations as simulations
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
+from rmtpy.simulations.coupling_sweep import CouplingSweepSimulation
+from rmtpy.simulations.coupling_sweep_plot import CouplingPlot
 from rmtpy.simulations.form_factors import FormFactorsData
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
     ResonanceHistogramPlot,
@@ -40,12 +39,15 @@ from rmtpy.simulations.transmission_coefficients.transmission_coefficients impor
 )
 from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
     WeisskopfEstimateData,
+    WeisskopfEstimatePlot,
 )
+from tests.scattering_support import mock_references
 from tests.support import (
     FAMILIES,
-    FloatVector,
+    PlotTestCase,
     SimulationFamily,
     build_simulation,
+    no_references,
     no_sampling,
     simulation_ensemble,
 )
@@ -56,6 +58,8 @@ PLOTTERS: dict[SimulationFamily, Callable[..., None]] = {
     "widths": simulations.plot_partial_widths_statistics_simulation,
     "delays": simulations.plot_time_delay_statistics_simulation,
     "transmission": simulations.plot_transmission_coefficients_simulation,
+    "cdo": simulations.plot_cdo_estimate_simulation,
+    "correlations": simulations.plot_scattering_correlations_simulation,
 }
 
 
@@ -69,7 +73,16 @@ class OutputPlot(Plot[Data]):
         self.finish_plot(path)
 
 
-class PlotTests(unittest.TestCase):
+class PlotTests(PlotTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(
+            patch(
+                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
+                5,
+            )
+        )
+
     def test_rendered_legend_uses_instance_styles_and_finalized_density_label(
         self,
     ) -> None:
@@ -97,36 +110,22 @@ class PlotTests(unittest.TestCase):
         assert legend is not None
         self.assertEqual(
             tuple(text.get_text() for text in legend.get_texts()),
-            ("simulation", "polynomial weight"),
+            (plot.monte_carlo_label(), r"$\rho_{\mathrm{SC}}(E)$"),
         )
         self.assertEqual(plot.ax.lines[0].get_color(), "ForestGreen")
+        self.assertEqual(plot.ax.lines[0].get_label(), plot.legend.labels[1])
         self.assertEqual(plot.ax.lines[0].get_linewidth(), 2.5)
         self.assertEqual(
             cast(Patch, plot.legend.handles[0]).get_facecolor(),
             (1.0, 0.0, 1.0, plot.histogram_alpha),
         )
 
-    @override
-    def setUp(self) -> None:
-        backend = matplotlib.get_backend()
-        plt.switch_backend("Agg")
-        self.addCleanup(plt.switch_backend, backend)
-        rc_context = cast(
-            Callable[..., AbstractContextManager[None]], matplotlib.rc_context
-        )
-        context = rc_context({"text.usetex": False, "font.family": "DejaVu Sans"})
-        context.__enter__()
-        self.addCleanup(context.__exit__, None, None, None)
-        configuration = patch("rmtpy.simulations.base_plot._configure_matplotlib")
-        _ = configuration.start()
-        self.addCleanup(configuration.stop)
-        self.addCleanup(plt.close, "all")
-
     def test_public_plot_dispatchers_draw_saved_scientific_curves(self) -> None:
         for family in FAMILIES:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
                 simulation = build_simulation(family)
-                simulation.execute()
+                with mock_references():
+                    simulation.execute()
                 directory = simulation.save(root)
                 before = deepcopy(simulation_ensemble(simulation).rng_state)
                 configuration = deepcopy(simulation.manifest.configuration)
@@ -136,42 +135,70 @@ class PlotTests(unittest.TestCase):
                     plot: Plot[Data],
                     path: str | Path,
                     plotted: dict[str, Plot[Data]] = plotted,
+                    directory: Path = directory,
                 ) -> None:
-                    self.assertTrue((Path(path) / plot.data.to_path.name).is_file())
+                    self.assertTrue((directory / plot.data.to_path).is_file())
                     plotted[plot.data.file_name] = plot
+                    titles = [plot.axes.title]
+                    if isinstance(plot, WeisskopfEstimatePlot):
+                        titles.append(plot._linear_axes.title)
+                    self.assertEqual(
+                        sum(title.count(plot.simulation_statement()) for title in titles),
+                        1,
+                    )
+                    self.assertNotIn("MC:", "\n".join(plot.legend.labels))
                     if isinstance(plot.data, FormFactorsData):
                         np.testing.assert_array_equal(
-                            plot.ax.lines[0].get_xdata(), plot.data.times
+                            np.asarray(plot.ax.lines[0].get_xdata(), dtype=float),
+                            plot.data.times,
                         )
                         np.testing.assert_allclose(
-                            cast(FloatVector, plot.ax.lines[0].get_ydata()),
+                            np.asarray(plot.ax.lines[0].get_ydata(), dtype=float),
                             plot.data.form_factor,
                         )
                         np.testing.assert_allclose(
-                            cast(FloatVector, plot.ax.lines[1].get_ydata()),
+                            np.asarray(plot.ax.lines[1].get_ydata(), dtype=float),
                             plot.data.connected_form_factor,
                         )
                         np.testing.assert_allclose(
-                            cast(FloatVector, plot.ax.lines[-1].get_ydata()),
+                            np.asarray(plot.ax.lines[-1].get_ydata(), dtype=float),
                             plot.data.single_realiz_form_factor,
                         )
                     elif isinstance(plot.data, TransmissionCoefficientsData):
                         np.testing.assert_array_equal(
-                            plot.ax.lines[0].get_xdata(), plot.data.energies
+                            np.asarray(plot.ax.lines[0].get_xdata(), dtype=float),
+                            plot.data.energies,
                         )
                         np.testing.assert_allclose(
-                            cast(FloatVector, plot.ax.lines[0].get_ydata()),
+                            np.asarray(plot.ax.lines[0].get_ydata(), dtype=float),
                             plot.data.transmission_coefficients,
+                        )
+                        np.testing.assert_array_equal(
+                            np.asarray(plot.ax.lines[-1].get_xdata(), dtype=float),
+                            plot.data.theory_energies,
+                        )
+                        np.testing.assert_allclose(
+                            np.asarray(plot.ax.lines[-1].get_ydata(), dtype=float),
+                            plot.data.theory_transmission_coefficients,
                         )
                     elif isinstance(plot.data, WeisskopfEstimateData):
                         np.testing.assert_allclose(
-                            cast(FloatVector, plot.ax.lines[0].get_ydata()),
+                            np.asarray(plot.ax.lines[0].get_ydata(), dtype=float),
                             plot.data.weisskopf_estimate,
                             equal_nan=True,
                         )
                     plt.close(plot.fig)
 
-                with no_sampling(), patch.object(Plot, "finish_plot", new=inspect_plot):
+                with (
+                    no_sampling(),
+                    no_references(),
+                    patch.object(Plot, "finish_plot", new=inspect_plot),
+                    patch(
+                        "rmtpy.simulations.transmission_coefficients."
+                        + "transmission_coefficients_simulation.predict_transmission",
+                        side_effect=AssertionError("Unexpected solve during plot"),
+                    ),
+                ):
                     PLOTTERS[family](directory=directory)
                 self.assertEqual(set(plotted), {data.file_name for data in simulation})
                 self.assertEqual(simulation.manifest.configuration, configuration)
@@ -206,7 +233,7 @@ class PlotTests(unittest.TestCase):
                         density = simulation.compound.resonance_density
                     with no_sampling(), patch.object(Plot, "finish_plot"):
                         plot.plot(Path("unused"))
-                    energies = cast(FloatVector, plot.ax.lines[0].get_xdata())
+                    energies = np.asarray(plot.ax.lines[0].get_xdata(), dtype=float)
                     coefficients = np.array(
                         [
                             1.0,
@@ -222,7 +249,7 @@ class PlotTests(unittest.TestCase):
                         else density.weight_pdf(energies)
                     )
                     np.testing.assert_allclose(
-                        cast(FloatVector, plot.ax.lines[0].get_ydata()), expected
+                        np.asarray(plot.ax.lines[0].get_ydata(), dtype=float), expected
                     )
                     plt.close(plot.fig)
 
@@ -251,7 +278,7 @@ class PlotTests(unittest.TestCase):
                 [True, True, False, False, True, True],
             )
             np.testing.assert_allclose(
-                cast(FloatVector, arguments.args[1]), [1.8, 1.8, np.nan, np.nan, 1.7, 1.7]
+                arguments.args[1], [1.8, 1.8, np.nan, np.nan, 1.7, 1.7]
             )
             plot.show_uncertainty = False
             plot.draw_uncertainty_band(coordinates, means, errors, color="Blue", zorder=2)
@@ -272,9 +299,9 @@ class PlotTests(unittest.TestCase):
                 )
             for buffers, expected in zip(
                 (
-                    delays.raw_buffers,
-                    delays.wgt_unfolded_buffers,
-                    *delays.var_unfolded_buffers,
+                    delays.results[1.0].raw_buffers,
+                    delays.results[1.0].wgt_unfolded_buffers,
+                    *delays.results[1.0].var_unfolded_buffers,
                 ),
                 (
                     spectral.raw_buffers,
@@ -300,14 +327,15 @@ class PlotTests(unittest.TestCase):
                     plot.plot(Path(root))
                 self.assertEqual(plot.form_factors_ax.get_yscale(), "log")
                 np.testing.assert_array_equal(
-                    plot.form_factors_ax.lines[0].get_xdata(), selected.times
+                    np.asarray(plot.form_factors_ax.lines[0].get_xdata(), dtype=float),
+                    selected.times,
                 )
                 np.testing.assert_allclose(
-                    cast(FloatVector, plot.form_factors_ax.lines[0].get_ydata()),
+                    np.asarray(plot.form_factors_ax.lines[0].get_ydata(), dtype=float),
                     selected.form_factor,
                 )
                 np.testing.assert_allclose(
-                    cast(FloatVector, plot.form_factors_ax.lines[1].get_ydata()),
+                    np.asarray(plot.form_factors_ax.lines[1].get_ydata(), dtype=float),
                     selected.connected_form_factor,
                 )
                 plt.close(plot.fig)
@@ -327,15 +355,20 @@ class PlotTests(unittest.TestCase):
                     directory=saved, ensemble=mismatch
                 )
             overlay = SpectralFormFactorsOverlay(simulation=spectral)
-            data = delays.raw_buffers.time_delays[0]
+            data = delays.results[1.0].raw_buffers.time_delays[0]
             changed = attrs.evolve(data, support=(data.support[0] - 0.1, data.support[1]))
             output = Path(root) / "plots"
             plot = TimeDelayHistogramPlot(
                 data=changed, context=delays.manifest, spectral_form_factors=overlay
             )
-            with no_sampling(), self.assertRaises(ValueError):
+            with no_sampling(), patch.object(Plot, "finish_plot"):
                 plot.plot(output)
-            self.assertFalse(output.exists())
+            np.testing.assert_allclose(
+                np.asarray(
+                    np.asarray(plot.form_factors_ax.lines[0].get_xdata(), dtype=float)
+                ),
+                overlay.validate(changed).times,
+            )
 
     def test_png_output_is_complete_and_never_overwritten(self) -> None:
         simulation = build_simulation("spectral", max_degree=0)
@@ -367,3 +400,70 @@ class PlotTests(unittest.TestCase):
                 plot.finish_plot(root)
             self.assertEqual(tuple(Path(root).iterdir()), ())
         self.assertFalse(plt.fignum_exists(plot.fig.number))
+
+
+class SweepPlotTests(PlotTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(
+            patch(
+                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
+                5,
+            )
+        )
+
+    def test_strength_paths_labels_and_delay_range(self) -> None:
+        for family in ("transmission", "correlations", "delays"):
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
+                simulation = build_simulation(
+                    family, max_degree=1, coupling_multipliers=(0.1, 1.0, 10.0)
+                )
+                assert isinstance(simulation, CouplingSweepSimulation)
+                with mock_references():
+                    simulation.execute()
+                destination = simulation.save(root)
+                paths = set()
+                finish = Plot.finish_plot
+
+                def inspect(
+                    plot, path, *, paths=paths, simulation=simulation, finish=finish
+                ):
+                    directory = Path(path)
+                    path = directory / f"{plot.file_name}.png"
+                    self.assertNotIn(path, paths)
+                    assert isinstance(plot, CouplingPlot)
+                    np.testing.assert_allclose(
+                        plot.compound.couplings,
+                        plot.coupling_multiplier * simulation.compound.couplings,
+                    )
+                    self.assertNotIn("g=", plot.axes.title)
+                    title = (
+                        plot._linear_axes.title
+                        if isinstance(plot, WeisskopfEstimatePlot)
+                        else plot.axes.title
+                    )
+                    self.assertIn(plot.simulation_statement(), title)
+                    self.assertIn(f"{plot.compound.coupling_alpha:.2f}]", title)
+                    if isinstance(plot, TimeDelayHistogramPlot):
+                        np.testing.assert_allclose(plot.xlim, plot.data.bins[[0, -1]])
+                        self.assertFalse(
+                            any("Captured" in text.get_text() for text in plot.ax.texts)
+                        )
+                        self.assertTrue(plot.pdf_legend.startswith(r"Eq.\ (16)"))
+                    if not paths:
+                        plot.dpi = 40
+                        finish(plot, directory)
+                        self.assertTrue(path.is_file())
+                    paths.add(path)
+                    plt.close(plot.fig)
+
+                with (
+                    no_sampling(),
+                    no_references(),
+                    patch.object(Plot, "finish_plot", new=inspect),
+                ):
+                    simulation.plot(destination)
+                self.assertEqual(
+                    len(paths),
+                    {"transmission": 15, "correlations": 18, "delays": 30}[family],
+                )
