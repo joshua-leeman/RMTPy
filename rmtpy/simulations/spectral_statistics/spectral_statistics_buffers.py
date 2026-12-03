@@ -1,17 +1,22 @@
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, override
+from typing import Protocol, override
 
 import attrs
 
-from ...ensembles.many_body_ensemble import RealEigenvalues
+from ...ensembles.many_body_ensemble import ManyBodyEnsemble, RealEigenvalues
 from ..base_data import Data
 from ..form_factors import FormFactorsData
 from ..statistics import nearest_neighbor_spacings
 from .nn_spacings_histogram import SpacingsHistogram
 from .spectral_histogram import SpectralHistogram
 
-if TYPE_CHECKING:
-    from . import spectral_statistics_simulation
+
+class SpectralStatisticsContext(Protocol):
+    @property
+    def ensemble(self) -> ManyBodyEnsemble: ...
+
+    @property
+    def gaussian_window_width(self) -> float: ...
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
@@ -39,7 +44,7 @@ class SpectralStatisticsBuffers:
     def create_raw(
         cls,
         *,
-        simulation: spectral_statistics_simulation.SpectralStatisticsSimulation,
+        simulation: SpectralStatisticsContext,
     ) -> SpectralStatisticsBuffers:
         return SpectralStatisticsBuffers(
             levels=SpectralHistogram.create_raw(
@@ -57,12 +62,12 @@ class SpectralStatisticsBuffers:
     def create_unfolded(
         cls,
         *,
-        simulation: spectral_statistics_simulation.SpectralStatisticsSimulation,
+        simulation: SpectralStatisticsContext,
         unfolding: str,
         polynomial_degree: int | None = None,
     ) -> UnfoldedSpectralStatisticsBuffers:
         suffix = f"_degree_{polynomial_degree}" if polynomial_degree is not None else ""
-        buffers = UnfoldedSpectralStatisticsBuffers(
+        return UnfoldedSpectralStatisticsBuffers(
             polynomial_degree=polynomial_degree,
             levels=SpectralHistogram.create_unfolded(
                 file_name=f"spectral_histogram_{unfolding}_unfolded{suffix}",
@@ -92,7 +97,10 @@ class SpectralStatisticsBuffers:
             ),
         )
 
-        return buffers
+    def __iter__(self) -> Iterator[Data]:
+        yield self.levels
+        yield self.nn_spacings
+        yield self.form_factors
 
     def accumulate_eigenvalues(
         self,
@@ -105,11 +113,6 @@ class SpectralStatisticsBuffers:
         self.nn_spacings.add_histogram_contribution(nn_spacings)
         self.form_factors.compute_moment_contributions(eigvals)
 
-    def __iter__(self) -> Iterator[Data]:
-        yield self.levels
-        yield self.nn_spacings
-        yield self.form_factors
-
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class UnfoldedSpectralStatisticsBuffers(SpectralStatisticsBuffers):
@@ -117,6 +120,11 @@ class UnfoldedSpectralStatisticsBuffers(SpectralStatisticsBuffers):
         validator=attrs.validators.instance_of(FormFactorsData),
         repr=False,
     )
+
+    @override
+    def __iter__(self) -> Iterator[Data]:
+        yield from super().__iter__()
+        yield self.gaussian_windowed_form_factors
 
     @override
     def accumulate_eigenvalues(
@@ -127,8 +135,3 @@ class UnfoldedSpectralStatisticsBuffers(SpectralStatisticsBuffers):
     ) -> None:
         super().accumulate_eigenvalues(eigvals, degeneracy=degeneracy)
         self.gaussian_windowed_form_factors.compute_moment_contributions(eigvals)
-
-    @override
-    def __iter__(self) -> Iterator[Data]:
-        yield from super().__iter__()
-        yield self.gaussian_windowed_form_factors

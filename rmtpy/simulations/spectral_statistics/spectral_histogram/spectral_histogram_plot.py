@@ -1,51 +1,22 @@
 import dataclasses
 from pathlib import Path
-from typing import cast, override
+from typing import override
 
 import numpy as np
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-from ....ensembles import PoissonEnsemble, SachdevYeKitaevEnsemble
 from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
+from ...density_plotting import configure_density_range, polynomial_weight_label
 from ...histograms import CoefficientsHistogram, finalized_coefficient_means
-from ...plot_axes import PlotAxes
+from ...plot_axes import EnergyHistogramAxes, PlotAxes
 from ...plot_legend import PlotLegend
 from .spectral_histogram_data import SpectralHistogram
 
-_POLYNOMIAL_WEIGHT_LEGEND: str = "polynomial weight"
-
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
-class SpectralHistogramAxes(PlotAxes):
-    xticks: tuple[float, ...] = (-1.0, 0.0, 1.0)
-    xticks_minor: tuple[float, ...] = (-0.5, 0.5)
-    xlabel: str = "$E / E_0$"
-    xtick_labels: tuple[str, ...] = ("$-1.0$", "$0.0$", "$+1.0$")
-
-    yticks: tuple[float, ...] = (0.0, 1.0, 2.0)
-    yticks_minor: tuple[float, ...] = (0.0, 1.0, 2.0)
-    ylabel: str = r"$\pi E_0 \ensavg{\rho(E)}$"
-    ytick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$")
-
-    pois_yticks: tuple[float, ...] = (0.0, 1.0, 2.0, 3.0)
-    pois_yticks_minor: tuple[float, ...] = (0.5, 1.5, 2.5)
-    pois_ytick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$", "$3.0$")
-
-    syk2_yticks: tuple[float, ...] = tuple(range(6))
-    syk2_yticks_minor: tuple[float, ...] = tuple(x + 0.5 for x in range(6))
-    syk2_ytick_labels: tuple[str, ...] = (
-        "$0.0$",
-        "$1.0$",
-        "$2.0$",
-        "$3.0$",
-        "$4.0$",
-        "$5.0$",
-    )
-
-    syk4_yticks: tuple[float, ...] = tuple(range(3))
-    syk4_yticks_minor: tuple[float, ...] = tuple(x + 0.5 for x in range(3))
-    syk4_ytick_labels: tuple[str, ...] = ("$0.0$", "$1.0$", "$2.0$")
+class SpectralHistogramAxes(EnergyHistogramAxes):
+    pass
 
 
 @dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
@@ -60,10 +31,7 @@ class SpectralHistogramPlot(Plot[SpectralHistogram]):
     axes: PlotAxes = dataclasses.field(default_factory=SpectralHistogramAxes)
 
     xlim: tuple[float, float] = (-1.2, 1.2)
-    ylim: tuple[float, float] = (0.0, 2.6)
-    pois_ylim: tuple[float, float] = (0.0, 1.25)
-    syk2_ylim: tuple[float, float] = (0.0, 4.0)
-    syk4_ylim: tuple[float, float] = (0.0, 2.5)
+    ylim: tuple[float, float] = (0.0, 3.25)
 
     histogram_zorder: int = 1
     histogram_alpha: float = 0.5
@@ -79,10 +47,11 @@ class SpectralHistogramPlot(Plot[SpectralHistogram]):
     num_points: int = 1000
 
     def set_derived_attributes(self) -> None:
+        _ = self._custom_ylim
         if self._derived_attributes_are_set:
             return
 
-        legend_labels = (self.histogram_legend, self.pdf_legend)
+        legend_labels = (self.monte_carlo_label(self.histogram_legend), self.pdf_legend)
         legend_handles = (
             Patch(color=self.histogram_color, alpha=self.histogram_alpha),
             Line2D([0], [0], color=self.pdf_color, linewidth=self.pdf_width),
@@ -95,32 +64,12 @@ class SpectralHistogramPlot(Plot[SpectralHistogram]):
             bbox=(0.99, 0.95),
         )
 
-        self.axes.title = "Spectral PDF: " + self.ensemble.to_latex
-        axes = cast(SpectralHistogramAxes, self.axes)
-
-        if isinstance(self.ensemble, PoissonEnsemble):
-            self.ylim = self.pois_ylim
-            axes.ytick_labels = axes.pois_ytick_labels
-            axes.yticks = axes.pois_yticks
-            axes.yticks_minor = axes.pois_yticks_minor
-        elif isinstance(self.ensemble, SachdevYeKitaevEnsemble):
-            if self.ensemble.q == 2:
-                self.ylim = self.syk2_ylim
-                axes.ytick_labels = axes.syk2_ytick_labels
-                axes.yticks = axes.syk2_yticks
-                axes.yticks_minor = axes.syk2_yticks_minor
-            elif self.ensemble.q == 4:
-                self.ylim = self.syk4_ylim
-                axes.ytick_labels = axes.syk4_ytick_labels
-                axes.yticks = axes.syk4_yticks
-                axes.yticks_minor = axes.syk4_yticks_minor
-
+        self.axes.title = self.simulation_title("Spectral PDF")
         self.scale_limits_and_ticks(
             x=lambda value: (
                 value * self.ensemble.spectral_radius
                 + sum(self.ensemble.spectral_support) / 2
             ),
-            y=lambda value: value / np.pi / self.ensemble.spectral_radius,
             x_label_scale=self.ensemble.spectral_radius,
         )
 
@@ -130,7 +79,10 @@ class SpectralHistogramPlot(Plot[SpectralHistogram]):
 
         if self.ensemble.max_spectral_polynomial_degree == 0:
             self._spectral_pdf = spectral_density.weight_pdf(energies)
-            self.legend.labels = (self.legend.labels[0], _POLYNOMIAL_WEIGHT_LEGEND)
+            self.legend.labels = (
+                self.legend.labels[0],
+                polynomial_weight_label(self.ensemble),
+            )
         else:
             coefficients = finalized_coefficient_means(
                 self.coefficient_histograms,
@@ -144,10 +96,18 @@ class SpectralHistogramPlot(Plot[SpectralHistogram]):
                 self._spectral_pdf = spectral_density.variate_pdf(
                     energies, coeffs=coefficients
                 )
-                self.legend.labels = (self.legend.labels[0], r"$\ensavg{\rho(E)}$")
+                self.legend.labels = (self.legend.labels[0], r"$\overline{\rho(E)}$")
 
         if self._spectral_pdf is not None and not np.all(np.isfinite(self._spectral_pdf)):
             raise ValueError("Spectral PDF values must be finite.")
+
+        density_peak = max(
+            float(np.max(self.data.histogram, initial=0.0)),
+            float(np.max(self._spectral_pdf, initial=0.0))
+            if self._spectral_pdf is not None
+            else 0.0,
+        )
+        configure_density_range(self, density_peak=density_peak)
 
         self._derived_attributes_are_set: bool = True
 
@@ -171,7 +131,7 @@ class SpectralHistogramPlot(Plot[SpectralHistogram]):
                 alpha=self.pdf_alpha,
                 width=self.pdf_width,
                 zorder=self.pdf_zorder,
-                label=self.pdf_legend,
+                label=self.legend.labels[1],
             )
 
         self.finish_plot(path=path)
@@ -181,22 +141,24 @@ class SpectralHistogramPlot(Plot[SpectralHistogram]):
 class UnfoldedSpectralHistogramAxes(PlotAxes):
     xticks: tuple[float, ...] = (-0.5, 0.0, 0.5)
     xticks_minor: tuple[float, ...] = (-0.25, 0.25)
-    xlabel: str = r"$\xi / D$"
+    xlabel: str = r"$\xi_\mu / D$"
     xtick_labels: tuple[str, ...] = ("$-0.5$", "$0.0$", "$+0.5$")
 
     yticks: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5)
-    yticks_minor: tuple[float, ...] = (0.25, 0.75, 1.25, 1.75)
-    ylabel: str = r"$D \ensavg{\rho(\xi)}$"
+    yticks_minor: tuple[float, ...] = (0.25, 0.75, 1.25)
+    ylabel: str = r"$D \widehat{f}_\Xi$"
     ytick_labels: tuple[str, ...] = ("$0.0$", "$0.5$", "$1.0$", "$1.5$")
 
 
 @dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)
 class UnfoldedSpectralHistogramPlot(Plot[SpectralHistogram]):
-    axes: PlotAxes = dataclasses.field(default_factory=UnfoldedSpectralHistogramAxes)
+    axes: PlotAxes = dataclasses.field(
+        default_factory=UnfoldedSpectralHistogramAxes,
+    )
     num_points: int = 1000
 
     xlim: tuple[float, float] = (-0.6, 0.6)
-    ylim: tuple[float, float] = (0.0, 1.625)
+    ylim: tuple[float, float] = (0.0, 1.5)
 
     histogram_zorder: int = 1
     histogram_alpha: float = 0.5
@@ -207,13 +169,14 @@ class UnfoldedSpectralHistogramPlot(Plot[SpectralHistogram]):
     pdf_width: float = ENSEMBLE_AVERAGED_CURVE_WIDTH
     pdf_alpha: float = 1.0
     pdf_color: str = "Black"
-    pdf_legend: str = "theory"
+    pdf_legend: str = "uniform"
 
     def set_derived_attributes(self) -> None:
+        _ = self._custom_ylim
         if self._derived_attributes_are_set:
             return
 
-        legend_labels = (self.histogram_legend, self.pdf_legend)
+        legend_labels = (self.monte_carlo_label(self.histogram_legend), self.pdf_legend)
         legend_handles = (
             Patch(color=self.histogram_color, alpha=self.histogram_alpha),
             Line2D([0], [0], color=self.pdf_color, linewidth=self.pdf_width),
@@ -229,7 +192,7 @@ class UnfoldedSpectralHistogramPlot(Plot[SpectralHistogram]):
         )
         title = self.unfolding_label
 
-        self.axes.title = f"{title} Spectral PDF: {self.ensemble.to_latex}"
+        self.axes.title = self.simulation_title(f"{title} Spectral PDF")
 
         self.scale_limits_and_ticks(
             x=lambda value: value * dimension,
@@ -262,7 +225,7 @@ class UnfoldedSpectralHistogramPlot(Plot[SpectralHistogram]):
             alpha=self.pdf_alpha,
             width=self.pdf_width,
             zorder=self.pdf_zorder,
-            label=self.pdf_legend,
+            label=self.legend.labels[1],
         )
 
         self.finish_plot(path=path)

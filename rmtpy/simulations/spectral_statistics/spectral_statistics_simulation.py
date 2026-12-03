@@ -6,6 +6,7 @@ from typing import cast, override
 import attrs
 
 from ...ensembles import ManyBodyEnsemble, RandomMatrixEnsemble
+from ...naming import number_token
 from ...validators import is_finite_number
 from ..base_data import Data
 from ..base_plot import Plot
@@ -37,6 +38,7 @@ from .spectral_histogram import (
 )
 from .spectral_statistics_buffers import (
     SpectralStatisticsBuffers,
+    SpectralStatisticsContext,
     UnfoldedSpectralStatisticsBuffers,
 )
 
@@ -112,6 +114,7 @@ class SpectralStatisticsSimulation(Simulation):
 
     @override
     def __attrs_post_init__(self) -> None:
+        context = cast(SpectralStatisticsContext, cast(object, self))
         coefficient_buffers = tuple(
             SpectralCoefficientsHistogram.create(
                 degree=degree, dimension=self.ensemble.dimension
@@ -120,18 +123,18 @@ class SpectralStatisticsSimulation(Simulation):
         )
         object.__setattr__(self, "coefficient_buffers", coefficient_buffers)
         object.__setattr__(
-            self, "raw_buffers", SpectralStatisticsBuffers.create_raw(simulation=self)
+            self, "raw_buffers", SpectralStatisticsBuffers.create_raw(simulation=context)
         )
         object.__setattr__(
             self,
             "wgt_unfolded_buffers",
             SpectralStatisticsBuffers.create_unfolded(
-                simulation=self, unfolding="weight"
+                simulation=context, unfolding="weight"
             ),
         )
         variate_buffers = tuple(
             SpectralStatisticsBuffers.create_unfolded(
-                simulation=self, unfolding="variate", polynomial_degree=degree
+                simulation=context, unfolding="variate", polynomial_degree=degree
             )
             for degree in truncated_polynomial_degree_range(
                 max_degree=self.ensemble.max_spectral_polynomial_degree
@@ -160,7 +163,7 @@ class SpectralStatisticsSimulation(Simulation):
     def to_path(self) -> Path:
         return (
             super().to_path
-            / f"gaussian_width_fraction_{self.gaussian_window_width_fraction}"
+            / f"gaussian_width_fraction_{number_token(self.gaussian_window_width_fraction)}"
         )
 
     @property
@@ -172,6 +175,14 @@ class SpectralStatisticsSimulation(Simulation):
     @override
     def _root_for_outputs(self) -> Path:
         return super()._root_for_outputs / self.ensemble.to_path
+
+    @override
+    def __iter__(self) -> Iterator[Data]:
+        yield from self.coefficient_buffers
+        yield from self.raw_buffers
+        yield from self.wgt_unfolded_buffers
+        for variate_unfolded_buffers in self.var_unfolded_buffers:
+            yield from variate_unfolded_buffers
 
     @override
     def plot(self, directory: str | Path, /, *, show_uncertainty: bool = True) -> None:
@@ -252,46 +263,37 @@ class SpectralStatisticsSimulation(Simulation):
         degeneracy = self.ensemble.eigval_degeneracy
         dimension = self.ensemble.dimension
         density = self.ensemble.spectral_density
-        coefficient_buffers = tuple(self.coefficient_buffers)
         cdf_factory = self._cdf_factory
 
-        for eigvals in self.ensemble.eigvals_stream(realizs=self.realizs):
-            self.raw_buffers.accumulate_eigenvalues(eigvals, degeneracy=degeneracy)
+        for eigenvalues in self.ensemble.eigvals_stream(realizs=self.realizs):
+            self.raw_buffers.accumulate_eigenvalues(eigenvalues, degeneracy=degeneracy)
 
-            variate_coeffs = density.compute_variate_coeffs(eigvals)
+            variate_coefficients = density.compute_variate_coeffs(eigenvalues)
 
-            for histogram, coefficient_index in zip(
-                coefficient_buffers,
-                range(1, len(coefficient_buffers) + 1),
-                strict=True,
+            for coefficient_index, histogram in enumerate(
+                self.coefficient_buffers, start=1
             ):
                 histogram.add_histogram_contribution(
-                    variate_coeffs[coefficient_index : coefficient_index + 1],
+                    variate_coefficients[coefficient_index : coefficient_index + 1],
                 )
 
-            wgt_unf_eigvals = unfold_values(
-                eigvals,
+            weight_unfolded_levels = unfold_values(
+                eigenvalues,
                 cdf=density.weight_cdf,
                 dimension=dimension,
             )
 
             self.wgt_unfolded_buffers.accumulate_eigenvalues(
-                wgt_unf_eigvals,
+                weight_unfolded_levels,
                 degeneracy=degeneracy,
             )
 
-            variate_cdfs = cdf_factory.build_interpolators_from_coeffs(variate_coeffs)
+            variate_cdfs = cdf_factory.build_interpolators_from_coeffs(
+                variate_coefficients
+            )
 
             for cdf, buffers in zip(variate_cdfs, self.var_unfolded_buffers, strict=True):
-                variate_levels = unfold_values(eigvals, cdf=cdf, dimension=dimension)
+                variate_levels = unfold_values(eigenvalues, cdf=cdf, dimension=dimension)
                 buffers.accumulate_eigenvalues(variate_levels, degeneracy=degeneracy)
 
         self._finalize()
-
-    @override
-    def __iter__(self) -> Iterator[Data]:
-        yield from self.coefficient_buffers
-        yield from self.raw_buffers
-        yield from self.wgt_unfolded_buffers
-        for variate_unfolded_buffers in self.var_unfolded_buffers:
-            yield from variate_unfolded_buffers
