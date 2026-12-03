@@ -8,6 +8,7 @@ import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 
+from ...naming import format_number
 from ..base_data import Data
 from ..base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
 from ..plot_axes import (
@@ -18,7 +19,7 @@ from ..plot_axes import (
     configure_form_factor_axes,
     configure_form_factor_minor_ticks,
 )
-from ..plot_legend import PlotLegend, curve_with_error_label
+from ..plot_legend import PlotLegend
 from ..time_scales import LOG_D_TIME_SUPPORT, LOG_D_UNFOLDED_TIME_SUPPORT
 from .form_factors_data import FormFactorsData
 
@@ -36,8 +37,9 @@ SINGLE_REALIZATION_CURVE_WIDTH: float = 0.5
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
 class FormFactorsAxes(LogDimensionTimeAxes):
-    yticks: tuple[float, ...] = (-2, -1, 0)
-    ytick_labels: tuple[str, ...] = ("$D^{-2}$", "$D^{-1}$", "$1$")
+    ylabel: str = r"$\log_D K$"
+    yticks: tuple[float, ...] = (-2.0, -1.0, 0.0)
+    ytick_labels: tuple[str, ...] = ("$-2.0$", "$-1.0$", "$0.0$")
 
     @override
     def configure(self, axes: ConfigurableAxes) -> None:
@@ -47,8 +49,9 @@ class FormFactorsAxes(LogDimensionTimeAxes):
 
 @dataclasses.dataclass(slots=True, kw_only=True, eq=False, weakref_slot=False)
 class UnfoldedFormFactorsAxes(LogDimensionUnfoldedTimeAxes):
+    ylabel: str = r"$\log_D K$"
     yticks: tuple[float, ...] = (-2, -1, 0)
-    ytick_labels: tuple[str, ...] = ("$D^{-2}$", "$D^{-1}$", "$1$")
+    ytick_labels: tuple[str, ...] = ("$-2.0$", "$-1.0$", "$0.0$")
 
     @override
     def configure(self, axes: ConfigurableAxes) -> None:
@@ -60,7 +63,9 @@ class UnfoldedFormFactorsAxes(LogDimensionUnfoldedTimeAxes):
 class FormFactorsPlot(Plot[FormFactorsData]):
     _title_prefix: ClassVar[str] = "Form Factors"
 
-    axes: PlotAxes = dataclasses.field(default_factory=FormFactorsAxes)
+    axes: PlotAxes = dataclasses.field(
+        default_factory=FormFactorsAxes,
+    )
     num_points: int = 1000
 
     xlim: tuple[float, float] = LOG_D_TIME_SUPPORT
@@ -70,19 +75,19 @@ class FormFactorsPlot(Plot[FormFactorsData]):
     sff_width: float = ENSEMBLE_AVERAGED_CURVE_WIDTH
     sff_alpha: float = 1.0
     sff_color: str = FORM_FACTOR_COLOR
-    sff_legend: str = "$K(u)$"
+    sff_legend: str = "$K(t)$"
 
     csff_zorder: int = 2
     csff_width: float = ENSEMBLE_AVERAGED_CURVE_WIDTH
     csff_alpha: float = 1.0
     csff_color: str = CONNECTED_FORM_FACTOR_COLOR
-    csff_legend: str = r"$K_{\text{\tiny c}}(u)$"
+    csff_legend: str = r"$K_{\mathrm{conn}}(t)$"
 
     single_sff_zorder: int = 1
     single_sff_width: float = SINGLE_REALIZATION_CURVE_WIDTH
     single_sff_alpha: float = 1.0
     single_sff_color: str = SINGLE_REALIZATION_FORM_FACTOR_COLOR
-    single_sff_legend: str = "$K^{(1)}(u)$"
+    single_sff_legend: str = "single realization"
 
     universal_sff_zorder: int = 2
     universal_sff_width: float = ENSEMBLE_AVERAGED_CURVE_WIDTH
@@ -99,14 +104,14 @@ class FormFactorsPlot(Plot[FormFactorsData]):
         if width is not None:
             label = (
                 label.removesuffix("-unfolded")
-                + f"-$\\mathcal{{N}}({width:g}D)$-unfolded"
+                + f"-$\\mathcal{{N}}({format_number(width)}D)$-unfolded"
             )
 
         return label
 
     @property
     def _title(self) -> str:
-        title = self._title_prefix + ": " + self.ensemble.to_latex
+        title = self._title_prefix
 
         if self.data.unfolding == "raw":
             return title
@@ -114,6 +119,7 @@ class FormFactorsPlot(Plot[FormFactorsData]):
         return f"{self.unfolding_label} {title}"
 
     def set_derived_attributes(self) -> None:
+        _ = self._custom_ylim
         if self._derived_attributes_are_set:
             return
 
@@ -124,7 +130,7 @@ class FormFactorsPlot(Plot[FormFactorsData]):
         ):
             self.universal_sff_legend = (
                 rf"$K^{{\text{{\tiny {self.ensemble.universality_class}}}}}"
-                + r"_{\text{\tiny c}}(\upsilon)$"
+                + r"_{\mathrm{conn}}(\tau)$"
             )
 
         sff_handle = Line2D(
@@ -173,10 +179,10 @@ class FormFactorsPlot(Plot[FormFactorsData]):
             handles=tuple(handles),
             labels=tuple(labels),
             loc="upper right",
-            bbox=(0.94, 0.95),
+            bbox=(0.94, 0.98),
         )
 
-        self.axes.title = self._title
+        self.axes.title = self.simulation_title(self._title)
 
         self.scale_limits_and_ticks(
             x=lambda value: math.pow(self.ensemble.dimension, value) * self.data.scale,
@@ -195,8 +201,6 @@ class FormFactorsPlot(Plot[FormFactorsData]):
         include_single: bool = True,
     ) -> None:
         target_axis = plot.ax if axis is None else axis
-        time_symbol = "u" if self.data.unfolding == "raw" else r"\upsilon"
-
         plot.draw_curve(
             self.data.times,
             self.data.form_factor,
@@ -216,10 +220,7 @@ class FormFactorsPlot(Plot[FormFactorsData]):
             zorder=self.sff_zorder,
             legend_index=legend_offset,
             legend_line=target_axis.lines[-1],
-            legend_label=curve_with_error_label(
-                plot.legend.labels[legend_offset],
-                rf"\delta_{{K}}({time_symbol})",
-            ),
+            legend_label=plot.legend.labels[legend_offset],
         )
 
         plot.draw_curve(
@@ -232,7 +233,6 @@ class FormFactorsPlot(Plot[FormFactorsData]):
             zorder=self.csff_zorder,
             label=self.csff_legend,
         )
-        connected_symbol = r"K_{\text{\tiny c}}"
         plot.draw_uncertainty_band(
             self.data.times,
             self.data.connected_form_factor,
@@ -242,10 +242,7 @@ class FormFactorsPlot(Plot[FormFactorsData]):
             zorder=self.csff_zorder,
             legend_index=legend_offset + 1,
             legend_line=target_axis.lines[-1],
-            legend_label=curve_with_error_label(
-                plot.legend.labels[legend_offset + 1],
-                rf"\delta_{{{connected_symbol}}}({time_symbol})",
-            ),
+            legend_label=plot.legend.labels[legend_offset + 1],
         )
 
         if self.data.unfolding != "raw":
@@ -303,8 +300,8 @@ class UnfoldedFormFactorsPlot(FormFactorsPlot):
 
     xlim: tuple[float, float] = LOG_D_UNFOLDED_TIME_SUPPORT
 
-    sff_legend: str = r"$K(\upsilon)$"
+    sff_legend: str = r"$K(\tau)$"
 
-    csff_legend: str = r"$K_{\text{\tiny c}}(\upsilon)$"
+    csff_legend: str = r"$K_{\mathrm{conn}}(\tau)$"
 
-    single_sff_legend: str = r"$K^{(1)}(\upsilon)$"
+    single_sff_legend: str = "single realization"

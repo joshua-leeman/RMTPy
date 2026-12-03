@@ -19,7 +19,7 @@ type RealFloat1DSeries = np.ndarray[tuple[int], np.dtype[np.floating]]
 type RealFloat2DSeries = np.ndarray[tuple[int, int], np.dtype[np.floating]]
 type ComplexFloat1DSeries = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
 
-NUM_TIMES: int = 6144
+NUM_TIMES: int = 3072
 TIME_CHUNK_SIZE: int = 1024
 
 
@@ -166,24 +166,6 @@ class FormFactorsData(Data):
 
         self._validate_accumulators()
 
-    def _validate_accumulators(self) -> None:
-        for array in (self.first_moment, self.fourier_amplitude_reference):
-            validate_array(array, shape=(self.num_times,), dtype=np.complexfloating)
-
-        validate_array(self.second_moment, shape=(self.num_times,), dtype=np.floating)
-        validate_array(
-            self.realiz_feature_mean, shape=(self.num_times, 4), dtype=np.floating
-        )
-        validate_array(
-            self.realiz_cross_products, shape=(self.num_times, 10), dtype=np.floating
-        )
-        if np.any(self.second_moment < 0) or np.any(
-            self.realiz_cross_products[:, (0, 4, 7, 9)] < 0,
-        ):
-            raise ValueError(
-                "Form-factor moments and centered variances must be nonnegative.",
-            )
-
     @classmethod
     def create_raw(
         cls, *, ensemble: ManyBodyEnsemble, file_name: str, degeneracy: int = 1
@@ -217,6 +199,26 @@ class FormFactorsData(Data):
             logD_time_support=LOG_D_UNFOLDED_TIME_SUPPORT,
             scale=2 * np.pi,
         )
+
+    @property
+    def gaussian_window_width_fraction(self) -> float | None:
+        if self.gaussian_window_width is None:
+            return None
+
+        return self.gaussian_window_width / self.dimension
+
+    @property
+    def _normalization(self) -> float:
+        if self.gaussian_window_width is None or self.realizs == 0:
+            return 1.0
+
+        normalization = self.diagonal_weight_sum / self.realizs
+        if not np.isfinite(normalization) or normalization <= 0.0:
+            raise ValueError(
+                "Gaussian window has zero diagonal weight; choose a wider window.",
+            )
+
+        return normalization
 
     @override
     def compute_statistics(self) -> None:
@@ -254,87 +256,6 @@ class FormFactorsData(Data):
         self.connected_form_factor_standard_error.fill(np.nan)
 
         super().reset_statistics()
-
-    def _compute_form_factor_standard_error(self) -> RealFloat1DSeries:
-        if self.realizs < 2:
-            return np.full(self.num_times, np.nan)
-
-        normalization = self._normalization
-        real_projection = 2 * self.fourier_amplitude_reference.real / normalization
-        imaginary_projection = 2 * self.fourier_amplitude_reference.imag / normalization
-        power_projection = np.full(self.num_times, 1 / normalization)
-        if self.gaussian_window_width is not None:
-            weight_projection = -self.form_factor / normalization
-        else:
-            weight_projection = np.zeros(self.num_times)
-
-        projection = np.column_stack(
-            (
-                real_projection,
-                imaginary_projection,
-                power_projection,
-                weight_projection,
-            ),
-        )
-        residual_sum = project_realization_cross_products(
-            self.realiz_cross_products,
-            projection,
-        )
-
-        return np.sqrt(residual_sum / (self.realizs * (self.realizs - 1)))
-
-    def _compute_connected_form_factor_standard_error(self) -> RealFloat1DSeries:
-        if self.realizs < 3:
-            return np.full(self.num_times, np.nan)
-
-        projection = np.column_stack(
-            (
-                -2 * self.realiz_feature_mean[:, 0],
-                -2 * self.realiz_feature_mean[:, 1],
-                np.ones(self.num_times),
-                np.zeros(self.num_times),
-            ),
-        )
-        if self.gaussian_window_width is None:
-            residual_sum = project_realization_cross_products(
-                self.realiz_cross_products,
-                projection,
-            )
-            return np.sqrt(
-                self.realizs
-                / ((self.realizs - 1) * (self.realizs - 2) ** 2)
-                * residual_sum,
-            )
-
-        normalization = self._normalization
-        projection[:, :3] *= self.realizs / (self.realizs - 1) / normalization
-        projection[:, 3] = -self.connected_form_factor / normalization
-        residual_sum = project_realization_cross_products(
-            self.realiz_cross_products,
-            projection,
-        )
-
-        return np.sqrt(residual_sum / (self.realizs * (self.realizs - 1)))
-
-    @property
-    def gaussian_window_width_fraction(self) -> float | None:
-        if self.gaussian_window_width is None:
-            return None
-
-        return self.gaussian_window_width / self.dimension
-
-    @property
-    def _normalization(self) -> float:
-        if self.gaussian_window_width is None or self.realizs == 0:
-            return 1.0
-
-        normalization = self.diagonal_weight_sum / self.realizs
-        if not np.isfinite(normalization) or normalization <= 0.0:
-            raise ValueError(
-                "Gaussian window has zero diagonal weight; choose a wider window.",
-            )
-
-        return normalization
 
     def compute_moment_contributions(self, levels: RealFloat1DSeries, /) -> None:
         if levels.ndim != 1 or len(levels) == 0 or (not np.all(np.isfinite(levels))):
@@ -435,13 +356,13 @@ class FormFactorsData(Data):
                 )
                 + feature_offset,
             )
-            row_indices, col_indices = np.triu_indices(4)
+            row_indices, column_indices = np.triu_indices(4)
 
             contribution_products = np.zeros((self.num_times, 4, 4))
-            contribution_products[:, row_indices, col_indices] = (
+            contribution_products[:, row_indices, column_indices] = (
                 contribution.realiz_cross_products
             )
-            contribution_products[:, col_indices, row_indices] = (
+            contribution_products[:, column_indices, row_indices] = (
                 contribution.realiz_cross_products
             )
             translated_products = (
@@ -455,7 +376,7 @@ class FormFactorsData(Data):
                 self.realiz_cross_products,
                 self.realizs,
                 translated_feature_mean,
-                translated_products[:, row_indices, col_indices],
+                translated_products[:, row_indices, column_indices],
                 contribution.realizs,
             )
 
@@ -493,3 +414,82 @@ class FormFactorsData(Data):
             raise ValueError(
                 f"Form-factor contribution `{self.file_name}` has an incompatible time grid.",
             )
+
+    def _validate_accumulators(self) -> None:
+        for array in (self.first_moment, self.fourier_amplitude_reference):
+            validate_array(array, shape=(self.num_times,), dtype=np.complexfloating)
+
+        validate_array(self.second_moment, shape=(self.num_times,), dtype=np.floating)
+        validate_array(
+            self.realiz_feature_mean, shape=(self.num_times, 4), dtype=np.floating
+        )
+        validate_array(
+            self.realiz_cross_products, shape=(self.num_times, 10), dtype=np.floating
+        )
+        if np.any(self.second_moment < 0) or np.any(
+            self.realiz_cross_products[:, (0, 4, 7, 9)] < 0,
+        ):
+            raise ValueError(
+                "Form-factor moments and centered variances must be nonnegative.",
+            )
+
+    def _compute_form_factor_standard_error(self) -> RealFloat1DSeries:
+        if self.realizs < 2:
+            return np.full(self.num_times, np.nan)
+
+        normalization = self._normalization
+        real_projection = 2 * self.fourier_amplitude_reference.real / normalization
+        imaginary_projection = 2 * self.fourier_amplitude_reference.imag / normalization
+        power_projection = np.full(self.num_times, 1 / normalization)
+        if self.gaussian_window_width is not None:
+            weight_projection = -self.form_factor / normalization
+        else:
+            weight_projection = np.zeros(self.num_times)
+
+        projection = np.column_stack(
+            (
+                real_projection,
+                imaginary_projection,
+                power_projection,
+                weight_projection,
+            ),
+        )
+        residual_sum = project_realization_cross_products(
+            self.realiz_cross_products,
+            projection,
+        )
+
+        return np.sqrt(residual_sum / (self.realizs * (self.realizs - 1)))
+
+    def _compute_connected_form_factor_standard_error(self) -> RealFloat1DSeries:
+        if self.realizs < 3:
+            return np.full(self.num_times, np.nan)
+
+        projection = np.column_stack(
+            (
+                -2 * self.realiz_feature_mean[:, 0],
+                -2 * self.realiz_feature_mean[:, 1],
+                np.ones(self.num_times),
+                np.zeros(self.num_times),
+            ),
+        )
+        if self.gaussian_window_width is None:
+            residual_sum = project_realization_cross_products(
+                self.realiz_cross_products,
+                projection,
+            )
+            return np.sqrt(
+                self.realizs
+                / ((self.realizs - 1) * (self.realizs - 2) ** 2)
+                * residual_sum,
+            )
+
+        normalization = self._normalization
+        projection[:, :3] *= self.realizs / (self.realizs - 1) / normalization
+        projection[:, 3] = -self.connected_form_factor / normalization
+        residual_sum = project_realization_cross_products(
+            self.realiz_cross_products,
+            projection,
+        )
+
+        return np.sqrt(residual_sum / (self.realizs * (self.realizs - 1)))
