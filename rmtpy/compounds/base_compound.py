@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import hashlib
 import inspect
 import math
+import operator
 from collections.abc import Callable, Iterator, Sequence
 from functools import cached_property
 from pathlib import Path
@@ -17,6 +17,7 @@ from ..conversion import (
     RMT_CONVERTER,
     SourceDict,
     canonicalize_source_dict,
+    source_parameters,
     to_key_of_registry,
 )
 from ..density import DensityModel
@@ -29,22 +30,9 @@ from ..ensembles.many_body_ensemble import (
     UnitaryMatrix,
 )
 from ..ensembles.poisson_ensemble import PoissonEnsemble
-from ..naming import to_latex, to_path
+from ..naming import build_hashed_id, format_fixed_decimal, number_token, to_path
 from ..universal import time_delay_pdf
-
-
-def build_hashed_id(
-    array: np.ndarray[tuple[int, ...], np.dtype[np.generic]],
-    /,
-    *,
-    num_hex: int = 16,
-) -> str:
-    hash_object = hashlib.sha256()
-    hash_object.update(str(array.dtype).encode())
-    hash_object.update(str(array.shape).encode())
-    hash_object.update(array.tobytes())
-    return hash_object.hexdigest()[:num_hex]
-
+from ._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
 
 type ComplexEigenvalues = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
 type ComplexHamiltonian = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
@@ -54,19 +42,32 @@ type CouplingMatrix = np.ndarray[
 type TimeDelays = np.ndarray[tuple[int, int], np.dtype[np.floating]]
 type MatrixFloatFunction = np.ndarray[tuple[int, int, int], np.dtype[np.complexfloating]]
 type CompoundFields = list[attrs.Attribute[object]]
+type CouplingInput = int | float | Sequence[int | float] | np.ndarray
 
-NUMBER_OF_FREE_COMPLEX_FERMIONS: int = 1
-NUMBER_OF_FREE_COMPLEX_FERMIONS_METADATA: dict[str, str] = {
+BASIS_CHANNEL_MODEL = "basis-state"
+KRAMERS_CHANNEL_MODEL = "kramers-paired"
+
+
+def _default_basis_channel_model(compound: CompoundEnsemble) -> str:
+    return (
+        KRAMERS_CHANNEL_MODEL
+        if compound._contact_dyson_index == 4 and compound.symmetry_preserving_contacts
+        else BASIS_CHANNEL_MODEL
+    )
+
+
+NUMBER_OF_FREE_COMPLEX_FERMIONS_METADATA: dict[str, str | bool] = {
     "dir_name": "Nf",
     "latex_name": r"N_\text{f}",
+    "omit_if_none": True,
 }
 
 COMPOUND_REGISTRY: dict[str, type[attrs.AttrsInstance]] = {}
 
-FIELDS_ORGANIZED_BY_ORDER = [
+FIELDS_ORGANIZED_BY_ORDER: list[str] = [
     "ensemble",
     "num_free_complex_fermions",
-    "num_open_channels",
+    "_num_open_channels",
     "couplings",
 ]
 
@@ -95,21 +96,30 @@ def _compute_default_couplings(
 
 
 def _convert_couplings_array(
-    input: int | float | Sequence[int | float],
+    input: CouplingInput,
     compound: attrs.AttrsInstance,
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
     if not isinstance(compound, CompoundEnsemble):
         raise TypeError(f"Expected CompoundEnsemble instance, got {type(compound)}.")
 
+    num_open_channels = compound.num_open_channels
     if isinstance(input, (int, float)):
         if input <= 0 or not np.isfinite(input):
             raise ValueError("Coupling strength must be a positive, finite scalar.")
 
-        couplings = np.full(compound.num_open_channels, float(input))
+        couplings = np.full(num_open_channels, float(input))
     else:
         couplings = np.asarray(input, copy=True, order="C", dtype=np.float64)
 
     return couplings
+
+
+def _convert_num_open_channels(value: int | np.integer | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError("`num_open_channels` must be an integer, not a boolean.")
+    return operator.index(value)
 
 
 def _validate_num_free_complex_fermions(
@@ -151,22 +161,17 @@ def _structure_hook_for_compound(
     if isinstance(source, CompoundEnsemble):
         return source
 
-    if isinstance(source, dict):
-        compound_dict = canonicalize_source_dict(source, registry=COMPOUND_REGISTRY)
-
-        compound_type = compound_dict["type"]
-        if not isinstance(compound_type, str):
-            raise TypeError("Configuration `type` must be a string.")
-
-        parameters = compound_dict["parameters"]
-        if not isinstance(parameters, dict):
-            raise TypeError("Configuration `parameters` must be a dictionary.")
-
-        compound_cls = COMPOUND_REGISTRY[to_key_of_registry(compound_type)]
-        compound_factory = cast(Callable[..., CompoundEnsemble], compound_cls)
-        compound = compound_factory(**parameters)
-    else:
+    if not isinstance(source, dict):
         raise TypeError("`source` is not a CompoundEnsemble.")
+
+    compound_dict = canonicalize_source_dict(source, registry=COMPOUND_REGISTRY)
+    compound_type = cast(str, compound_dict["type"])
+    parameters = cast(dict[str, object], compound_dict["parameters"])
+    compound_factory = cast(
+        Callable[..., CompoundEnsemble],
+        COMPOUND_REGISTRY[to_key_of_registry(compound_type)],
+    )
+    compound = compound_factory(**parameters)
 
     if not isinstance(compound, target_compound):
         raise TypeError(
@@ -177,11 +182,9 @@ def _structure_hook_for_compound(
 
 
 def _unstructure_hook_for_compound(compound: CompoundEnsemble) -> SourceDict:
-    fields = attrs.fields_dict(type(compound))
     parameters = {
-        name: RMT_CONVERTER.unstructure(getattr(compound, name))
-        for name, attr in fields.items()
-        if attr.init
+        name: RMT_CONVERTER.unstructure(value)
+        for name, value in source_parameters(compound).items()
     }
 
     return {
@@ -211,14 +214,27 @@ class CompoundEnsemble:
             attrs.validators.not_(attrs.validators.instance_of(SachdevYeKitaevEnsemble)),
         ),
     )
-    num_free_complex_fermions: int = attrs.field(
-        default=NUMBER_OF_FREE_COMPLEX_FERMIONS,
-        converter=int,
-        validator=(
-            attrs.validators.ge(0),
-            _validate_num_free_complex_fermions,
+    num_free_complex_fermions: int | None = attrs.field(
+        default=None,
+        converter=attrs.converters.optional(int),
+        validator=attrs.validators.optional(
+            (
+                attrs.validators.ge(0),
+                _validate_num_free_complex_fermions,
+            )
         ),
         metadata=NUMBER_OF_FREE_COMPLEX_FERMIONS_METADATA,
+    )
+    _num_open_channels: int | None = attrs.field(
+        default=None,
+        alias="num_open_channels",
+        converter=_convert_num_open_channels,
+        metadata={
+            "dir_name": "Lambda",
+            "latex_name": r"\Lambda",
+            "omit_if_none": True,
+        },
+        repr=False,
     )
     couplings: np.ndarray[tuple[int], np.dtype[np.floating]] = attrs.field(
         default=attrs.Factory(_compute_default_couplings, takes_self=True),
@@ -226,6 +242,56 @@ class CompoundEnsemble:
         validator=_validate_couplings_array,
         repr=False,
     )
+    symmetry_preserving_contacts: bool = attrs.field(
+        default=True, validator=attrs.validators.instance_of(bool)
+    )
+    channel_model: str = attrs.field(
+        default=attrs.Factory(_default_basis_channel_model, takes_self=True),
+        validator=attrs.validators.in_((BASIS_CHANNEL_MODEL, KRAMERS_CHANNEL_MODEL)),
+        metadata={"dir_name": "contacts"},
+    )
+
+    def __attrs_post_init__(self) -> None:
+        if self.channel_model != _default_basis_channel_model(self):
+            raise ValueError(
+                "`channel_model` contradicts `symmetry_preserving_contacts`."
+            )
+        if self.channel_model == KRAMERS_CHANNEL_MODEL and (
+            self.num_open_channels % 2
+            or not np.array_equal(self.couplings[::2], self.couplings[1::2])
+        ):
+            raise ValueError(
+                "Symmetry-preserving GSE contacts require an even channel count "
+                "and equal strengths within adjacent Kramers pairs; set "
+                "`symmetry_preserving_contacts=False` for basis-state contacts."
+            )
+
+    @property
+    def _contact_dyson_index(self) -> int:
+        if isinstance(self.ensemble, PoissonEnsemble):
+            return {"GOE": 1, "GUE": 2, "GSE": 4}[
+                self.ensemble.eigvec_ensemble_flag.upper()
+            ]
+        return self.ensemble.dyson_index
+
+    @cached_property
+    def _basis_contact_indices(self) -> np.ndarray:
+        indices = np.arange(self.num_open_channels)
+        if self.channel_model == KRAMERS_CHANNEL_MODEL:
+            indices = indices // 2 + (indices % 2) * (self.ensemble.dimension // 2)
+        indices.flags.writeable = False
+        return indices
+
+    def opening_preserves_antiunitary(self) -> bool:
+        """Test the actual fixed-basis opening, independently of its model label."""
+        if self._contact_dyson_index != 4:
+            return True  # The fixed-basis contacts are real in the GOE basis.
+        opening = np.zeros(self.ensemble.dimension)
+        opening[self._basis_contact_indices] = self.couplings**2
+        scale = float(np.max(opening, initial=0.0))
+        error = opening - np.roll(opening, self.ensemble.dimension // 2)
+        tolerance = 128 * np.finfo(self.ensemble.real_dtype).eps
+        return bool(np.all(np.abs(error) <= tolerance * scale))
 
     @classmethod
     def __attrs_init_subclass__(cls) -> None:
@@ -244,7 +310,27 @@ class CompoundEnsemble:
 
     @cached_property
     def num_open_channels(self) -> int:
-        return math.comb(self.ensemble.num_majoranas // 2, self.num_free_complex_fermions)
+        fermions = self.num_free_complex_fermions
+        channels = self._num_open_channels
+        if (fermions is None) == (channels is None):
+            raise ValueError(
+                "Provide exactly one of `num_free_complex_fermions` or "
+                + "`num_open_channels`."
+            )
+        if fermions is not None:
+            if not 0 <= fermions <= self.ensemble.num_majoranas // 2:
+                raise ValueError(
+                    "`num_free_complex_fermions` must be between zero and "
+                    + f"{self.ensemble.num_majoranas // 2}, got {fermions}."
+                )
+            channels = math.comb(self.ensemble.num_majoranas // 2, fermions)
+        assert channels is not None
+        if not 1 <= channels <= self.ensemble.dimension:
+            raise ValueError(
+                "`num_open_channels` must be between 1 and the ensemble "
+                + f"dimension {self.ensemble.dimension}, got {channels}."
+            )
+        return channels
 
     @cached_property
     def resonance_density(self) -> DensityModel:
@@ -255,6 +341,13 @@ class CompoundEnsemble:
             orthonormal_polynomials=self.ensemble.orthonormal_polynomials,
             polynomial_weight=self.ensemble.polynomial_weight,
         )
+
+    @property
+    def channel_label(self) -> str:
+        if self.num_free_complex_fermions is not None:
+            return rf"$N_\mathrm{{f}}={self.num_free_complex_fermions}$"
+
+        return rf"$\Lambda={self.num_open_channels}$"
 
     @property
     def rng_state(self) -> dict[str, object]:
@@ -270,42 +363,66 @@ class CompoundEnsemble:
 
     @property
     def to_latex(self) -> str:
-        ensemble_as_latex = self.ensemble.to_latex.replace(
-            self.ensemble.latex_name, self.latex_name
-        ).strip("$")
-        return to_latex(self, latex_name=ensemble_as_latex)
+        return self.format_latex()
+
+    def format_latex(self, *, coupling_sweep: bool = False) -> str:
+        """Describe the scattering ensemble, using its actual open-channel count."""
+        alpha = self.coupling_alpha
+        coupling = (
+            r"\lambda"
+            if coupling_sweep
+            else r"-\infty"
+            if alpha == -math.inf
+            else format_fixed_decimal(alpha)
+        )
+        expression = (
+            rf"$\Phi[{self.ensemble.to_latex.strip('$')}; "
+            rf"{self.num_open_channels}, {coupling}]$"
+        )
+        if (
+            not isinstance(self.ensemble, SachdevYeKitaevEnsemble)
+            and self._contact_dyson_index == 4
+            and not self.symmetry_preserving_contacts
+        ):
+            expression = expression.removesuffix("$") + r"\ (\mathrm{SPC\ off})$"
+        return expression
+
+    @property
+    def source_path(self) -> Path:
+        ensemble_path = self.ensemble.to_path
+        root = Path(self.token_name) / Path(*ensemble_path.parts[1:])
+        return to_path(self, root=root)
+
+    @property
+    def coupling_alpha(self) -> float:
+        maximum = float(np.max(self.couplings))
+        if maximum == 0:
+            return -math.inf
+
+        coupling_exponent = (
+            2 * math.log10(maximum)
+            + math.log10(float(np.mean((self.couplings / maximum) ** 2)))
+            - math.log10(self.ensemble.spectral_radius)
+        )
+        return 0.0 if abs(coupling_exponent) <= 1e-12 else coupling_exponent
 
     @property
     def to_path(self) -> Path:
-        ensemble_path = self.ensemble.to_path
-        root = Path(self.token_name) / Path(*ensemble_path.parts[1:])
-        path = to_path(self, root=root)
-
         couplings_equal_first = cast(
             np.ndarray[tuple[int], np.dtype[np.bool_]],
             self.couplings == self.couplings[0],
         )
         if not np.all(couplings_equal_first):
-            coupling_strengths_id = build_hashed_id(self.couplings)
-            return path / f"couplingsID_{coupling_strengths_id}"
+            return self.source_path / f"couplingsID_{build_hashed_id(self.couplings)}"
 
-        mean_coupling_squared = float(np.mean(self.couplings**2))
-        coupling_exponent = cast(
-            float, np.log10(mean_coupling_squared / self.ensemble.spectral_radius)
-        )
-
-        return path / f"alpha_{coupling_exponent:.5g}".replace(".", "p")
+        return self.source_path / f"alpha_{number_token(self.coupling_alpha)}"
 
     def generate_effective_hamiltonian(self) -> ComplexHamiltonian:
-        hamiltonian = self.ensemble.generate_matrix(use_complex_dtype=True)
-        self._add_width_matrix_to_hamiltonian(cast(ComplexHermitianMatrix, hamiltonian))
-        return cast(ComplexHamiltonian, hamiltonian)
+        return next(self.effective_hamiltonian_stream(1))
 
     def effective_hamiltonian_stream(self, realizs: int) -> Iterator[ComplexHamiltonian]:
         for hamiltonian in self.ensemble.matrix_stream(realizs, use_complex_dtype=True):
-            self._add_width_matrix_to_hamiltonian(
-                cast(ComplexHermitianMatrix, hamiltonian)
-            )
+            self._add_width_matrix(cast(ComplexHermitianMatrix, hamiltonian))
             yield cast(ComplexHamiltonian, hamiltonian)
 
     def resonances_stream(self, realizs: int) -> Iterator[ComplexEigenvalues]:
@@ -328,9 +445,9 @@ class CompoundEnsemble:
         self,
         realizs: int,
     ) -> Iterator[np.ndarray[tuple[int, int], np.dtype[np.floating]]]:
-        for _, eigvecs in self.ensemble.eigsys_stream(realizs=realizs):
+        for _, eigenvectors in self.ensemble.eigsys_stream(realizs=realizs):
             rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
-                self._rotate_coupling_matrix_by_eigvecs(eigvecs)
+                self._rotate_coupling_matrix_by_eigvecs(eigenvectors)
             )
             rotated_coupling_matrix *= rotated_conjugated_coupling_matrix
 
@@ -340,38 +457,29 @@ class CompoundEnsemble:
         self,
         realizs: int,
         *,
-        energies: np.ndarray[tuple[int], np.dtype[np.floating]],
+        energies: np.ndarray[tuple[int], np.dtype[np.floating | np.complexfloating]],
     ) -> Iterator[tuple[MatrixFloatFunction, RealEigenvalues]]:
-        resolvent = np.empty(
-            (energies.size, self.ensemble.dimension),
-            self.ensemble.real_dtype.type,
-            order="C",
-        )
-        reaction_matrix = np.empty(
+        workspace = ReactionMatrixWorkspace(
             (energies.size, self.num_open_channels, self.num_open_channels),
-            self.ensemble.complex_dtype.type,
-            order="C",
+            self.ensemble.dimension,
+            self.ensemble.complex_dtype,
+            complex_energies=np.iscomplexobj(energies),
         )
 
-        for eigvals, eigvecs in self.ensemble.eigsys_stream(realizs=realizs):
+        for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(realizs=realizs):
             rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
-                self._rotate_coupling_matrix_by_eigvecs(eigvecs)
+                self._rotate_coupling_matrix_by_eigvecs(eigenvectors)
             )
 
-            _ = np.subtract(energies[:, None], eigvals[None, :], out=resolvent)
-            _ = np.reciprocal(resolvent, out=resolvent)
-
-            _ = np.einsum(
-                "da, nd, db -> nab",
-                rotated_conjugated_coupling_matrix,
-                resolvent,
-                rotated_coupling_matrix,
-                out=reaction_matrix,
-                optimize=True,
+            yield (
+                workspace.evaluate(
+                    energies,
+                    eigenvalues,
+                    rotated_coupling_matrix,
+                    rotated_conjugated_coupling_matrix,
+                ),
+                eigenvalues,
             )
-            reaction_matrix /= 2
-
-            yield reaction_matrix, eigvals
 
     def reaction_matrix_pair_stream(
         self,
@@ -395,12 +503,12 @@ class CompoundEnsemble:
             order="C",
         )
 
-        for eigvals, eigvecs in self.ensemble.eigsys_stream(realizs=realizs):
+        for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(realizs=realizs):
             rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
-                self._rotate_coupling_matrix_by_eigvecs(eigvecs)
+                self._rotate_coupling_matrix_by_eigvecs(eigenvectors)
             )
 
-            _ = np.subtract(energies[:, None], eigvals[None, :], out=resolvent)
+            _ = np.subtract(energies[:, None], eigenvalues[None, :], out=resolvent)
             _ = np.reciprocal(resolvent, out=resolvent)
 
             _ = np.einsum(
@@ -425,39 +533,22 @@ class CompoundEnsemble:
             )
             reaction_matrix_2 /= 2
 
-            yield reaction_matrix, reaction_matrix_2, eigvals
+            yield reaction_matrix, reaction_matrix_2, eigenvalues
 
     def scattering_matrix_stream(
         self,
         realizs: int,
         *,
-        energies: np.ndarray[tuple[int], np.dtype[np.floating]],
+        energies: np.ndarray[tuple[int], np.dtype[np.floating | np.complexfloating]],
     ) -> Iterator[tuple[MatrixFloatFunction, RealEigenvalues]]:
-        numerator = np.empty(
+        workspace = ScatteringWorkspace(
             (energies.size, self.num_open_channels, self.num_open_channels),
-            self.ensemble.complex_dtype.type,
-            order="C",
+            self.ensemble.complex_dtype,
         )
-
-        for reaction_matrix, eigvals in self.reaction_matrix_stream(
+        for reaction_matrix, eigenvalues in self.reaction_matrix_stream(
             realizs, energies=energies
         ):
-            diag_indices = np.arange(self.num_open_channels)
-            reaction_matrix *= 1j
-            reaction_matrix[:, diag_indices, diag_indices] += 1
-
-            _ = np.conjugate(reaction_matrix.swapaxes(-1, -2), out=numerator)
-
-            denominator = reaction_matrix
-            s_matrix = scipy.linalg.solve(
-                denominator,
-                numerator,
-                overwrite_a=True,
-                overwrite_b=True,
-                check_finite=False,
-            )
-
-            yield s_matrix, eigvals
+            yield workspace.scattering(reaction_matrix), eigenvalues
 
     def wigner_smith_matrix_stream(
         self,
@@ -465,45 +556,15 @@ class CompoundEnsemble:
         *,
         energies: np.ndarray[tuple[int], np.dtype[np.floating]],
     ) -> Iterator[tuple[MatrixFloatFunction, RealEigenvalues]]:
-        reaction_matrix_adjoint = np.empty(
+        workspace = ScatteringWorkspace(
             (energies.size, self.num_open_channels, self.num_open_channels),
-            self.ensemble.complex_dtype.type,
-            order="C",
+            self.ensemble.complex_dtype,
+            delay=True,
         )
-
-        for (
-            reaction_matrix,
-            reaction_matrix_2,
-            eigvals,
-        ) in self.reaction_matrix_pair_stream(realizs, energies=energies):
-            diag_indices = np.arange(self.num_open_channels)
-            reaction_matrix *= -1j
-            reaction_matrix[:, diag_indices, diag_indices] += 1
-
-            _ = np.conjugate(
-                reaction_matrix.swapaxes(-1, -2), out=reaction_matrix_adjoint
-            )
-
-            left_factor = scipy.linalg.solve(
-                reaction_matrix,
-                reaction_matrix_2,
-                overwrite_a=True,
-                overwrite_b=True,
-                check_finite=False,
-            )
-
-            wigner_smith_matrix = scipy.linalg.solve(
-                reaction_matrix_adjoint.swapaxes(-1, -2),
-                left_factor.swapaxes(-1, -2),
-                overwrite_a=True,
-                overwrite_b=True,
-                check_finite=False,
-            )
-            wigner_smith_matrix = (
-                wigner_smith_matrix.swapaxes(-1, -2) + wigner_smith_matrix.conj()
-            )
-
-            yield wigner_smith_matrix, eigvals
+        for reaction, reaction_2, eigenvalues in self.reaction_matrix_pair_stream(
+            realizs, energies=energies
+        ):
+            yield workspace.wigner_smith(reaction, reaction_2), eigenvalues
 
     def time_delays_stream(
         self,
@@ -511,10 +572,10 @@ class CompoundEnsemble:
         *,
         energies: np.ndarray[tuple[int], np.dtype[np.floating]],
     ) -> Iterator[tuple[TimeDelays, RealEigenvalues]]:
-        for delay_matrix, eigvals in self.wigner_smith_matrix_stream(
+        for delay_matrix, eigenvalues in self.wigner_smith_matrix_stream(
             realizs, energies=energies
         ):
-            yield np.linalg.eigvalsh(delay_matrix), eigvals
+            yield np.linalg.eigvalsh(delay_matrix), eigenvalues
 
     def time_delay_pdf(
         self,
@@ -531,17 +592,15 @@ class CompoundEnsemble:
             heisenberg_time=heisenberg_time,
         )
 
-    def _add_width_matrix_to_hamiltonian(
-        self, hamiltonian: ComplexHermitianMatrix
-    ) -> None:
-        diag_indices = np.diag_indices(self.num_open_channels)
+    def _add_width_matrix(self, hamiltonian: ComplexHermitianMatrix) -> None:
+        diag_indices = (self._basis_contact_indices, self._basis_contact_indices)
         hamiltonian[diag_indices] -= 0.5j * (self.couplings**2)
 
     def _rotate_coupling_matrix_by_eigvecs(
         self,
         eigvecs: OrthogonalMatrix | UnitaryMatrix,
     ) -> tuple[CouplingMatrix, CouplingMatrix]:
-        rotated_coupling_matrix = eigvecs[: self.num_open_channels, :].T.conj()
+        rotated_coupling_matrix = eigvecs[self._basis_contact_indices, :].T.conj()
         rotated_coupling_matrix *= self.couplings[None, :]
 
         if np.isrealobj(rotated_coupling_matrix):
