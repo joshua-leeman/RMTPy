@@ -1,18 +1,19 @@
-# Project-specific files and directories
+# Project-specific directories
 .ruff_cache/
+benchmarks/
+docs/
+notebooks/
+outputs/
+reports/
+validation/
+
+# Project-specific files
+.rmtpy-slurm.toml
 rmtpy.code-workspace
 pyproject.toml
-docs/
-output/
-outputs/
-scratch/
-archive/
-notebooks/
-reports/
-.rmtpy-slurm.toml
 *.slurm
 
-# Complex SYK model
+# Complex SYK model files
 _complex_fermions.py
 _csyk_model.py
 _csyk_compound.py
@@ -82,17 +83,17 @@ cover/
 *.mo
 *.pot
 
-# Django stuff:
+# Django
 *.log
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
 
-# Flask stuff:
+# Flask
 instance/
 .webassets-cache
 
-# Scrapy stuff:
+# Scrapy
 .scrapy
 
 # Sphinx documentation
