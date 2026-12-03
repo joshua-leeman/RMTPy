@@ -1,5 +1,3 @@
-# Copy this file outside the repository or to the ignored
-# `.rmtpy-slurm.toml` path, then adapt every value to your cluster.
 schema_version = 1
 name = "example-cluster"
 

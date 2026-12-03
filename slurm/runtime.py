@@ -1,16 +1,23 @@
 import argparse
+import fcntl
 import json
 import os
 import shutil
+import tempfile
 from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import cast
 
 from rmtpy.serialization import json_value
-from rmtpy.simulations import Simulation, TimeDelayStatisticsSimulation
+from rmtpy.simulations import (
+    ResonanceStatisticsSimulation,
+    Simulation,
+    TimeDelayStatisticsSimulation,
+)
 from rmtpy.simulations.base_simulation import MANIFEST_FILE_NAME, SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
+from rmtpy.simulations.resonance_statistics.weisskopf_reference import WeisskopfReference
 
 from .configuration import ScientificSpec
 
@@ -73,6 +80,8 @@ def run_production_rank(work_directory: str | Path, /) -> Path:
     rank_directory = work_directory / PRODUCTION_DIRECTORY_NAME / f"job_{rank}_outputs"
     rank_directory.mkdir()
     simulation = spec.create_simulation(rank=rank)
+    if isinstance(simulation, ResonanceStatisticsSimulation):
+        _share_weisskopf_reference(work_directory, simulation)
     simulation.execute()
 
     destination = simulation.save(rank_directory)
@@ -80,30 +89,36 @@ def run_production_rank(work_directory: str | Path, /) -> Path:
     return destination
 
 
+def _share_weisskopf_reference(
+    directory: Path, simulation: ResonanceStatisticsSimulation
+) -> None:
+    target = directory / "weisskopf_reference.npz"
+    with (directory / ".weisskopf.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if target.is_file():
+            reference = WeisskopfReference.load(target)
+        else:
+            reference = WeisskopfReference.compute(simulation.compound)
+            with tempfile.TemporaryDirectory(
+                prefix=".weisskopf-", dir=directory
+            ) as temporary:
+                staged = Path(temporary)
+                reference.save(directory=staged)
+                os.replace(staged / reference.to_path, target)
+        simulation.use_weisskopf_reference(reference)
+
+
 def merge_production(work_directory: str | Path, /) -> Path:
     work_directory = Path(work_directory)
     spec = load_spec(work_directory)
     production_directory = work_directory / PRODUCTION_DIRECTORY_NAME
-    for rank in range(spec.tasks):
-        rank_directory = production_directory / f"job_{rank}_outputs"
-        if not (rank_directory / COMPLETE_MARKER).is_file():
-            raise ValueError(f"Production rank {rank} did not complete.")
-        manifests = tuple(rank_directory.rglob(MANIFEST_FILE_NAME))
-        if len(manifests) != 1:
-            raise ValueError(f"Production rank {rank} must contain exactly one manifest.")
-        manifest = SimulationManifest.create_manifest_from_path(manifests[0])
-        if manifest.configuration != spec.configuration_for_rank(rank):
-            raise ValueError(f"Production rank {rank} has an incompatible configuration.")
-        if manifest.rng["seed"] != json_value(spec.child_seed(rank)):
-            raise ValueError(f"Production rank {rank} has an incompatible seed.")
-        if manifest.dtype != spec.manifest.dtype:
-            raise ValueError(f"Production rank {rank} has incompatible dtypes.")
+    _validate_production_ranks(production_directory, spec)
 
-    expected = {f"job_{rank}_outputs" for rank in range(spec.tasks)}
-    if {path.name for path in production_directory.iterdir()} != expected:
-        raise ValueError("Production directory contains unexpected contributions.")
-
-    aggregate = Simulation.aggregate(production_directory)
+    parameters = cast(dict[str, object], spec.manifest.configuration["parameters"])
+    theory_policy = parameters.get("compute_theory")
+    if theory_policy is not None and not isinstance(theory_policy, bool):
+        raise TypeError("The aggregation theory policy must be a boolean.")
+    aggregate = Simulation.aggregate(production_directory, compute_theory=theory_policy)
     if aggregate.execution_state is not ExecutionState.COMPLETE:
         raise RuntimeError("Aggregated simulation is not complete.")
     aggregate.manifest.configuration.clear()
@@ -132,12 +147,12 @@ def merge_production(work_directory: str | Path, /) -> Path:
     destination = aggregate.save(spec.directory)
     if spec.plot:
         if isinstance(aggregate, TimeDelayStatisticsSimulation):
-            aggregate.plot(
-                destination,
-                spectral_statistics_directory=cast(
-                    str | None, spec.plot_arguments.get("spectral_statistics_directory")
-                ),
-            )
+            spectral_directory = spec.plot_arguments.get("spectral_statistics_directory")
+            if spectral_directory is not None and not isinstance(spectral_directory, str):
+                raise TypeError(
+                    "Spectral statistics directory must be a nonempty string."
+                )
+            aggregate.plot(destination, spectral_statistics_directory=spectral_directory)
         else:
             aggregate.plot(destination)
 
@@ -146,6 +161,27 @@ def merge_production(work_directory: str | Path, /) -> Path:
     shutil.rmtree(work_directory)
 
     return destination
+
+
+def _validate_production_ranks(production_directory: Path, spec: ScientificSpec) -> None:
+    for rank in range(spec.tasks):
+        rank_directory = production_directory / f"job_{rank}_outputs"
+        if not (rank_directory / COMPLETE_MARKER).is_file():
+            raise ValueError(f"Production rank {rank} did not complete.")
+        manifests = tuple(rank_directory.rglob(MANIFEST_FILE_NAME))
+        if len(manifests) != 1:
+            raise ValueError(f"Production rank {rank} must contain exactly one manifest.")
+        manifest = SimulationManifest.create_manifest_from_path(manifests[0])
+        if manifest.configuration != spec.configuration_for_rank(rank):
+            raise ValueError(f"Production rank {rank} has an incompatible configuration.")
+        if manifest.rng["seed"] != json_value(spec.child_seed(rank)):
+            raise ValueError(f"Production rank {rank} has an incompatible seed.")
+        if manifest.dtype != spec.manifest.dtype:
+            raise ValueError(f"Production rank {rank} has incompatible dtypes.")
+
+    expected = {f"job_{rank}_outputs" for rank in range(spec.tasks)}
+    if {path.name for path in production_directory.iterdir()} != expected:
+        raise ValueError("Production directory contains unexpected contributions.")
 
 
 def build_parser() -> argparse.ArgumentParser:

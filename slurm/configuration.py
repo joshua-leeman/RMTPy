@@ -18,8 +18,10 @@ from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, ManyBodyEnsemble, Po
 from rmtpy.ensembles.base_ensemble import ENSEMBLE_REGISTRY
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
+    ElasticEnhancementFactorSimulation,
     PartialWidthsStatisticsSimulation,
     ResonanceStatisticsSimulation,
+    ScatteringCorrelationsSimulation,
     Simulation,
     SpectralStatisticsSimulation,
     TimeDelayStatisticsSimulation,
@@ -61,28 +63,104 @@ COMPOUND_TYPES: dict[str, type[CompoundEnsemble]] = {
 }
 
 SIMULATION_TYPES: dict[str, type[Simulation]] = {
+    "elasticenhancementfactor": ElasticEnhancementFactorSimulation,
     "spectralstatistics": SpectralStatisticsSimulation,
     "resonancestatistics": ResonanceStatisticsSimulation,
     "partialwidthsstatistics": PartialWidthsStatisticsSimulation,
     "timedelaystatistics": TimeDelayStatisticsSimulation,
     "transmissioncoefficients": TransmissionCoefficientsSimulation,
+    "scatteringcorrelations": ScatteringCorrelationsSimulation,
 }
 
 SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
+    "elasticenhancementfactor": (
+        {
+            "compute_theory",
+            "channel_pairs",
+            "coupling_multipliers",
+            "jackknife_blocks",
+            "ericson_t",
+            "theory_coupling_multipliers",
+            "theory_inner_order",
+            "theory_inner_mode",
+            "theory_max_inner_order",
+            "theory_on_nonconvergence",
+            "theory_atol",
+            "theory_rtol",
+        },
+        set(),
+    ),
     "spectralstatistics": (
         {"gaussian_window_width_fraction"},
         set(),
     ),
     "resonancestatistics": (
-        {"gaussian_window_width_fraction"},
+        {
+            "gaussian_window_width_fraction",
+            "width_histogram_support",
+            "width_histogram_num_bins",
+            "center_energy",
+            "epsilon_over_d",
+            "theory_epsilon_over_d",
+            "jackknife_blocks",
+            "compute_theory",
+            "theory_inner_order",
+            "theory_inner_mode",
+            "theory_max_inner_order",
+            "theory_on_nonconvergence",
+            "theory_atol",
+            "theory_rtol",
+        },
         set(),
     ),
     "partialwidthsstatistics": ({"width_indices"}, {"width_indices"}),
     "timedelaystatistics": (
-        {"energies", "spectral_statistics_directory"},
+        {
+            "energies",
+            "spectral_statistics_directory",
+            "coupling_multipliers",
+            "raw_log_delay_range",
+            "unfolded_log_delay_range",
+            "delay_num_bins",
+        },
         {"energies"},
     ),
-    "transmissioncoefficients": ({"channel_indices"}, {"channel_indices"}),
+    "transmissioncoefficients": (
+        {
+            "channel_indices",
+            "correlation_indices",
+            "theory_inner_order",
+            "theory_inner_mode",
+            "theory_max_inner_order",
+            "theory_on_nonconvergence",
+            "theory_atol",
+            "theory_rtol",
+            "coupling_multipliers",
+            "compute_theory",
+            "resonance_statistics_manifest",
+        },
+        {"channel_indices", "correlation_indices"},
+    ),
+    "scatteringcorrelations": (
+        {
+            "compute_theory",
+            "correlation_indices",
+            "epsilon_over_gamma_w",
+            "coupling_multipliers",
+            "center_energy",
+            "theory_epsilon_over_gamma_w",
+            "theory_inner_order",
+            "theory_inner_mode",
+            "theory_max_inner_order",
+            "theory_on_nonconvergence",
+            "theory_atol",
+            "theory_rtol",
+            "absorption",
+            "inelastic_indices",
+            "jackknife_blocks",
+        },
+        {"correlation_indices", "epsilon_over_gamma_w"},
+    ),
 }
 
 
@@ -237,8 +315,13 @@ def _build_compound(
     except TypeError as exc:
         raise TypeError(f"Invalid parameters for {compound_cls.__name__}: {exc}") from exc
 
-    if isinstance(compound, SYKCompoundEnsemble) and (
-        compound.ensemble.is_even_parity != (compound.num_free_complex_fermions % 2 == 0)
+    if (
+        isinstance(compound, SYKCompoundEnsemble)
+        and compound.num_free_complex_fermions is not None
+        and (
+            compound.ensemble.is_even_parity
+            != (compound.num_free_complex_fermions % 2 == 0)
+        )
     ):
         raise ValueError(
             "SYK parity and `num_free_complex_fermions` must agree: "
@@ -309,30 +392,7 @@ class ScientificSpec:
         if parameters["realizs"] != self.total_realizs:
             raise ValueError("Manifest realization count must match the task layout.")
 
-        if simulation_type is SpectralStatisticsSimulation:
-            ensemble = validate_mapping(parameters["ensemble"], label="Ensemble")
-        else:
-            compound = cast(
-                SourceDict, validate_mapping(parameters["compound"], label="Compound")
-            )
-            compound = canonicalize_source_dict(compound, registry=COMPOUND_REGISTRY)
-            compound_parameters = cast(dict[str, object], compound["parameters"])
-            ensemble = validate_mapping(compound_parameters["ensemble"], label="Ensemble")
-        ensemble = canonicalize_source_dict(
-            cast(SourceDict, ensemble), registry=ENSEMBLE_REGISTRY
-        )
-        ensemble_parameters = cast(dict[str, object], ensemble["parameters"])
-        if ensemble_parameters["seed"] != self.master_seed:
-            raise ValueError("Ensemble and manifest master seeds must match.")
-        dtype = unwrap_json_value(ensemble_parameters["dtype"])
-        if not isinstance(dtype, np.dtype):
-            raise TypeError("Ensemble dtype must be an encoded NumPy dtype.")
-        expected_dtype = {
-            "real": np.dtype(dtype.char.lower()).name,
-            "complex": np.dtype(dtype.char.upper()).name,
-        }
-        if self.manifest.dtype != expected_dtype:
-            raise ValueError("Ensemble and manifest dtypes must match.")
+        self._validate_ensemble_configuration(parameters, simulation_type)
 
         arguments = validate_mapping(self.plot_arguments, label="Plot arguments")
         allowed_plot: set[str] = (
@@ -344,6 +404,38 @@ class ScientificSpec:
         directory = arguments.get("spectral_statistics_directory")
         if directory is not None and (not isinstance(directory, str) or not directory):
             raise TypeError("Spectral statistics directory must be a nonempty string.")
+
+    def _validate_ensemble_configuration(
+        self, parameters: dict[str, object], simulation_type: type[Simulation]
+    ) -> None:
+        if simulation_type is SpectralStatisticsSimulation:
+            ensemble = validate_mapping(parameters["ensemble"], label="Ensemble")
+        else:
+            compound = cast(
+                SourceDict, validate_mapping(parameters["compound"], label="Compound")
+            )
+            compound = canonicalize_source_dict(compound, registry=COMPOUND_REGISTRY)
+            compound_parameters = validate_mapping(
+                compound["parameters"], label="Compound parameters"
+            )
+            ensemble = validate_mapping(compound_parameters["ensemble"], label="Ensemble")
+        ensemble = canonicalize_source_dict(
+            cast(SourceDict, ensemble), registry=ENSEMBLE_REGISTRY
+        )
+        ensemble_parameters = validate_mapping(
+            ensemble["parameters"], label="Ensemble parameters"
+        )
+        if ensemble_parameters["seed"] != self.master_seed:
+            raise ValueError("Ensemble and manifest master seeds must match.")
+        dtype = unwrap_json_value(ensemble_parameters["dtype"])
+        if not isinstance(dtype, np.dtype):
+            raise TypeError("Ensemble dtype must be an encoded NumPy dtype.")
+        expected_dtype = {
+            "real": np.dtype(dtype.char.lower()).name,
+            "complex": np.dtype(dtype.char.upper()).name,
+        }
+        if self.manifest.dtype != expected_dtype:
+            raise ValueError("Ensemble and manifest dtypes must match.")
 
     @classmethod
     def create(
@@ -444,6 +536,8 @@ class ScientificSpec:
         configuration = deepcopy(self.manifest.configuration)
         parameters = cast(dict[str, object], configuration["parameters"])
         parameters["realizs"] = self.realizs_per_task
+        if "compute_theory" in parameters:
+            parameters["compute_theory"] = False
         configuration["parameters"] = cast(
             dict[str, object],
             replace_nested_seeds(

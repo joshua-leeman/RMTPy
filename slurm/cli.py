@@ -69,7 +69,11 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
     _ = parser.add_argument(
         "--compound",
         "-comp",
-        help="Optional compound mapping; its type is inferred when `name` is omitted.",
+        help=(
+            "Compound mapping with either num_free_complex_fermions (Nf) or "
+            "num_open_channels; required for compound simulations. "
+            "Type is inferred when `name` is omitted."
+        ),
     )
     _ = parser.add_argument(
         "--simulation-args",
