@@ -119,6 +119,13 @@ target/
 .cursor/
 .codex/
 
+# Persistent agent instructions
+/AGENTS.md
+/AGENTS.override.md
+
+# Semantic knowledge base
+/Codex/
+
 # Spyder
 .spyproject/
 .spyderproject
