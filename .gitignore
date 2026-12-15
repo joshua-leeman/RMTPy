@@ -114,9 +114,10 @@ target/
 # Pycharm
 .idea
 
-# VS Code
+# IDE and AI-API metadata
 .vscode/
 .cursor/
+.codex/
 
 # Spyder
 .spyproject/
