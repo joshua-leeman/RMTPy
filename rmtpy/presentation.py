@@ -49,11 +49,14 @@ def plot(estimate: Estimate, *, predictions: Iterable[Prediction], axes) -> tupl
         )
         artists.append(points)
 
+    order = slice(None)
+    if predictions and np.any(estimate.times[1:] < estimate.times[:-1]):
+        order = np.argsort(estimate.times, kind="stable")
     for curve in predictions:
         for i, quantity in enumerate(QUANTITIES):
             (line,) = axes.plot(
-                curve.times,
-                getattr(curve, quantity),
+                curve.times[order],
+                getattr(curve, quantity)[order],
                 color=artists[i].lines[0].get_color(),
                 label=f"Paired Poisson ({quantity})",
             )
@@ -61,7 +64,10 @@ def plot(estimate: Estimate, *, predictions: Iterable[Prediction], axes) -> tupl
 
     axes.set_xlabel(f"Time [{estimate.time_unit}]")
     axes.set_ylabel(f"Spectral power [{estimate.unit}]")
-    axes.legend()
+    counts = f"Draws used {estimate.retained}/{estimate.attempted}"
+    if estimate.failed:
+        counts += f" ({estimate.failed} failed)"
+    axes.legend(title=counts)
     return tuple(artists)
 
 

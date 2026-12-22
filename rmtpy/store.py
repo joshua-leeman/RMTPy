@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 from dataclasses import asdict
 from hashlib import sha256
@@ -28,6 +29,20 @@ from .records import (
 from .sampling import validate_sample
 
 
+def _validate_for_publication(data: StagedSample) -> None:
+    validate_sample(data)
+    sequences = {a.attempt: a.plan.sequence for a in data.allocations}
+    environments = {}
+    for receipt in data.receipts:
+        sequence = sequences[receipt.attempt]
+        original = environments.setdefault(sequence, receipt.environment)
+        if receipt.environment != original:
+            raise ValueError(
+                f"Seed {sequence.master_seed}, stream {sequence.stream} requires "
+                "one numerical environment across all its draws"
+            )
+
+
 def pool(runs) -> StagedSample:
     allocations, receipts, parents, sources = [], [], [], []
     for piece in runs:
@@ -50,7 +65,7 @@ def pool(runs) -> StagedSample:
         parents=tuple(parents),
         sources=tuple(sources),
     )
-    validate_sample(union)
+    _validate_for_publication(union)
     return union
 
 
@@ -227,10 +242,12 @@ def _read_object(directory, object_id):
     }[manifest["kind"]]
     inventory = manifest.pop("inventory")
     files = {"manifest.json"} | {name + ".npy" for name in roles}
-    if (
-        set(inventory) != set(roles)
-        or {path.name for path in directory.iterdir()} != files
-    ):
+    entries = {path.name for path in directory.iterdir()}
+    if directory.name == object_id and ".DS_Store" in entries:
+        metadata = directory / ".DS_Store"
+        if stat.S_ISREG(metadata.lstat().st_mode):
+            entries.remove(".DS_Store")
+    if set(inventory) != set(roles) or entries != files:
         raise ValueError(f"Incomplete or foreign files for {object_id}")
     arrays = {}
     for name in roles:
@@ -414,7 +431,7 @@ def _publish(store: Path, manifest: dict, arrays: dict) -> str:
 def save(data: StagedSample, *, store) -> Run:
     if not isinstance(data, StagedSample):
         raise TypeError("Save a complete numerical sample")
-    validate_sample(data)
+    _validate_for_publication(data)
     store = Path(store).resolve()
     if isinstance(data, Run):
         _verify_run(data)

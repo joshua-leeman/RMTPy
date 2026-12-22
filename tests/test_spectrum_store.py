@@ -1,3 +1,4 @@
+import csv
 import json
 import logging
 import multiprocessing
@@ -146,6 +147,191 @@ class SpectrumStoreTests(unittest.TestCase):
         for change in (dict(energy_unit="J"), dict(basis="other")):
             with self.subTest(change=change), self.assertRaises((TypeError, ValueError)):
                 spectrum(**change)
+
+    def test_named_sequence_requires_one_environment_before_publication(self):
+        spec = spectrum()
+        with patch.dict(os.environ, OMP_NUM_THREADS="1"):
+            prefix = self.save(spec, [1, 2])
+        with patch.dict(os.environ, OMP_NUM_THREADS="2"):
+            tail = api.sample(spec, indices=[3, 4], workers=1)
+            second = api.save(tail, store=self.root)
+        combined = replace(
+            tail,
+            allocations=prefix.allocations + tail.allocations,
+            receipts=prefix.receipts + tail.receipts,
+        )
+        saved = inventory(self.root)
+        conflict = "Seed 231, stream 0.*numerical environment"
+        with (
+            patch.object(sampling, "draw", side_effect=AssertionError),
+            patch.object(store, "_publish", side_effect=AssertionError),
+        ):
+            for pieces in ((prefix, tail), (tail, prefix), (prefix, second)):
+                with self.assertRaisesRegex(ValueError, conflict):
+                    api.pool(pieces)
+            with self.assertRaisesRegex(ValueError, conflict):
+                api.save(combined, store=self.root)
+            for run in (prefix, second):
+                reopened = api.load(run.id, store=self.root)
+                self.assertEqual(decoded(reopened), decoded(run))
+                self.assertEqual(power(reopened).retained, 2)
+        self.assertEqual(inventory(self.root), saved)
+
+    def test_distinct_streams_keep_their_own_environments(self):
+        with patch.dict(os.environ, OMP_NUM_THREADS="1"):
+            first = self.save(spectrum(), [1, 2])
+        with patch.dict(os.environ, OMP_NUM_THREADS="2"):
+            second = self.save(spectrum(stream=1), [1])
+        with patch.dict(os.environ, OMP_NUM_THREADS="3"):
+            union = api.save(api.pool([first, second]), store=self.root)
+            self.assertEqual(power(union).retained, 3)
+        for threads, run, index in (("1", first, 3), ("2", second, 2)):
+            with patch.dict(os.environ, OMP_NUM_THREADS=threads):
+                sequence = run.plan.sequence
+                tail = api.continue_sequence(union, sequence=sequence, count=1)
+                self.assertEqual(tail.membership, ((231, sequence.stream, index),))
+                other = second if run is first else first
+                with (
+                    patch.object(sampling, "draw", side_effect=AssertionError),
+                    self.assertRaisesRegex(ValueError, "original numerical environment"),
+                ):
+                    api.continue_sequence(union, sequence=other.plan.sequence, count=1)
+
+    def test_finder_metadata_keeps_checked_objects_readable(self):
+        first = self.save(spectrum(), [1, 2])
+        extra = self.save(spectrum(stream=1), [1])
+        child = api.save(api.pool([first, extra]), store=self.root)
+        estimate = api.attach(first, power(first))
+        curve = api.attach(first, prediction(first))
+        ids = (first.id, estimate, curve, child.id)
+        original = inventory(self.root)
+        for key in ids:
+            marker = self.root / "objects" / key / ".DS_Store"
+            marker.write_bytes(b"Finder metadata")
+            original[Path(key) / ".DS_Store"] = b"Finder metadata"
+        with patch.object(sampling, "draw", side_effect=AssertionError) as guarded:
+            for key in ids:
+                self.assertEqual(api.load(key, store=self.root).id, key)
+            self.assertEqual(api.attach(first, power(first)), estimate)
+            self.assertEqual(api.attach(first, prediction(first)), curve)
+            guarded.assert_not_called()
+        self.assertEqual(inventory(self.root), original)
+        (self.root / "objects" / first.id).rename(self.root / "absent")
+        for key in (estimate, curve, child.id):
+            with self.assertRaises(FileNotFoundError):
+                api.load(key, store=self.root)
+
+    def test_metadata_exception_does_not_hide_other_files_or_damage(self):
+        run = self.save(spectrum(), [1, 2])
+        folder = self.root / "objects" / run.id
+        marker = folder / ".DS_Store"
+        write_file = store._write_file
+
+        def mark_stage(path, payload):
+            write_file(path, payload)
+            if path.name == "manifest.json":
+                (path.parent / ".DS_Store").touch(exist_ok=False)
+
+        saved = inventory(self.root)
+        with (
+            patch.object(store, "_write_file", mark_stage),
+            patch.object(store, "_commit", side_effect=AssertionError),
+            self.assertRaisesRegex(ValueError, "foreign files"),
+        ):
+            api.attach(run, power(run))
+        self.assertEqual(inventory(self.root), saved)
+        marker.mkdir()
+        with self.assertRaises(ValueError):
+            api.load(run.id, store=self.root)
+        marker.rmdir()
+        marker.symlink_to("manifest.json")
+        with self.assertRaises(ValueError):
+            api.load(run.id, store=self.root)
+        marker.unlink()
+        marker.touch(exist_ok=False)
+        for name in (".unknown", "extra.npy", ".DS_Store.bak"):
+            extra = folder / name
+            extra.touch(exist_ok=False)
+            with self.assertRaisesRegex(ValueError, "foreign files"):
+                api.load(run.id, store=self.root)
+            extra.unlink()
+        self.assertEqual(api.load(run.id, store=self.root).id, run.id)
+        levels = folder / "energies.npy"
+        payload = bytearray(levels.read_bytes())
+        payload[-1] ^= 1
+        levels.write_bytes(payload)
+        with self.assertRaisesRegex(ValueError, "Damaged energies"):
+            api.load(run.id, store=self.root)
+
+    def test_figures_report_retained_and_failed_draws(self):
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        spec = spectrum(law="GUE")
+        with patch.object(solves, "zheev", return_value=(np.full(8, 17.0), None, 1)):
+            failed = self.save(spec, [1])
+        clean = self.save(spec, [2, 3, 4])
+        mixed = api.save(api.pool([failed, clean]), store=self.root)
+        self.enterContext(patch.object(sampling, "draw", side_effect=AssertionError))
+        for run, used in (
+            (clean, "3/3"),
+            (mixed, "3/4 (1 failed)"),
+            (failed, "0/1 (1 failed)"),
+        ):
+            key = api.attach(run, power(run))
+            estimate = api.load(key, store=self.root)
+            self.assertEqual(estimate.id, key)
+            figure = Figure()
+            axis = figure.subplots()
+            artists = api.plot(estimate, predictions=[], axes=axis)
+            FigureCanvasAgg(figure).draw()
+            title = axis.get_legend().get_title()
+            self.assertTrue(title.get_visible())
+            self.assertEqual(title.get_text(), f"Draws used {used}")
+            for i, quantity in enumerate(("ordinary", "connected")):
+                line, _, bars = artists[i].lines
+                values = getattr(estimate, quantity)
+                errors = getattr(estimate, quantity + "_se")
+                mask = np.isfinite(values)
+                np.testing.assert_array_equal(line.get_xdata(), estimate.times[mask])
+                np.testing.assert_array_equal(line.get_ydata(), values[mask])
+                if run is failed:
+                    self.assertFalse(mask.any() or bars)
+                else:
+                    endpoints = np.stack((values - errors, values + errors), axis=1)
+                    np.testing.assert_array_equal(
+                        np.array(bars[0].get_segments())[:, :, 1], endpoints
+                    )
+
+    def test_prediction_connects_points_in_time_order_only_for_display(self):
+        from matplotlib.figure import Figure
+
+        run = self.save(spectrum(), [1, 2, 3])
+        times = (0.0, 2.0, 0.3, 4.0, 1.0, 0.3)
+        estimate = power(run, times)
+        curve = prediction(run, times)
+        ids = api.attach(run, estimate), api.attach(run, curve)
+        artists = api.plot(estimate, predictions=[curve], axes=Figure().subplots())
+        order = [0, 2, 5, 4, 1, 3]
+        for i, quantity in enumerate(("ordinary", "connected")):
+            np.testing.assert_array_equal(artists[i].lines[0].get_xdata(), times)
+            np.testing.assert_array_equal(artists[i + 2].get_xdata(), curve.times[order])
+            np.testing.assert_array_equal(
+                artists[i + 2].get_ydata(), getattr(curve, quantity)[order]
+            )
+        for result, key in zip((estimate, curve), ids, strict=True):
+            np.testing.assert_array_equal(result.times, times)
+            reopened = api.load(key, store=self.root)
+            self.assertEqual(decoded(reopened), decoded(replace(result, id=key)))
+            table = self.root / f"{key}.csv"
+            api.export(reopened, selection="values_and_errors", destination=table)
+            with table.open(newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([float(row["time"]) for row in rows], list(times) * 2)
+        axis = Figure().subplots()
+        with self.assertRaisesRegex(ValueError, "same run, draws and times"):
+            api.plot(estimate, predictions=[prediction(run, sorted(times))], axes=axis)
+        self.assertFalse(axis.has_data())
 
     def test_pool_owns_transitive_parents(self):
         with TemporaryDirectory() as source:
