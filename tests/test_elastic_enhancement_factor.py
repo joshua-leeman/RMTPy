@@ -9,8 +9,8 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
+from rmtpy import contacts, solves
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
-from rmtpy.compounds._scattering import ReactionMatrixWorkspace
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, Poisson
 from rmtpy.simulations import (
     ElasticEnhancementFactorSimulation,
@@ -67,8 +67,8 @@ class EnhancementSimulationTests(unittest.TestCase):
                 actual, expected = build(degree=2, kind=kind), build(degree=2, kind=kind)
                 ensemble = actual.compound.ensemble
                 stream = type(ensemble).eigsys_stream
-                rotate = CompoundEnsemble._rotate_coupling_matrix_by_eigvecs
-                evaluate = ReactionMatrixWorkspace.evaluate
+                rotate = contacts.project
+                evaluate = solves.reactions
                 accumulate = ElasticEnhancementFactorData.accumulate_realization
                 records, energies = {}, []
 
@@ -79,11 +79,9 @@ class EnhancementSimulationTests(unittest.TestCase):
                     ).append(sweep)
                     accumulate(data, iter(sweep))
 
-                def reaction(
-                    workspace, coordinates, *args, energies=energies, evaluate=evaluate
-                ):
-                    energies.append(coordinates.copy())
-                    return evaluate(workspace, coordinates, *args)
+                def reaction(*args, probes=energies, evaluate=evaluate, **kwargs):
+                    probes.append(kwargs["energies"].copy())
+                    return evaluate(*args, **kwargs)
 
                 with (
                     mock_references(),
@@ -91,14 +89,14 @@ class EnhancementSimulationTests(unittest.TestCase):
                         type(ensemble), "eigsys_stream", autospec=True, side_effect=stream
                     ) as samples,
                     patch.object(
-                        CompoundEnsemble,
-                        "_rotate_coupling_matrix_by_eigvecs",
+                        contacts,
+                        "project",
                         autospec=True,
                         side_effect=rotate,
                     ) as rotations,
                     patch.object(
-                        ReactionMatrixWorkspace,
-                        "evaluate",
+                        solves,
+                        "reactions",
                         autospec=True,
                         side_effect=reaction,
                     ) as reactions,

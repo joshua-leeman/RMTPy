@@ -9,8 +9,8 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
+from rmtpy import contacts, solves
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
-from rmtpy.compounds._scattering import ReactionMatrixWorkspace
 from rmtpy.density import DensityModel
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, ManyBodyEnsemble, Poisson
 from rmtpy.simulations import (
@@ -114,9 +114,7 @@ def build_correlation(
 
 
 def dense_scattering(compound, levels, vectors, energies, multiplier):
-    # Recover the physical channel matrix before the production rotation can overwrite vectors.
-    rotated, _ = compound._rotate_coupling_matrix_by_eigvecs(vectors.copy())
-    coupling = multiplier * (vectors @ rotated)
+    coupling = multiplier * compound.contacts.matrix
     hamiltonian = (vectors * levels) @ vectors.conj().T
     identity = np.eye(len(levels))
     return np.array(
@@ -168,17 +166,26 @@ class PhysicalScatteringTests(unittest.TestCase):
                         if isinstance(control, ScatteringCorrelationsSimulation):
                             control._prepare_sampling()
                         ensemble = actual.compound.ensemble
-                        original = ReactionMatrixWorkspace.evaluate
+                        original = solves.reactions
                         records = []
 
                         def evaluate(
-                            workspace,
-                            energies,
                             levels,
-                            *couplings,
+                            projected,
+                            *,
+                            energies,
+                            workspace,
+                            derivative,
                             records=records,
                             original=original,
                         ):
+                            result = original(
+                                levels,
+                                projected,
+                                energies=energies,
+                                workspace=workspace,
+                                derivative=derivative,
+                            )
                             records.append(
                                 (
                                     energies.copy(),
@@ -186,10 +193,9 @@ class PhysicalScatteringTests(unittest.TestCase):
                                     workspace.resolvent.dtype,
                                 )
                             )
-                            return original(workspace, energies, levels, *couplings)
+                            return result
 
-                        rotation_cls = type(actual.compound)
-                        rotate = rotation_cls._rotate_coupling_matrix_by_eigvecs
+                        rotate = contacts.project
                         with (
                             patch.object(
                                 type(ensemble),
@@ -198,14 +204,14 @@ class PhysicalScatteringTests(unittest.TestCase):
                                 side_effect=type(ensemble).eigsys_stream,
                             ) as stream,
                             patch.object(
-                                rotation_cls,
-                                "_rotate_coupling_matrix_by_eigvecs",
+                                contacts,
+                                "project",
                                 autospec=True,
                                 side_effect=rotate,
                             ) as rotations,
                             patch.object(
-                                ReactionMatrixWorkspace,
-                                "evaluate",
+                                solves,
+                                "reactions",
                                 autospec=True,
                                 side_effect=evaluate,
                             ),

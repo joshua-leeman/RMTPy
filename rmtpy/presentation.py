@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .records import Estimate, Prediction, StateResult, validate_result
+from .records import Estimate, Prediction, StateResult, WidthResult, validate_result
 
 QUANTITIES = ("ordinary", "connected")
 
@@ -30,12 +30,14 @@ def _mark_unavailable(axes, times, missing):
 
 
 def plot(
-    estimate: Estimate | StateResult,
+    estimate: Estimate | StateResult | WidthResult,
     *,
-    predictions: Iterable[Prediction | StateResult],
+    predictions: Iterable[Prediction | StateResult | WidthResult],
     axes,
     quantity=None,
 ) -> tuple:
+    if isinstance(estimate, WidthResult):
+        return _plot_widths(estimate, tuple(predictions), axes, quantity)
     if isinstance(estimate, StateResult):
         return _plot_states(estimate, tuple(predictions), axes, quantity or "survival")
     if quantity is not None:
@@ -136,11 +138,13 @@ def plot(
 
 
 def export(
-    result: Estimate | Prediction | StateResult,
+    result: Estimate | Prediction | StateResult | WidthResult,
     *,
     selection: str,
     destination: str | Path,
 ) -> None:
+    if isinstance(result, WidthResult):
+        return _export_widths(result, selection, destination)
     if type(result) not in (Estimate, Prediction, StateResult):
         raise TypeError("Expected a power estimate or prediction")
     if selection != "values_and_errors" and not (
@@ -322,3 +326,128 @@ def _plot_states(estimate, predictions, axes, quantity):
         title=f"Seed {estimate.details['initial']} · draws {estimate.retained}/{estimate.attempted}"
     )
     return tuple(artists)
+
+
+def _width_decade(value, position):
+    if value <= 0:
+        return ""
+    exponent = round(np.log10(value))
+    return rf"$10^{{{exponent:+d}}}$" if exponent else "$10^{0}$"
+
+
+def _plot_widths(estimate, predictions, axes, quantity):
+    validate_result(estimate)
+    if estimate.kind != "estimate" or quantity not in (None, "density", "log_density"):
+        raise ValueError("Expected a width density estimate")
+    edges = estimate.edges
+    details = estimate.details
+    for curve in predictions:
+        validate_result(curve)
+        if (
+            not isinstance(curve, WidthResult)
+            or curve.kind != "prediction"
+            or curve.parent_id != estimate.parent_id
+            or curve.membership != estimate.membership
+            or curve.retained != estimate.retained
+            or not np.array_equal(curve.edges, edges)
+            or any(
+                curve.details[key] != details[key]
+                for key in ("selection", "scale", "divisor")
+            )
+        ):
+            raise ValueError(
+                "Width comparisons require matching contacts, draws, scales and edges"
+            )
+    if quantity == "log_density":
+        if edges[0] <= 0:
+            raise ValueError("Logarithmic width display requires positive edges")
+        axes.set_xscale("log")
+        axes.set_yscale("log")
+        for axis in (axes.xaxis, axes.yaxis):
+            axis.set_major_formatter(_width_decade)
+    selection = details["selection"]
+    channel, state = selection["channel"], selection["state"]
+    index = str(state) if channel == "total" else f"{state},{channel}"
+    symbol = rf"\Gamma_{{{index}}}"
+    label = "all channels" if channel == "total" else f"channel {selection['label']}"
+    title = f"{estimate.generation.law} ${symbol}$ PDF, {label}, m={selection['multiplier']:g}"
+    axes.set_title(title)
+    if details["scale"] == "mean":
+        axes.set_xlabel(rf"${symbol}/\overline{{{symbol}}}$")
+        axes.set_ylabel(rf"$\overline{{{symbol}}}\,\widehat{{f}}_{{{symbol}}}$")
+    elif estimate.unit == "E":
+        axes.set_xlabel(rf"${symbol}$ [E]")
+        axes.set_ylabel("Density [1/E]")
+    else:
+        axes.set_xlabel(rf"${symbol}$ / ({details['divisor']:g} E)")
+        axes.set_ylabel("Density")
+    label = (
+        f"MC, {details['binned']}/{estimate.retained} visible, {estimate.failed} failed"
+    )
+    if details["reason"] != "ok":
+        label = details["reason"].replace("_", " ")
+    heights = estimate.values["density"]
+    errors = estimate.values["density_se"]
+    show = np.isfinite(errors).all()
+    bars = axes.bar(
+        edges[:-1],
+        heights,
+        width=np.diff(edges),
+        align="edge",
+        edgecolor="white",
+        alpha=0.55,
+        yerr=errors if show else None,
+        label=label + (", ± SE" if show else ""),
+    )
+    artists = [bars]
+    for curve in predictions:
+        reason = curve.details["theory"]["reason"]
+        name = (
+            "Porter-Thomas benchmark"
+            if curve.method == "porter_thomas"
+            else "Finite frame"
+        )
+        if reason != "ok":
+            name += " unavailable, " + reason.replace("_", " ")
+        artists.append(axes.stairs(curve.values["density"], edges, label=name))
+    axes.legend()
+    return tuple(artists)
+
+
+def _export_widths(result, selection, destination):
+    if selection != "values_and_errors":
+        raise ValueError("Select values_and_errors for a width result")
+    validate_result(result)
+    details = result.details
+    metadata = dict(
+        id=result.id or "unsaved",
+        parent_id=result.parent_id,
+        method=result.method,
+        law=result.generation.law,
+        attempted=result.attempted,
+        valid=result.retained,
+        failed=result.failed,
+        axis_unit=result.unit,
+        density_unit="1/E" if result.unit == "E" else "1",
+        mean_unit="E",
+        uncertainty=result.uncertainty,
+        **details["selection"],
+    )
+    for key, value in details.items():
+        if key != "selection":
+            metadata[key] = (
+                json.dumps(value, sort_keys=True) if isinstance(value, dict) else value
+            )
+    statuses = {name: result.point_status(name) for name in result.values}
+    with Path(destination).open("w", newline="", encoding="utf-8") as stream:
+        for i, left in enumerate(result.edges[:-1]):
+            row = dict(metadata, left=left, right=result.edges[i + 1])
+            for name, values in sorted(result.values.items()):
+                position = 0 if len(values) == 1 else i
+                value = values[position]
+                row[name] = "" if np.isnan(value) else value
+                row[name + "_status"] = statuses[name][position]
+            if i == 0:
+                writer = csv.DictWriter(stream, fieldnames=list(row))
+                writer.writeheader()
+            writer.writerow(row)

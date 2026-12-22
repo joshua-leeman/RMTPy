@@ -5,12 +5,6 @@ from .elastic_enhancement_factor import (
     plot_elastic_enhancement_factor_simulation,
     run_elastic_enhancement_factor_simulation,
 )
-from .partial_widths_statistics import (
-    PartialWidthsStatisticsSimulation,
-    load_partial_widths_statistics_simulation,
-    plot_partial_widths_statistics_simulation,
-    run_partial_widths_statistics_simulation,
-)
 from .resonance_statistics import (
     ResonanceStatisticsSimulation,
     load_resonance_statistics_simulation,
@@ -48,7 +42,6 @@ __all__ = [
     "run_elastic_enhancement_factor_simulation",
     "Simulation",
     "SimulationManifest",
-    "PartialWidthsStatisticsSimulation",
     "ResonanceStatisticsSimulation",
     "ScatteringCorrelationsResult",
     "ScatteringCorrelationsSimulation",
@@ -56,17 +49,14 @@ __all__ = [
     "TimeDelayStatisticsSimulation",
     "TransmissionCoefficientsResult",
     "TransmissionCoefficientsSimulation",
-    "load_partial_widths_statistics_simulation",
     "load_resonance_statistics_simulation",
     "load_scattering_correlations_simulation",
     "load_time_delay_statistics_simulation",
     "load_transmission_coefficients_simulation",
-    "plot_partial_widths_statistics_simulation",
     "plot_resonance_statistics_simulation",
     "plot_scattering_correlations_simulation",
     "plot_time_delay_statistics_simulation",
     "plot_transmission_coefficients_simulation",
-    "run_partial_widths_statistics_simulation",
     "run_resonance_statistics_simulation",
     "run_scattering_correlations_simulation",
     "run_time_delay_statistics_simulation",

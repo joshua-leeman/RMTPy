@@ -9,7 +9,6 @@ from unittest.mock import patch
 import numpy as np
 
 from rmtpy import draws, solves
-from rmtpy.compounds._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
 from rmtpy.draws import Sequence
 from rmtpy.sampling import partition
 from rmtpy.simulations import Simulation
@@ -233,15 +232,15 @@ class IndexedWorkerTests(unittest.TestCase):
         W = np.eye(4, 2) * [1, 2]
         levels, V = np.linalg.eigh(H)
         columns = V.T @ W
-        reaction = ReactionMatrixWorkspace(
-            (1, 2, 2), 4, np.dtype(complex), complex_energies=False
-        )
-        K = reaction.evaluate(np.zeros(1), levels, columns, columns)
-        workspace = ScatteringWorkspace((1, 2, 2), np.dtype(complex))
+        workspace = solves.ChannelWorkspace((1, 2, 2), np.dtype(complex))
+        K = solves.reactions(levels, columns, energies=np.zeros(1), workspace=workspace)
         for a, x, y in [(0.5, 15, 8), (1, 0, 17), (2, -15, 8)]:
             expected = np.array([[x, 1j * y], [1j * y, x]]) / 17
             np.testing.assert_allclose(
-                workspace.scattering(K, a * a)[0], expected, rtol=0, atol=5e-15
+                solves.amplitudes(K, workspace=workspace, multiplier=a)[0],
+                expected,
+                rtol=0,
+                atol=5e-15,
             )
             np.testing.assert_allclose(
                 direct_amplitudes(H, a * W)[0], expected, rtol=0, atol=5e-15

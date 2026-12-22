@@ -16,21 +16,7 @@ from slurm import runtime
 from tests.test_state_workers import request
 
 
-class StateReceiptTests(TestCase):
-    def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
-        self.store = root / "store"
-        self.work = root / "work"
-
-    def workers(self, tasks=5):
-        self.spec = request(self.store, realizs=3, tasks=tasks)
-        runtime.prepare_workspace(self.work, self.spec)
-        ranks = {}
-        for rank in reversed(range(tasks)):
-            with patch.dict(os.environ, SLURM_PROCID=str(rank), SLURM_NTASKS=str(tasks)):
-                ranks[rank] = runtime.run_production_rank(self.work)
-        return ranks
-
+class IndexedTransferChecks:
     def reject(self, fault):
         with self.subTest(fault=fault):
             with (
@@ -91,12 +77,30 @@ class StateReceiptTests(TestCase):
             elif kind == "foreign key":
                 rows[0]["key_digest"] = "a" * 64
             else:
-                record["layout"]["populations"]["axes"] = ["draw", "time", "basis"]
+                record["layout"][self.field]["axes"].reverse()
             marker.write_text(json.dumps(record))
             self.reject(kind)
         marker.write_bytes(original)
         run = self.repaired()
         self.assertEqual([r.indices for r in run.receipts], [(1,), (2,), (3,), (), ()])
+
+
+class StateReceiptTests(IndexedTransferChecks, TestCase):
+    field = "populations"
+
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.store = root / "store"
+        self.work = root / "work"
+
+    def workers(self, tasks=5):
+        self.spec = request(self.store, realizs=3, tasks=tasks)
+        runtime.prepare_workspace(self.work, self.spec)
+        ranks = {}
+        for rank in reversed(range(tasks)):
+            with patch.dict(os.environ, SLURM_PROCID=str(rank), SLURM_NTASKS=str(tasks)):
+                ranks[rank] = runtime.run_production_rank(self.work)
+        return ranks
 
     def test_payload_invariants_survive_recomputed_hashes(self):
         rank = self.workers(tasks=1)[0]

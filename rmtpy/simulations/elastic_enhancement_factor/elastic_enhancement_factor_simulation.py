@@ -8,8 +8,8 @@ import attrs
 import numpy as np
 from scipy.sparse import diags_array
 
+from ... import contacts, solves
 from ...compounds import CompoundEnsemble, SYKCompoundEnsemble
-from ...compounds._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
 from ...compounds.fermionic_compound import FermionicCompoundEnsemble
 from ...ensembles import RandomMatrixEnsemble
 from ...naming import build_hashed_id, grid_label, indices_label
@@ -25,7 +25,6 @@ from ..theory_lifecycle import finalize_theory
 from .couplings import (
     DEFAULT_ELASTIC_ENHANCEMENT_COUPLING_MULTIPLIERS,
     ChannelPairs,
-    normalize_compound_profile,
     theory_coupling_grid,
     to_channel_pairs,
     to_coupling_alphas,
@@ -85,7 +84,7 @@ class ElasticEnhancementFactorSimulation(Simulation):
         default=True, validator=attrs.validators.instance_of(bool)
     )
     compound: CompoundEnsemble = attrs.field(
-        converter=normalize_compound_profile, validator=_validate_compound
+        converter=contacts.normalize_compound_profile, validator=_validate_compound
     )
     coupling_multipliers: RealSeries = attrs.field(
         factory=lambda: to_coupling_multipliers(
@@ -156,6 +155,7 @@ class ElasticEnhancementFactorSimulation(Simulation):
                 "Effective couplings and their squares must be finite and representable."
             )
 
+        contacts.validate_multipliers(self.compound.contacts, self.coupling_multipliers)
         context = cast(_SimulationContext, cast(object, self))
         object.__setattr__(
             self, "data", ElasticEnhancementFactorData.create(simulation=context)
@@ -248,24 +248,16 @@ class ElasticEnhancementFactorSimulation(Simulation):
     @override
     def _execute(self) -> None:
         start = perf_counter()
-        ensemble = self.compound.ensemble
         energies = np.array([0.0])
-        shape = (1, self.compound.num_open_channels, self.compound.num_open_channels)
-        reaction_workspace = ReactionMatrixWorkspace(
-            shape, ensemble.dimension, ensemble.complex_dtype, complex_energies=False
-        )
-        scattering_workspace = ScatteringWorkspace(shape, ensemble.complex_dtype)
-        for eigenvalues, eigenvectors in ensemble.eigsys_stream(
-            indices=self.indices, observe=self._observe_draw
+        workspace = self.compound.channel_workspace(energies)
+        for reaction in self.compound.channel_stream(
+            self.indices,
+            energies=energies,
+            workspace=workspace,
+            observe=self._observe_draw,
         ):
-            coupling, conjugated_coupling = (
-                self.compound._rotate_coupling_matrix_by_eigvecs(eigenvectors)
-            )
-            reaction = reaction_workspace.evaluate(
-                energies, eigenvalues, coupling, conjugated_coupling
-            )
             self.data.accumulate_realization(
-                scattering_workspace.scattering(reaction, float(multiplier**2))[0]
+                solves.amplitudes(reaction, workspace=workspace, multiplier=multiplier)[0]
                 for multiplier in self.coupling_multipliers
             )
         self.manifest.execution["monte_carlo_seconds"] = perf_counter() - start

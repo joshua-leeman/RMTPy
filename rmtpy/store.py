@@ -24,6 +24,8 @@ from .records import (
     Run,
     StagedSample,
     StateResult,
+    WidthPlan,
+    WidthResult,
     canonical,
     validate_result,
 )
@@ -81,7 +83,7 @@ def _solver(plan):
     solver = (
         ("ssyev" if single else "dsyev") if real else ("cheev" if single else "zheev")
     )
-    return solver + "-lower-" + ("vectors" if plan.experiment == "states" else "values")
+    return solver + "-lower-" + ("vectors" if plan.experiment != "spectra" else "values")
 
 
 def _run_record(data: StagedSample):
@@ -100,6 +102,8 @@ def _run_record(data: StagedSample):
     if data.plan.experiment == "states":
         for name in ("populations", "norm_error", "leakage"):
             arrays[name] = np.stack([getattr(row, name) for row in data.rows])
+    if data.plan.experiment == "widths":
+        arrays["intensity"] = data.intensity
     positions = {key: i for i, key in enumerate(membership)}
     plans = {a.attempt: a.plan for a in data.allocations}
     receipts = []
@@ -160,6 +164,14 @@ def _run_record(data: StagedSample):
         allocations=[asdict(a) for a in data.allocations],
         receipts=receipts,
     )
+    if data.plan.experiment == "widths":
+        manifest.update(
+            selection="ascending-energy-indices",
+            eigenbasis="native-LAPACK-columns",
+            projection="native-vectors-physical-columns",
+            intensity_unit="E",
+            total="incoherent",
+        )
     return manifest, arrays
 
 
@@ -167,7 +179,11 @@ def _result_record(result: Result):
     manifest = dict(
         schema="indexed-v3",
         kind=result.kind,
-        family="states" if isinstance(result, StateResult) else "spectra",
+        family="widths"
+        if isinstance(result, WidthResult)
+        else "states"
+        if isinstance(result, StateResult)
+        else "spectra",
         parents=(result.parent_id, *result.reference_ids),
         reference_ids=result.reference_ids,
         membership=result.membership,
@@ -206,15 +222,30 @@ def _check_parent(run: Run, result: Result) -> None:
         or not np.array_equal(result.times, run.plan.times)
     ):
         raise ValueError("Incompatible preparation or physical times")
+    if isinstance(result, WidthResult):
+        from .families.width_statistics import check_selection
+
+        check_selection(run, result)
 
 
 def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict:
     if name == "energies":
         axes, unit = ("draw", "level"), "E"
+    elif manifest["kind"] == "run" and name == "intensity":
+        axes, unit = ("draw", "strength", "state", "channel"), "E"
     elif manifest["kind"] == "run" and name == "populations":
         axes, unit = ("draw", "basis", "time"), "1"
     elif manifest["kind"] == "run" and name in ("norm_error", "leakage"):
         axes, unit = ("draw", "time"), "1"
+    elif manifest.get("family") == "widths":
+        if name == "edges":
+            axes, unit = ("edge",), manifest["unit"]
+        elif name == "counts":
+            axes, unit = ("bin",), "1"
+        elif "mean" in name or name == "scale_se":
+            axes, unit = ("series",), "E"
+        else:
+            axes, unit = ("bin",), "1/E" if manifest["unit"] == "E" else "1"
     elif array.ndim == 2:
         axes, unit = ("basis", "time"), "1"
     elif name in ("sequence", "index", "valid"):
@@ -272,6 +303,8 @@ def _read_object(directory, object_id):
         raise ValueError("Invalid array role")
     if manifest["kind"] == "run":
         roles = {"energies", "index", "sequence", "valid"}
+        if manifest["method"] == "widths":
+            roles.add("intensity")
         if manifest["method"] == "states":
             roles.update(("populations", "norm_error", "leakage"))
     files = {"manifest.json"} | {name + ".npy" for name in roles}
@@ -295,6 +328,8 @@ def _read_object(directory, object_id):
             raise ValueError(f"Damaged {name} for {object_id}")
         array = np.load(io.BytesIO(payload), allow_pickle=False)
         expected = {"index": "<u8", "sequence": "<u4", "valid": "|u1"}.get(name, "<f8")
+        if manifest.get("family") == "widths" and name == "counts":
+            expected = "<i8"
         if array.dtype.str != expected or not array.flags.c_contiguous:
             raise ValueError(f"Wrong representation of {name}")
         if canonical(_file_record(name, array, payload, manifest)) != canonical(record):
@@ -309,7 +344,13 @@ def _allocation(fields) -> Allocation:
     kind = SYKGeneration if sequence["generation"]["law"] == "SYK" else Generation
     generation = kind(**sequence["generation"])
     bound = Sequence(**(sequence | {"generation": generation}))
-    spec = Plan(
+    plan_type = Plan
+    if plan["experiment"] == "widths":
+        plan_type = WidthPlan
+        plan = plan | {
+            name: tuple(plan[name]) for name in ("states", "channels", "multipliers")
+        }
+    spec = plan_type(
         **(
             plan
             | {
@@ -331,7 +372,7 @@ def _receipt(fields, arrays) -> Receipt:
         position = data.pop("position")
         payload = {
             name: arrays[name][position]
-            for name in ("energies", "populations", "norm_error", "leakage")
+            for name in ("energies", "populations", "norm_error", "leakage", "intensity")
             if name in arrays
         }
         observations.append(Observation(**data, **payload))
@@ -395,7 +436,16 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
             computed_with=tuple(map(tuple, manifest["environment"])),
             calculation_digest=manifest["calculation_digest"],
         )
-        if manifest["family"] == "states":
+        if manifest["family"] == "widths":
+            data = WidthResult(
+                **parameters,
+                edges=arrays.pop("edges"),
+                unit=manifest["unit"],
+                values=arrays,
+                method=manifest["method"],
+                kind=manifest["kind"],
+            )
+        elif manifest["family"] == "states":
             data = StateResult(
                 **parameters,
                 times=arrays.pop("times"),

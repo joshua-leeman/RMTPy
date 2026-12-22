@@ -1,102 +1,93 @@
+import tempfile
 import unittest
-from pathlib import Path
-from typing import cast
+from unittest.mock import patch
 
 import numpy as np
 
-from rmtpy.compounds import CompoundEnsemble
-from rmtpy.simulations.enums import ExecutionState
-from rmtpy.simulations.partial_widths_statistics import PartialWidthsStatisticsSimulation
-from rmtpy.simulations.partial_widths_statistics.partial_width_histogram import (
-    PartialWidthHistogram,
-)
-from rmtpy.simulations.partial_widths_statistics.total_width_histogram import (
-    TotalWidthHistogram,
-)
-from tests.support import (
-    build_compound,
-    histogram_counts,
-    inject_stream,
-)
-
-type SelectedWidthHistogram = PartialWidthHistogram | TotalWidthHistogram
+from rmtpy import api
+from rmtpy.families import widths
 
 
-def selected_width_histograms(
-    simulation: PartialWidthsStatisticsSimulation,
-) -> tuple[SelectedWidthHistogram, ...]:
-    return cast(tuple[SelectedWidthHistogram, ...], tuple(simulation))
+def width_plan(
+    contacts=None, *, ensemble=None, multipliers=(1.0,), states=(0, 1), channels=(0, 1)
+):
+    if ensemble is None:
+        ensemble = dict(
+            law="GUE", num_majoranas=6, radius=6.0, energy_unit="E", precision="float64"
+        )
+    return api.plan(
+        ensemble,
+        "widths",
+        sequence=api.Sequence(231),
+        measurements=dict(
+            fields=("energies", "intensity"),
+            coordinate="raw",
+            contacts=np.eye(4, 2) if contacts is None else contacts,
+            states=states,
+            channels=channels,
+            multipliers=multipliers,
+            totals=True,
+        ),
+    )
+
+
+def estimate(run, **settings):
+    return api.estimate(
+        run, statistic=dict(kind="widths", **settings), uncertainty="delete_draw"
+    )
 
 
 class WidthRoutingTests(unittest.TestCase):
-    def test_partial_and_total_widths_are_accumulated_and_finalized(self) -> None:
-        simulation = PartialWidthsStatisticsSimulation(
-            compound=build_compound(),
-            width_indices=((0, 0), (1, 0), (1, 1), (0,), (1,)),
-            realizs=2,
-        )
-        initial_bins = tuple(
-            histogram.bins.copy() for histogram in selected_width_histograms(simulation)
-        )
-        samples = (
-            np.array([[2.0, 4.0], [6.0, 8.0]]),
-            np.array([[4.0, 8.0], [12.0, 16.0]]),
-        )
-        with inject_stream(
-            CompoundEnsemble, "partial_widths_stream", return_value=iter(samples)
-        ):
-            returned = simulation.execute()
-        self.assertIsNone(returned)
-        self.assertEqual(simulation.execution_state, ExecutionState.COMPLETE)
-        raw_values = ((2.0, 4.0), (6.0, 12.0), (8.0, 16.0), (6.0, 12.0), (14.0, 28.0))
-        expected_means = (3.0, 9.0, 12.0, 9.0, 21.0)
-        for histogram, bins, values, expected_mean in zip(
-            selected_width_histograms(simulation),
-            initial_bins,
-            raw_values,
-            expected_means,
-            strict=True,
-        ):
-            expected_counts = histogram_counts(
-                (np.asarray(values, dtype=np.float64),), bins=bins
-            )
-            np.testing.assert_array_equal(histogram.counts, expected_counts)
-            np.testing.assert_allclose(histogram.bins, bins / expected_mean)
-            np.testing.assert_allclose(
-                histogram.histogram,
-                expected_counts / (np.sum(expected_counts) * np.diff(histogram.bins)),
-            )
-            self.assertEqual(histogram.realizs, 2)
-            self.assertEqual(histogram.average_width, expected_mean)
+    def test_partial_and_total_widths_are_accumulated_and_finalized(self):
+        samples = np.array([[[2.0, 4.0], [6.0, 8.0]], [[4.0, 8.0], [12.0, 16.0]]])
+        plan = width_plan(10 * np.eye(4, 2))
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(widths, "intensities", side_effect=samples[:, None]):
+                run = api.save(api.sample(plan, indices=(1, 2), workers=1), store=root)
+            np.testing.assert_array_equal(run.intensity[:, 0], samples)
+            for state, channel, values, mean in (
+                (0, 0, [2.0, 4.0], 3.0),
+                (1, 0, [6.0, 12.0], 9.0),
+                (1, 1, [8.0, 16.0], 12.0),
+                (0, "total", [6.0, 12.0], 9.0),
+                (1, "total", [14.0, 28.0], 21.0),
+            ):
+                raw_edges = np.geomspace(1.0e-5, 100, 61)
+                result = estimate(
+                    run, state=state, channel=channel, edges=raw_edges / mean
+                )
+                expected = np.histogram(values, bins=raw_edges)[0]
+                np.testing.assert_array_equal(result.values["counts"], expected)
+                np.testing.assert_allclose(result.edges, raw_edges / mean)
+                np.testing.assert_allclose(
+                    result.values["density"], expected / (2 * np.diff(result.edges))
+                )
+                self.assertEqual(result.retained, 2)
+                self.assertEqual(result.values["mean"][0], mean)
 
-    def test_invalid_average_width_is_terminal_and_does_not_rescale_bins(self) -> None:
-        for invalid_width in (0.0, np.nan, np.inf):
-            with self.subTest(invalid_width=invalid_width):
-                simulation = PartialWidthsStatisticsSimulation(
-                    compound=build_compound(), width_indices=((0, 0), (0,)), realizs=1
-                )
-                initial_bins = tuple(
-                    histogram.bins.copy()
-                    for histogram in selected_width_histograms(simulation)
-                )
-                sample = np.full((2, 2), invalid_width)
-                with (
-                    inject_stream(
-                        CompoundEnsemble,
-                        "partial_widths_stream",
-                        return_value=iter((sample,)),
-                    ),
-                    self.assertRaises(ValueError),
-                ):
-                    simulation.execute()
-                self.assertEqual(simulation.execution_state, ExecutionState.FAILED)
-                for histogram, bins in zip(
-                    selected_width_histograms(simulation), initial_bins, strict=True
-                ):
-                    np.testing.assert_array_equal(histogram.bins, bins)
-                with self.assertRaises(RuntimeError):
-                    simulation.execute()
-                with self.assertRaises(RuntimeError):
-                    _ = simulation.save()
-                with self.assertRaises(RuntimeError):
-                    simulation.plot(Path("unused"))
+    def test_invalid_average_width_is_terminal_and_does_not_rescale_bins(self):
+        plan = width_plan()
+        for invalid in (np.nan, np.inf):
+            with (
+                self.subTest(invalid=invalid),
+                patch.object(
+                    widths,
+                    "intensities",
+                    return_value=np.full(plan.intensity_shape, invalid),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                api.sample(plan, indices=[1], workers=1)
+        zero = width_plan(multipliers=(0.0,))
+        edges = np.array([0.0, 1.0, 2.0])
+        with tempfile.TemporaryDirectory() as root:
+            run = api.save(api.sample(zero, indices=[1, 2], workers=1), store=root)
+            for channel in (0, "total"):
+                normalized = estimate(run, state=0, channel=channel, edges=edges)
+                self.assertEqual(normalized.details["reason"], "zero_mean")
+                np.testing.assert_array_equal(normalized.edges, edges)
+                self.assertTrue(np.isnan(normalized.values["density"]).all())
+                raw = estimate(run, state=0, channel=channel, edges=edges, scale="raw")
+                self.assertEqual(raw.details["zeros"], 2)
+                np.testing.assert_array_equal(raw.values["counts"], [2, 0])
+                np.testing.assert_array_equal(raw.values["density"], [1.0, 0.0])

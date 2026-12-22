@@ -13,7 +13,7 @@ from matplotlib import pyplot as plt
 from scipy.integrate import quad
 from scipy.optimize import brentq
 
-from rmtpy.compounds._scattering import ScatteringWorkspace
+from rmtpy import solves
 from rmtpy.simulations import TimeDelayStatisticsSimulation
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
@@ -66,13 +66,11 @@ class CollisionSamplingTests(unittest.TestCase):
         delays = np.array([[2.0, 7.0], [3.0, 11.0]])
         matrices = np.einsum("eab,eb,ecb->eac", vectors, delays, vectors.conj())
         result = simulation.results[1.0]
-        workspace = ScatteringWorkspace(matrices.shape, matrices.dtype, delay=True)
+        workspace = solves.ChannelWorkspace(matrices.shape, matrices.dtype)
         with patch(THEORY, return_value=predict(transmissions)) as solver:
             simulation._prepare_references()
-            with patch.object(workspace, "wigner_smith", return_value=matrices) as matrix:
-                simulation._accumulate_reaction_pair(
-                    workspace, matrices, matrices, result, cdfs=()
-                )
+            with patch.object(solves, "wigner_smith", return_value=matrices) as matrix:
+                simulation._accumulate_reaction_pair(workspace, matrices, result, cdfs=())
             self.assertEqual(matrix.call_count, 1)
             self.assertEqual(solver.call_count, 1)
         expected = delays / np.einsum("eab,ea->eb", np.abs(vectors) ** 2, transmissions)

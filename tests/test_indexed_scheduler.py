@@ -69,10 +69,18 @@ def generated_job(spec: ScientificSpec, *, job_id: str = "offline-v02") -> Path:
         return Path(result.stdout.strip().splitlines()[-1])
 
 
-def fixture(directory, family="partial-widths-statistics", **request):
+def fixture(directory, family="time-delay-statistics", **request):
     settings = {
         "spectra": {},
-        "partial-widths-statistics": {"width_indices": [[0, 0], [1, 1], [0]]},
+        "widths": dict(
+            fields=["energies", "intensity"],
+            coordinate="raw",
+            contacts=[[1.0, 0.0], [0.0, 1.0]] + [[0.0, 0.0]] * 6,
+            states=[0, 1],
+            channels=[0, 1],
+            multipliers=[1.0],
+            totals=True,
+        ),
         "resonance-statistics": {
             "epsilon_over_d": [-0.4, 0.0, 0.4],
             "compute_theory": False,
@@ -98,7 +106,7 @@ def fixture(directory, family="partial-widths-statistics", **request):
     return ScientificSpec.create(
         simulation=family,
         ensemble={"name": "GOE", "N": 8, "max_degree": 0, "seed": 231, "stream": 0},
-        compound=None if family == "spectra" else {"Nf": 1, "v": 0.7},
+        compound=None if family in ("spectra", "widths") else {"Nf": 1, "v": 0.7},
         simulation_arguments=settings[family],
         directory=directory,
         plot=False,
@@ -112,7 +120,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
             "spectra": [[1], [2], [3], [], []],
             "elastic-enhancement-factor": [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11]],
             "resonance-statistics": [[1, 2], [3, 4]],
-            "partial-widths-statistics": [[1, 2], [3, 4]],
+            "widths": [[1, 2], [3, 4]],
             "scattering-correlations": [[1, 2], [3, 4]],
             "time-delay-statistics": [[1, 2], [3, 4]],
             "transmission-coefficients": [[1, 2], [3, 4]],
@@ -124,7 +132,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
                     Path(root) / "output", family, realizs=total, tasks=len(layout)
                 )
                 destination = generated_job(spec)
-                if family == "spectra":
+                if family in ("spectra", "widths"):
                     run = api.load(destination.name, store=spec.directory)
                     self.assertEqual(run.plan, spec.manifest.plan())
                     self.assertEqual([list(r.indices) for r in run.receipts], layout)
@@ -139,6 +147,10 @@ class GeneratedSchedulerTests(unittest.TestCase):
                     serial = api.sample(
                         spec.manifest.plan(), indices=spec.indices, workers=1
                     )
+                    if family == "widths":
+                        import numpy as np
+
+                        np.testing.assert_array_equal(run.intensity, serial.intensity)
                     self.assertEqual(run.membership, serial.membership)
                     self.assertEqual(
                         [r.fingerprint for r in run.rows],
@@ -312,7 +324,11 @@ class SchedulerValidationTests(unittest.TestCase):
 
     def test_foreign_payload_preserves_work(self):
         left, right, _ = self.workers()
-        original = next(left.rglob("*.npz"))
+        original = next(
+            p
+            for p in left.rglob("*.npz")
+            if p.read_bytes() != (right / p.relative_to(left)).read_bytes()
+        )
         foreign = right / original.relative_to(left)
         self.assertNotEqual(original.read_bytes(), foreign.read_bytes())
         original.write_bytes(foreign.read_bytes())

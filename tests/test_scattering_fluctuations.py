@@ -9,8 +9,8 @@ import attrs
 import numpy as np
 from scipy.integrate import quad
 
+from rmtpy import solves
 from rmtpy.compounds import CompoundEnsemble
-from rmtpy.compounds._scattering import ScatteringWorkspace
 from rmtpy.ensembles import GSE, BdGC, BdGD
 from rmtpy.scattering import VWZ, EricsonCorrelation, GUECorrelation
 from rmtpy.simulations.base_data import Data
@@ -85,8 +85,9 @@ class AbsorbingScatteringTests(unittest.TestCase):
                     )
                 reactions = np.array(reactions, dtype=dtype)
                 preserved = reactions.copy()
-                actual = ScatteringWorkspace(reactions.shape, np.dtype(dtype)).scattering(
-                    reactions
+                actual = solves.amplitudes(
+                    reactions,
+                    workspace=solves.ChannelWorkspace(reactions.shape, np.dtype(dtype)),
                 )
                 np.testing.assert_allclose(
                     actual, expected, atol=2e-6 if dtype == np.complex64 else 2e-14
@@ -117,9 +118,12 @@ class AbsorbingScatteringTests(unittest.TestCase):
                     (1,), energies=simulation.energies
                 )
             )
-            scattering = ScatteringWorkspace(
-                reaction.shape, simulation.compound.ensemble.complex_dtype
-            ).scattering(reaction)
+            scattering = solves.amplitudes(
+                reaction,
+                workspace=solves.ChannelWorkspace(
+                    reaction.shape, simulation.compound.ensemble.complex_dtype
+                ),
+            )
             self.assertLessEqual(
                 np.max(np.linalg.svd(scattering, compute_uv=False)), 1 + 2e-13
             )

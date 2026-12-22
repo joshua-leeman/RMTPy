@@ -9,6 +9,7 @@ import attrs
 import numpy as np
 
 from ..compounds import CompoundEnsemble
+from ..contacts import validate_multipliers
 from ..ensembles import RandomMatrixEnsemble
 from ..naming import build_hashed_id, number_token
 from .base_data import Data
@@ -63,6 +64,7 @@ class CouplingSweepSimulation[Result: CouplingResult](Simulation):
 
     @override
     def __attrs_post_init__(self) -> None:
+        validate_multipliers(self.compound.contacts, self.coupling_multipliers)
         alphas = tuple(
             self.effective_compound(multiplier).coupling_alpha
             for multiplier in self.coupling_multipliers

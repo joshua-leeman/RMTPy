@@ -54,7 +54,6 @@ from tests.test_time_delay_weisskopf import saved_overlay
 
 PLOTTERS: dict[SimulationFamily, Callable[..., None]] = {
     "resonance": simulations.plot_resonance_statistics_simulation,
-    "widths": simulations.plot_partial_widths_statistics_simulation,
     "delays": simulations.plot_time_delay_statistics_simulation,
     "transmission": simulations.plot_transmission_coefficients_simulation,
     "correlations": simulations.plot_scattering_correlations_simulation,

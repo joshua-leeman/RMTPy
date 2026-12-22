@@ -5,6 +5,7 @@ import attrs
 import numpy as np
 import scipy.linalg
 
+from .. import contacts
 from ..draws import Draw
 from ..ensembles.poisson_ensemble import PoissonEnsemble
 from .base_compound import ComplexHamiltonian, CompoundEnsemble, order_compound_fields
@@ -26,14 +27,13 @@ class PoissonCompoundEnsemble(CompoundEnsemble):
     def effective_hamiltonian_stream(
         self, indices: Sequence[int], *, observe: Callable[[Draw], None] | None = None
     ) -> Iterator[ComplexHamiltonian]:
+        prepared = self.contacts
         blas_gemm = self._pick_blas_gemm(use_complex_dtype=True)
 
         for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(
             indices, observe=observe, use_complex_dtype=True
         ):
-            rotated_coupling_matrix, _ = self._rotate_coupling_matrix_by_eigvecs(
-                eigenvectors
-            )
+            rotated_coupling_matrix = contacts.project(eigenvectors, prepared)
 
             effective_hamiltonian = cast(
                 np.ndarray[tuple[int, int], np.dtype[np.complexfloating]],

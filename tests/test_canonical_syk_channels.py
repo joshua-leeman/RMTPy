@@ -10,6 +10,7 @@ import attrs
 import numpy as np
 from scipy import sparse
 
+from rmtpy import api, contacts
 from rmtpy.compounds import SYKCompoundEnsemble
 from rmtpy.compounds.syk_compound import SYK_CHANNEL_MODEL
 from rmtpy.conversion import RMT_CONVERTER
@@ -18,16 +19,7 @@ from rmtpy.fermions import (
     MajoranaFermionBasis,
     build_charge_conjugation_unitary_from_majoranas,
 )
-from rmtpy.simulations import PartialWidthsStatisticsSimulation
 from rmtpy.simulations.correlation_statistics import validate_correlation_compound
-from rmtpy.simulations.partial_widths_statistics.partial_width_histogram import (
-    PartialWidthHistogram,
-    PartialWidthHistogramPlot,
-)
-from rmtpy.simulations.partial_widths_statistics.total_width_histogram import (
-    TotalWidthHistogram,
-    TotalWidthHistogramPlot,
-)
 from rmtpy.simulations.resonance_statistics.width_references import (
     width_reference_parameters,
 )
@@ -41,6 +33,7 @@ from rmtpy.simulations.transmission_coefficients.transmission_prediction import 
     MODEL_IDENTIFIER,
 )
 from tests.support import PlotTestCase
+from tests.test_partial_widths_statistics import estimate, width_plan
 from tests.test_self_consistent_transmission import direct_syk_covariance
 
 
@@ -76,7 +69,7 @@ class CanonicalSYKChannelTests(unittest.TestCase):
             )
             c.validate_canonical_channels()
             _, vectors = next(e.eigsys_stream((1,)))
-            projected, _ = c._rotate_coupling_matrix_by_eigvecs(vectors)
+            projected = contacts.project(vectors, c.contacts)
             np.testing.assert_allclose(
                 np.sum(np.abs(projected) ** 2), 1e-24, rtol=tolerance, atol=0
             )
@@ -115,7 +108,9 @@ class CanonicalSYKChannelTests(unittest.TestCase):
                 self.assertGreaterEqual(np.linalg.eigvalsh(width).min(), -tolerance)
                 levels, vectors = next(e.eigsys_stream((1,)))
                 before = vectors.copy()
-                v, vh = c._rotate_coupling_matrix_by_eigvecs(vectors)
+                v = contacts.project(vectors, c.contacts)
+                vh = (before.conj().T @ w.conj().T).conj()
+                np.testing.assert_array_equal(vectors, before)
                 np.testing.assert_allclose(vh, (w @ before).T, atol=tolerance)
                 np.testing.assert_allclose(v, vh.conj(), atol=tolerance)
                 if e.dyson_index == 1:
@@ -294,28 +289,38 @@ class CanonicalSYKReferencePlotTests(PlotTestCase):
                 ensemble=SYK(num_majoranas=8, q=4, seed=831),
                 num_free_complex_fermions=nf,
             )
-            run = PartialWidthsStatisticsSimulation(
-                compound=c, width_indices=((0,), (0, 0)), realizs=3
+            from matplotlib.figure import Figure
+
+            plan = width_plan(
+                c,
+                ensemble=c.ensemble,
+                states=(0,),
+                channels=tuple(range(c.num_open_channels)),
             )
-            run.execute()
-            for data in run:
-                plot: PartialWidthHistogramPlot | TotalWidthHistogramPlot
-                partial = isinstance(data, PartialWidthHistogram)
-                if isinstance(data, PartialWidthHistogram):
-                    plot = PartialWidthHistogramPlot(
-                        data=data, context=run.manifest, dpi=40
-                    )
-                else:
-                    assert isinstance(data, TotalWidthHistogram)
-                    plot = TotalWidthHistogramPlot(
-                        data=data, context=run.manifest, dpi=40
-                    )
-                with tempfile.TemporaryDirectory() as directory:
-                    plot.plot(directory)
-                self.assertEqual(
-                    "Porter-Thomas" in plot._rendered_legend.labels,
-                    nf == 2 and not partial,
+            with tempfile.TemporaryDirectory() as root:
+                run = api.save(
+                    api.sample(plan, indices=range(1, 4), workers=1), store=root
                 )
+                for channel in ("total", 0):
+                    settings = dict(
+                        state=0, channel=channel, edges=np.linspace(0.0, 4.0, 21)
+                    )
+                    observation = estimate(run, **settings)
+                    curve = api.predict(
+                        run, model=dict(law="porter_thomas", **settings), reference=None
+                    )
+                    axes = Figure().subplots()
+                    api.plot(observation, predictions=[curve], axes=axes)
+                    labels = axes.get_legend_handles_labels()[1]
+                    allowed = nf == 2 and channel == "total"
+                    self.assertEqual("Porter-Thomas benchmark" in labels, allowed)
+                    self.assertEqual(np.isfinite(curve.values["density"]).all(), allowed)
+                    finite = api.predict(
+                        run, model=dict(law="finite_frame", **settings), reference=None
+                    )
+                    self.assertEqual(
+                        finite.details["theory"]["reason"], "unsupported_eigenvector_law"
+                    )
 
 
 if __name__ == "__main__":

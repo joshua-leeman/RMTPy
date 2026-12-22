@@ -8,8 +8,8 @@ from typing import SupportsIndex, cast, override
 import attrs
 import numpy as np
 
+from ... import solves
 from ...compounds import CompoundEnsemble
-from ...compounds._scattering import ScatteringWorkspace
 from ...grids import is_support, to_support_pair
 from ...polynomials import FloatFunction
 from ..base_simulation import DEFAULT_OUTPUT_ROOT
@@ -367,30 +367,18 @@ class TimeDelayStatisticsSimulation(CouplingSweepSimulation[TimeDelayStatisticsR
         ensemble = self.compound.ensemble
         density = ensemble.spectral_density
         factory = self._cdf_factory
-        workspace = ScatteringWorkspace(
-            (
-                len(self.energies),
-                self.compound.num_open_channels,
-                self.compound.num_open_channels,
-            ),
-            ensemble.complex_dtype,
-            delay=True,
-        )
-        for (
-            reaction,
-            reaction_2,
-            eigenvalues,
-        ) in self.compound.reaction_matrix_pair_stream(
+        workspace = self.compound.channel_workspace(self.energies)
+        for reaction in self.compound.channel_stream(
+            self.indices,
             energies=self.energies,
-            indices=self.indices,
+            workspace=workspace,
+            derivative=True,
             observe=self._observe_draw,
         ):
-            coefficients = density.compute_variate_coeffs(eigenvalues)
+            coefficients = density.compute_variate_coeffs(reaction.levels)
             cdfs = factory.build_interpolators_from_coeffs(coefficients)
             for result in self._results:
-                self._accumulate_reaction_pair(
-                    workspace, reaction, reaction_2, result, cdfs=cdfs
-                )
+                self._accumulate_reaction_pair(workspace, reaction, result, cdfs=cdfs)
         self.manifest.execution["monte_carlo_seconds"] = perf_counter() - start
         self._finalize()
 
@@ -466,21 +454,20 @@ class TimeDelayStatisticsSimulation(CouplingSweepSimulation[TimeDelayStatisticsR
 
     def _accumulate_reaction_pair(
         self,
-        workspace: ScatteringWorkspace,
-        reaction: np.ndarray,
-        reaction_2: np.ndarray,
+        workspace: solves.ChannelWorkspace,
+        reaction: solves.Reactions,
         result: TimeDelayStatisticsResult,
         *,
         cdfs: tuple[FloatFunction, ...],
     ) -> None:
-        scale = result.coupling_multiplier**2
+        Q = solves.wigner_smith(
+            reaction, workspace=workspace, multiplier=result.coupling_multiplier
+        )
         if self._uniform_couplings:
-            delays = workspace.delays(reaction, reaction_2, scale)
+            delays = np.linalg.eigvalsh(Q)
             eigenvectors = None
         else:
-            delays, eigenvectors = np.linalg.eigh(
-                workspace.wigner_smith(reaction, reaction_2, scale)
-            )
+            delays, eigenvectors = np.linalg.eigh(Q)
         if not np.isfinite(delays).all() or np.any(np.diff(delays, axis=-1) < 0):
             raise np.linalg.LinAlgError("Invalid delay spectrum")
         if eigenvectors is not None and not np.isfinite(eigenvectors).all():

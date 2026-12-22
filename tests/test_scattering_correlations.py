@@ -9,8 +9,8 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
+from rmtpy import solves
 from rmtpy.compounds import CompoundEnsemble
-from rmtpy.compounds._scattering import ReactionMatrixWorkspace
 from rmtpy.ensembles import GOE
 from rmtpy.grids import refine_energy_grid_near_zero
 from rmtpy.scattering import VWZ, ComplexSeries, GUECorrelation, RealSeries
@@ -216,10 +216,10 @@ class ScatteringSimulationTests(unittest.TestCase):
             compute_theory=False,
         )
         with patch.object(
-            ReactionMatrixWorkspace,
-            "evaluate",
+            solves,
+            "reactions",
             autospec=True,
-            side_effect=ReactionMatrixWorkspace.evaluate,
+            side_effect=solves.reactions,
         ) as evaluate:
             simulation.execute()
         self.assertEqual(evaluate.call_count, 4)

@@ -5,14 +5,12 @@ from typing import cast
 
 import numpy as np
 
+from rmtpy import api
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.histograms import (
     Histogram,
     Histogram2D,
     finalized_coefficient_means,
-)
-from rmtpy.simulations.partial_widths_statistics.partial_width_histogram import (
-    PartialWidthHistogram,
 )
 from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
     ComplexEnergyHistogram,
@@ -20,6 +18,7 @@ from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
 from rmtpy.simulations.resonance_statistics.resonance_coefficients_histogram import (
     ResonanceCoefficientsHistogram,
 )
+from tests.test_partial_widths_statistics import estimate, width_plan
 
 
 def accumulate_width_histogram(realization_count: int = 4) -> ComplexEnergyHistogram:
@@ -117,17 +116,41 @@ class HistogramTests(unittest.TestCase):
         self,
     ) -> None:
         values = [0.2, 0.5, 1.0, 2.0]
-        incremental = PartialWidthHistogram.create(state_index=0, channel_index=0)
-        uninterrupted = PartialWidthHistogram.create(state_index=0, channel_index=0)
-        for value in values:
-            incremental.add_histogram_contribution(np.array([value]))
-            incremental.compute_statistics()
-            uninterrupted.add_histogram_contribution(np.array([value]))
-        uninterrupted.compute_statistics()
-        np.testing.assert_array_equal(incremental.counts, uninterrupted.counts)
-        np.testing.assert_array_equal(incremental.bins, uninterrupted.bins)
-        np.testing.assert_array_equal(incremental.histogram, uninterrupted.histogram)
-        self.assertAlmostEqual(incremental.average_width, float(np.mean(values)))
+        from unittest.mock import patch
+
+        from rmtpy.families import widths
+
+        plan = width_plan(3 * np.eye(4, 2))
+        settings = dict(state=0, channel=0, edges=np.geomspace(1.0e-5, 100, 61))
+        with tempfile.TemporaryDirectory() as root:
+            pieces = []
+            for index, value in enumerate(values, 1):
+                with patch.object(
+                    widths,
+                    "intensities",
+                    return_value=np.full(plan.intensity_shape, value),
+                ):
+                    pieces.append(
+                        api.save(api.sample(plan, indices=[index], workers=1), store=root)
+                    )
+                incremental = estimate(api.save(api.pool(pieces), store=root), **settings)
+                self.assertAlmostEqual(
+                    incremental.values["mean"][0], np.mean(values[:index])
+                )
+            with patch.object(
+                widths,
+                "intensities",
+                side_effect=[np.full(plan.intensity_shape, x) for x in values],
+            ):
+                uninterrupted = estimate(
+                    api.save(
+                        api.sample(plan, indices=range(1, 5), workers=1), store=root
+                    ),
+                    **settings,
+                )
+            for name, array in incremental.payload.items():
+                np.testing.assert_array_equal(array, uninterrupted.payload[name])
+            self.assertAlmostEqual(incremental.values["mean"][0], np.mean(values))
 
 
 class CoefficientTests(unittest.TestCase):

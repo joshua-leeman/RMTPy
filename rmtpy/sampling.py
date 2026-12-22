@@ -102,6 +102,7 @@ def _checksum(receipt: Receipt) -> str:
                             row.populations,
                             row.norm_error,
                             row.leakage,
+                            *((row.intensity,) if row.intensity is not None else ()),
                         )
                     ],
                 )
@@ -114,9 +115,11 @@ def _checksum(receipt: Receipt) -> str:
 def _worker(plan: Plan, assignment: Assignment) -> Receipt:
     if plan.experiment == "states":
         from .families.states import measure
+    elif plan.experiment == "widths":
+        from .families.widths import measure
     else:
         from .families.spectra import measure
-    frame = plan.experiment == "states" and plan.generation.law == "Poisson"
+    frame = plan.experiment != "spectra" and plan.generation.law == "Poisson"
 
     start = perf_counter_ns()
     observations = []
@@ -151,9 +154,10 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
         raise ValueError("Invalid input fingerprint or scale")
     law = plan.generation.law
     state = plan.experiment == "states"
+    vectors = state or plan.experiment == "widths"
     component = {"Poisson": 3, "SYK": 2}.get(law, 1)
     for value, needed in (
-        (row.frame_fingerprint, state and law == "Poisson"),
+        (row.frame_fingerprint, vectors and law == "Poisson"),
         (row.coefficient_fingerprint, law == "SYK"),
     ):
         if (value is not None) != needed or (needed and len(bytes.fromhex(value)) != 32):
@@ -184,7 +188,7 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
                 )
     elif row.frame_digest is not None:
         raise ValueError("Unexpected frame")
-    if law == "Poisson" and not state:
+    if law == "Poisson" and not vectors:
         if not row.valid or row.status is not None:
             raise ValueError("Direct levels must have no solver")
     elif (
@@ -198,9 +202,8 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             "precision",
             "nonfinite",
             "unsorted",
-            "evolution",
-            "nonfinite_phase",
-            "nonfinite_population",
+            *(("evolution", "nonfinite_phase", "nonfinite_population") if state else ()),
+            *(("projection",) if plan.experiment == "widths" else ()),
         }
         or (row.status != 0) != (row.reason == "solver_status")
     ):
@@ -221,6 +224,12 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             raise ValueError("Missing state tile or wrong representation")
         if not (np.isfinite(array).all() if row.valid else np.isnan(array).all()):
             raise ValueError("Incomplete state evolution")
+    if plan.experiment == "widths":
+        from .families.widths import validate
+
+        validate(row, plan)
+    elif row.intensity is not None:
+        raise ValueError("Unexpected intensity payload")
     if state and row.valid:
         from .families.states import _partner, _precision
 

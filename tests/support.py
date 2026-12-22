@@ -18,7 +18,6 @@ from rmtpy.compounds import CompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE, SYK, ManyBodyEnsemble
 from rmtpy.simulations import (
-    PartialWidthsStatisticsSimulation,
     ResonanceStatisticsSimulation,
     ScatteringCorrelationsSimulation,
     TimeDelayStatisticsSimulation,
@@ -42,18 +41,14 @@ type NumericArray = np.ndarray[
 
 type StatisticsSimulation = (
     ResonanceStatisticsSimulation
-    | PartialWidthsStatisticsSimulation
     | TimeDelayStatisticsSimulation
     | TransmissionCoefficientsSimulation
     | ScatteringCorrelationsSimulation
 )
-type SimulationFamily = Literal[
-    "resonance", "widths", "delays", "transmission", "correlations"
-]
+type SimulationFamily = Literal["resonance", "delays", "transmission", "correlations"]
 
 FAMILIES: tuple[SimulationFamily, ...] = (
     "resonance",
-    "widths",
     "delays",
     "transmission",
     "correlations",
@@ -154,10 +149,6 @@ def build_simulation(
         simulation = build_resonance_simulation(compound=compound, realizs=realizs)
         simulation.use_weisskopf_reference(resonance_reference_for(compound))
         return simulation
-    if family == "widths":
-        return PartialWidthsStatisticsSimulation(
-            compound=compound, width_indices=((0, 0), (0,)), realizs=realizs
-        )
     if family == "delays":
         return TimeDelayStatisticsSimulation(
             coupling_multipliers=coupling_multipliers,
@@ -333,7 +324,7 @@ def inject_stream(owner, method, *, return_value):
 
 @contextmanager
 def fake_scattering_stream(*, return_value):
-    from rmtpy.compounds._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
+    from rmtpy import solves
 
     current = []
 
@@ -349,13 +340,11 @@ def fake_scattering_stream(*, return_value):
         patch.object(
             ManyBodyEnsemble, "eigsys_stream", autospec=True, side_effect=eigensystems
         ) as stream,
+        patch.object(solves, "reactions", side_effect=lambda *_, **__: current[0]),
         patch.object(
-            ReactionMatrixWorkspace, "evaluate", side_effect=lambda *_: current[0]
-        ),
-        patch.object(
-            ScatteringWorkspace,
-            "scattering",
-            side_effect=lambda reaction, *_: reaction,
+            solves,
+            "amplitudes",
+            side_effect=lambda reaction, **_: reaction,
         ),
     ):
         yield stream
@@ -363,17 +352,21 @@ def fake_scattering_stream(*, return_value):
 
 @contextmanager
 def fake_delay_stream(*, return_value):
-    from rmtpy.compounds._scattering import ScatteringWorkspace
+    from types import SimpleNamespace
 
-    pairs = ((delays, np.empty(0), eigenvalues) for delays, eigenvalues in return_value)
+    from rmtpy import solves
+
+    pairs = (
+        SimpleNamespace(delays=delays, levels=levels) for delays, levels in return_value
+    )
     with (
+        patch.object(CompoundEnsemble, "channel_stream", return_value=pairs) as stream,
         patch.object(
-            CompoundEnsemble, "reaction_matrix_pair_stream", return_value=pairs
-        ) as stream,
-        patch.object(
-            ScatteringWorkspace,
-            "delays",
-            side_effect=lambda reaction, *_: reaction,
+            solves,
+            "wigner_smith",
+            side_effect=lambda reaction, **_: np.array(
+                [np.diag(row) for row in reaction.delays]
+            ),
         ),
     ):
         yield stream

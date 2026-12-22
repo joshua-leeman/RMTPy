@@ -34,6 +34,14 @@ def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSamp
 
 def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
     _verify_run(run)
+    if statistic.get("kind") == "widths":
+        from .families import width_statistics
+
+        if run.plan.experiment != "widths":
+            raise ValueError("Missing closed-state intensities")
+        return width_statistics.estimate(
+            run, statistic=statistic, uncertainty=uncertainty
+        )
     if statistic.get("kind") == "populations":
         from .families import states
 
@@ -45,6 +53,12 @@ def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
 
 def predict(run: Run, *, model, reference: Run | None) -> Result:
     _verify_run(run)
+    if model.get("law") in ("finite_frame", "porter_thomas"):
+        from .families import width_statistics
+
+        if run.plan.experiment != "widths":
+            raise ValueError("Missing physical channel preparation")
+        return width_statistics.predict(run, model=model, reference=reference)
     if model.get("law") in ("measured", "fixed", "analytical"):
         from .families import states
 

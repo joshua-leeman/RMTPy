@@ -10,8 +10,8 @@ import attrs
 import numpy as np
 from matplotlib import pyplot as plt
 
+from rmtpy import solves
 from rmtpy.compounds import SYKCompoundEnsemble
-from rmtpy.compounds._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
 from rmtpy.ensembles import SYK
 from rmtpy.scattering import VWZ, GUECorrelation
 from rmtpy.simulations import (
@@ -201,16 +201,16 @@ class ZeroSeparationSimulationTests(unittest.TestCase):
             self.assertFalse(data.energies.flags.writeable)
             self.assertFalse(data.theory_energies.flags.writeable)
         evaluate, scattering = (
-            ReactionMatrixWorkspace.evaluate,
-            ScatteringWorkspace.scattering,
+            solves.reactions,
+            solves.amplitudes,
         )
         with (
             no_references(),
             patch.object(
-                ReactionMatrixWorkspace, "evaluate", autospec=True, side_effect=evaluate
+                solves, "reactions", autospec=True, side_effect=evaluate
             ) as reactions,
             patch.object(
-                ScatteringWorkspace, "scattering", autospec=True, side_effect=scattering
+                solves, "amplitudes", autospec=True, side_effect=scattering
             ) as matrices,
         ):
             run.execute()

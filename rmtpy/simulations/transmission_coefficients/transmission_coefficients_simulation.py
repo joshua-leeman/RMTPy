@@ -9,8 +9,8 @@ from typing import Literal, cast, override
 import attrs
 import numpy as np
 
+from ... import solves
 from ...compounds import CompoundEnsemble
-from ...compounds._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
 from ...scattering import ChannelIndices
 from ...validators import is_finite_number
 from ..base_data import Data
@@ -410,28 +410,18 @@ class TransmissionCoefficientsSimulation(
                 ),
             )
         start = perf_counter()
-        ensemble = self.compound.ensemble
-        shape = (
-            len(self.energies),
-            self.compound.num_open_channels,
-            self.compound.num_open_channels,
-        )
-        reaction_workspace = ReactionMatrixWorkspace(
-            shape, ensemble.dimension, ensemble.complex_dtype, complex_energies=False
-        )
-        workspace = ScatteringWorkspace(shape, ensemble.complex_dtype)
+        workspace = self.compound.channel_workspace(self.energies)
         accumulation_seconds = 0.0
-        for eigenvalues, eigenvectors in ensemble.eigsys_stream(
-            indices=self.indices, observe=self._observe_draw
+        for reaction in self.compound.channel_stream(
+            self.indices,
+            energies=self.energies,
+            workspace=workspace,
+            observe=self._observe_draw,
         ):
-            coupling, conjugated = self.compound._rotate_coupling_matrix_by_eigvecs(
-                eigenvectors
-            )
-            reaction = reaction_workspace.evaluate(
-                self.energies, eigenvalues, coupling, conjugated
-            )
             for result in self._results:
-                matrices = workspace.scattering(reaction, result.coupling_multiplier**2)
+                matrices = solves.amplitudes(
+                    reaction, workspace=workspace, multiplier=result.coupling_multiplier
+                )
                 accumulate_start = perf_counter()
                 self._accumulate_scattering(matrices, result)
                 accumulation_seconds += perf_counter() - accumulate_start

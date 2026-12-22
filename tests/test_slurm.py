@@ -55,7 +55,6 @@ SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
         "theory_epsilon_over_d": [-0.4, 0.0, 0.4],
         "theory_inner_order": 16,
     },
-    "partial-widths-statistics": {"width_indices": [[0, 0], [1, 1], [0]]},
     "time-delay-statistics": {"energies": [-0.25, 0.0, 0.25]},
     "transmission-coefficients": {
         "channel_indices": [1, 0],
@@ -67,7 +66,7 @@ SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
 def create_spec(
     directory: Path,
     *,
-    family: str = "partial-widths-statistics",
+    family: str = "time-delay-statistics",
     ensemble: str = "GOE",
     max_degree: int = 2,
     plot: bool = False,
@@ -368,7 +367,19 @@ class ScientificSpecificationTests(unittest.TestCase):
             cases: tuple[tuple[str, dict[str, object] | None, dict[str, object]], ...] = (
                 ("spectra", None, {"unknown": 1}),
                 ("time-delay-statistics", {"Nf": 2}, {}),
-                ("partial-widths-statistics", {"Nf": 2}, {"width_indices": [[0, 8]]}),
+                (
+                    "widths",
+                    None,
+                    dict(
+                        fields=["energies", "intensity"],
+                        coordinate="raw",
+                        contacts=np.eye(8),
+                        states=[0],
+                        channels=[8],
+                        multipliers=[1.0],
+                        totals=False,
+                    ),
+                ),
                 ("transmission-coefficients", {"Nf": 2}, {"channel_indices": [0, 0]}),
                 ("resonance-statistics", {"Nf": 1}, {}),
             )
@@ -665,7 +676,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                                 "parameters"
                             ],
                         )
-                        parameters["width_indices"] = [[1, 1]]
+                        parameters["energies"] = [1.0, 2.0]
                     elif damage == "seed":
                         manifest["rng"]["sequences"][0]["seed"] = 7
                     elif damage == "dtype":

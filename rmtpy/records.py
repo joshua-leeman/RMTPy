@@ -5,6 +5,7 @@ import platform
 import re
 import struct
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
@@ -149,6 +150,45 @@ class Plan:
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class WidthPlan(Plan):
+    contact_record: str
+    states: tuple[int, ...]
+    channels: tuple[int, ...]
+    multipliers: tuple[float, ...]
+    totals: bool
+
+    @cached_property
+    def contacts(self):
+        from .contacts import prepare
+
+        return prepare(json.loads(self.contact_record), ensemble=self.generation)
+
+    @property
+    def intensity_shape(self):
+        return len(self.multipliers), len(self.states), len(self.channels)
+
+    @property
+    def row_bytes(self):
+        return super().row_bytes + 8 * math.prod(self.intensity_shape)
+
+    @property
+    def measurement_id(self):
+        return digest(
+            dict(
+                method="closed-intensities-v1",
+                spectrum=super().measurement_id,
+                contacts=self.contact_record,
+                states=self.states,
+                channels=self.channels,
+                multipliers=self.multipliers,
+                totals=self.totals,
+                ordering="ascending-energy-indices",
+                convention="native-LAPACK-columns",
+            )
+        )
+
+
 @dataclass(frozen=True, eq=False)
 class Observation:
     index: int
@@ -166,13 +206,14 @@ class Observation:
     populations: np.ndarray | None = None
     norm_error: np.ndarray | None = None
     leakage: np.ndarray | None = None
+    intensity: np.ndarray | None = None
 
     @property
     def valid(self) -> bool:
         return self.reason == "ok"
 
     def __post_init__(self):
-        for name in ("energies", "populations", "norm_error", "leakage"):
+        for name in ("energies", "populations", "norm_error", "leakage", "intensity"):
             values = getattr(self, name)
             if values is not None:
                 object.__setattr__(self, name, readonly(values))
@@ -236,6 +277,18 @@ class StagedSample:
         if self.plan.experiment != "states":
             raise ValueError("A spectrum does not contain a state evolution")
         return readonly(np.stack([row.populations for row in self.rows]))
+
+    @property
+    def intensity(self) -> np.ndarray:
+        if self.plan.experiment != "widths":
+            raise ValueError("No closed-state intensities")
+        return readonly(np.stack([row.intensity for row in self.rows]))
+
+    @property
+    def total(self) -> np.ndarray:
+        if self.plan.experiment != "widths" or not self.plan.totals:
+            raise ValueError("Totals require all contributing physical channels")
+        return readonly(self.intensity.sum(axis=-1))
 
     @property
     def valid(self) -> np.ndarray:
@@ -342,6 +395,44 @@ class Result:
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
+class WidthResult(Result):
+    kind: str
+    method: str
+    edges: np.ndarray
+    values: dict[str, np.ndarray]
+    times: None = field(default=None, init=False)
+    time_unit: str = "none"
+    coordinate: str = "width"
+    uncertainty = "delete_draw"
+
+    def __post_init__(self):
+        object.__setattr__(self, "edges", readonly(self.edges))
+        object.__setattr__(
+            self, "values", {k: readonly(v) for k, v in self.values.items()}
+        )
+        if self.calculation_digest is None:
+            object.__setattr__(self, "calculation_digest", self._digest())
+
+    @property
+    def payload(self):
+        return {"edges": self.edges, **self.values}
+
+    def point_status(self, name):
+        reason = self.details["reason"]
+        if name == "counts" and reason != "ok":
+            return np.full(self.values[name].shape, reason, dtype=object)
+        if reason == "ok":
+            reason = self.details.get("theory", {}).get("reason", "ok")
+        if reason == "ok" and name.endswith("_se"):
+            reason = self.details["error_reason"]
+        if reason == "ok" and name.startswith("contrast_"):
+            reason = self.details["contrast"]["error_reason"]
+        if reason == "ok":
+            reason = "insufficient_draws"
+        return np.where(np.isnan(self.payload[name]), reason, "ok")
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
 class StateResult(Result):
     kind: str
     method: str
@@ -437,7 +528,7 @@ def _validate_state_values(name, values):
 
 
 def validate_result(result: Result) -> None:
-    if not isinstance(result, Estimate | Prediction | StateResult):
+    if not isinstance(result, Estimate | Prediction | StateResult | WidthResult):
         raise TypeError("Expected an estimate or prediction")
     ids = (result.parent_id, *result.reference_ids)
     if result.id is not None:
@@ -446,6 +537,10 @@ def validate_result(result: Result) -> None:
         raise ValueError("Invalid record identifier")
     if result._digest() != result.calculation_digest:
         raise ValueError("Result differs from the bound calculation")
+    if isinstance(result, WidthResult):
+        from .families.width_statistics import validate
+
+        return validate(result)
     if (
         result.kind not in ("estimate", "prediction")
         or result.coordinate not in ("raw", "ensemble", "fit")

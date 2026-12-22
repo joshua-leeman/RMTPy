@@ -15,14 +15,11 @@ import rmtpy.simulations as simulations
 from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE
 from rmtpy.serialization import json_value, unwrap_json_value
-from rmtpy.simulations import PartialWidthsStatisticsSimulation, Simulation
+from rmtpy.simulations import Simulation, TimeDelayStatisticsSimulation
 from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY
 from rmtpy.simulations.base_simulation import SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
 from rmtpy.simulations.histograms import Histogram
-from rmtpy.simulations.partial_widths_statistics.mean_scaled_histogram import (
-    MeanScaledHistogram,
-)
 from rmtpy.simulations.resonance_statistics._form_factors import FormFactorsData
 from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
     TransmissionCoefficientsData,
@@ -46,14 +43,12 @@ from tests.test_elastic_enhancement_factor import build as build_enhancement
 
 RUNNERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "resonance": simulations.run_resonance_statistics_simulation,
-    "widths": simulations.run_partial_widths_statistics_simulation,
     "delays": simulations.run_time_delay_statistics_simulation,
     "transmission": simulations.run_transmission_coefficients_simulation,
     "correlations": simulations.run_scattering_correlations_simulation,
 }
 LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "resonance": simulations.load_resonance_statistics_simulation,
-    "widths": simulations.load_partial_widths_statistics_simulation,
     "delays": simulations.load_time_delay_statistics_simulation,
     "transmission": simulations.load_transmission_coefficients_simulation,
     "correlations": simulations.load_scattering_correlations_simulation,
@@ -190,6 +185,17 @@ class PersistenceTests(unittest.TestCase):
         source = GOE(num_majoranas=8, seed=123)
         for family, fields in (
             ("spectra", dict(fields=("energies",))),
+            (
+                "widths",
+                dict(
+                    fields=("energies", "intensity"),
+                    contacts=np.eye(8, 2),
+                    states=(0, 1),
+                    channels=(0, 1),
+                    multipliers=(1.0,),
+                    totals=True,
+                ),
+            ),
             ("states", dict(fields=("energies", "populations"), initial=0, times=[1, 0])),
         ):
             with tempfile.TemporaryDirectory() as root:
@@ -269,10 +275,6 @@ class PersistenceTests(unittest.TestCase):
                                 cast(NumericArray | float, getattr(first, name))
                                 + cast(NumericArray | float, getattr(second, name)),
                             )
-                    if isinstance(pooled, MeanScaledHistogram):
-                        np.testing.assert_allclose(
-                            pooled.average_width, pooled.sample_sum / 4
-                        )
                     if isinstance(pooled, FormFactorsData):
                         assert isinstance(first, FormFactorsData)
                         assert isinstance(second, FormFactorsData)
@@ -306,7 +308,7 @@ class PersistenceTests(unittest.TestCase):
                 self.assertTrue(all(directory.is_dir() for directory in directories))
 
     def test_invalid_saved_data_and_manifest_fields_are_rejected(self) -> None:
-        simulation = build_simulation("widths", max_degree=0)
+        simulation = build_simulation("delays", max_degree=0)
         simulation.execute()
         with tempfile.TemporaryDirectory() as root:
             directory = simulation.save(root)
@@ -316,7 +318,7 @@ class PersistenceTests(unittest.TestCase):
                 manifest = json_mapping(original_text)
                 if kind == "missing":
                     del manifest_section(manifest, "configuration", "parameters")[
-                        "width_indices"
+                        "energies"
                     ]
                 elif kind == "extra":
                     manifest_section(manifest, "configuration", "parameters")[
@@ -371,7 +373,7 @@ class PersistenceTests(unittest.TestCase):
             with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as root:
                 for index in range(2):
                     simulation = build_simulation(
-                        "widths",
+                        "delays",
                         seed=10 + index,
                         max_degree=index if mismatch == "configuration" else 0,
                         dtype="complex64"
@@ -391,11 +393,11 @@ class PersistenceTests(unittest.TestCase):
                         elif mismatch == "missing":
                             (directory / next(iter(simulation)).to_path).unlink()
                         elif mismatch == "ambiguous":
-                            other = build_simulation("widths", seed=88, max_degree=0)
+                            other = build_simulation("delays", seed=88, max_degree=0)
                             other.execute()
                             _ = other.save(Path(root) / "job_1_outputs")
                 with no_sampling(), self.assertRaises(ValueError):
-                    _ = PartialWidthsStatisticsSimulation.aggregate(root)
+                    _ = TimeDelayStatisticsSimulation.aggregate(root)
         with tempfile.TemporaryDirectory() as root, self.assertRaises(ValueError):
             _ = Simulation.aggregate(root)
 
@@ -403,7 +405,7 @@ class PersistenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             for index in range(2):
                 simulation = build_simulation(
-                    "widths", seed=index, max_degree=index, realizs=1
+                    "delays", seed=index, max_degree=index, realizs=1
                 )
                 simulation.execute()
                 _ = simulation.save(Path(root) / f"job_{index}_outputs")
@@ -413,7 +415,7 @@ class PersistenceTests(unittest.TestCase):
                 ) as load,
                 self.assertRaisesRegex(ValueError, "incompatible configuration"),
             ):
-                _ = PartialWidthsStatisticsSimulation.aggregate(root)
+                _ = TimeDelayStatisticsSimulation.aggregate(root)
             load.assert_not_called()
 
     def test_restore_invalidates_caches_and_checks_data_compatibility(self) -> None:
@@ -463,16 +465,17 @@ class PersistenceTests(unittest.TestCase):
         ensemble = GOE(num_majoranas=4, seed=19, stream=17, dtype="complex64")
         from rmtpy.compounds import CompoundEnsemble
 
-        simulation = PartialWidthsStatisticsSimulation(
+        simulation = TimeDelayStatisticsSimulation(
             compound=CompoundEnsemble(ensemble=ensemble, num_open_channels=1),
-            width_indices=((0,),),
+            energies=[0.1],
+            coupling_multipliers=(1.0,),
             realizs=2,
         )
         simulation.execute()
         with tempfile.TemporaryDirectory() as root:
             directory = simulation.save(root)
             with no_sampling():
-                restored = PartialWidthsStatisticsSimulation.load(directory)
+                restored = TimeDelayStatisticsSimulation.load(directory)
             self.assertEqual(
                 restored.manifest.dtype, {"real": "float32", "complex": "complex64"}
             )

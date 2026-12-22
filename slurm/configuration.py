@@ -23,7 +23,6 @@ from rmtpy.sampling import ordered_indices, partition
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
     ElasticEnhancementFactorSimulation,
-    PartialWidthsStatisticsSimulation,
     ResonanceStatisticsSimulation,
     ScatteringCorrelationsSimulation,
     Simulation,
@@ -65,7 +64,6 @@ COMPOUND_TYPES: dict[str, type[CompoundEnsemble]] = {
 SIMULATION_TYPES: dict[str, type[Simulation]] = {
     "elasticenhancementfactor": ElasticEnhancementFactorSimulation,
     "resonancestatistics": ResonanceStatisticsSimulation,
-    "partialwidthsstatistics": PartialWidthsStatisticsSimulation,
     "timedelaystatistics": TimeDelayStatisticsSimulation,
     "transmissioncoefficients": TransmissionCoefficientsSimulation,
     "scatteringcorrelations": ScatteringCorrelationsSimulation,
@@ -116,7 +114,27 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
         },
         set(),
     ),
-    "partialwidthsstatistics": ({"width_indices"}, {"width_indices"}),
+    "widths": (
+        {
+            "fields",
+            "coordinate",
+            "contacts",
+            "states",
+            "channels",
+            "multipliers",
+            "totals",
+            "histogram",
+        },
+        {
+            "fields",
+            "coordinate",
+            "contacts",
+            "states",
+            "channels",
+            "multipliers",
+            "totals",
+        },
+    ),
     "timedelaystatistics": (
         {
             "energies",
@@ -360,13 +378,64 @@ def _state_plan(ensemble: ManyBodyEnsemble, measurements: dict) -> Plan:
     )
 
 
+def _check_histogram(plan, request):
+    if set(request) != {"strength", "state", "channel", "scale", "edges"}:
+        raise ValueError("Specify the histogram series, scale and edges")
+    strength, state, channel, scale = (
+        request[k] for k in ("strength", "state", "channel", "scale")
+    )
+    edges = np.asarray(request["edges"])
+    if (
+        type(strength) is not int
+        or not 0 <= strength < len(plan.multipliers)
+        or type(state) is not int
+        or state not in plan.states
+        or not (
+            (type(channel) is int and channel in plan.channels)
+            or (channel == "total" and plan.totals)
+        )
+        or not (
+            scale in ("mean", "raw")
+            or (type(scale) in (int, float) and np.isfinite(scale) and scale > 0)
+        )
+        or edges.ndim != 1
+        or edges.size < 2
+        or edges.dtype.kind not in "fiu"
+        or edges[0] < 0
+        or not np.isfinite(edges).all()
+        or not np.all(np.diff(edges.astype(float)) > 0)
+    ):
+        raise ValueError("Invalid width histogram")
+
+
 def _tail(store, prefix: str, plan: Plan, count: int) -> range:
     if not isinstance(prefix, str) or not re.fullmatch("[a-f0-9]{64}", prefix):
         raise ValueError("Name the saved prefix by its run ID.")
     run = api.load(prefix, store=store)
     if not isinstance(run, Run) or run.plan.measurement_id != plan.measurement_id:
-        raise ValueError("The saved prefix requires the same state measurement.")
+        raise ValueError("The saved prefix requires the same measurement.")
     return sampling.continuation_indices(run, sequence=plan.sequence, count=count)
+
+
+@attrs.frozen(kw_only=True, weakref_slot=False)
+class WidthRequest(SpectralRequest):
+    measurements: dict
+    prefix: str | None
+
+    def plan(self):
+        ensemble = _build_ensemble(self.ensemble)
+        plan = api.plan(
+            ensemble, "widths", sequence=ensemble.sequence, measurements=self.measurements
+        )
+        if plan.id != self.plan_id:
+            raise ValueError("Width preparation or selection changed")
+        return plan
+
+    def validate_prefix(self, store):
+        if self.prefix is not None and self.indices != tuple(
+            _tail(store, self.prefix, self.plan(), self.realizs)
+        ):
+            raise ValueError("Continuation indices must follow the named prefix.")
 
 
 @attrs.frozen(kw_only=True, weakref_slot=False)
@@ -427,6 +496,11 @@ class ScientificSpec:
                     "Assignment requires sorted distinct indices and matching count."
                 )
             validate_capacity(self.manifest.plan(), workers=1, count=self.total_realizs)
+            if isinstance(self.manifest, WidthRequest):
+                histogram = validate_mapping(self.plot_arguments, label="Histogram")
+                if self.plot or histogram:
+                    _check_histogram(self.manifest.plan(), histogram)
+                return
             if isinstance(self.manifest, StateRequest):
                 if validate_mapping(self.plot_arguments, label="Plot arguments"):
                     raise ValueError("State figures use the measured physical grid.")
@@ -588,8 +662,12 @@ class ScientificSpec:
             raise ValueError(f"Missing simulation arguments: `{tuple(sorted(missing))}`.")
         if (realizs is None) == (indices is None):
             raise ValueError("Specify either the total realizs or explicit indices.")
-        if prefix is not None and (simulation_name != "states" or indices is not None):
-            raise ValueError("Use a saved prefix with states and an additional count.")
+        if prefix is not None and (
+            simulation_name not in ("states", "widths") or indices is not None
+        ):
+            raise ValueError(
+                "Use a saved prefix with states or widths and an additional count."
+            )
         if indices is None:
             validate_positive_integer(realizs, label="realizs")
             realizs = draw_index(realizs)
@@ -604,6 +682,42 @@ class ScientificSpec:
         if "spectral_overlay" in arguments:
             plot_arguments["spectral_overlay"] = arguments.pop("spectral_overlay")
         ensemble_instance = _build_ensemble(ensemble)
+        if simulation_name == "widths":
+            if compound is not None:
+                raise ValueError("Supply realized contacts in the width measurement")
+            histogram = arguments.pop("histogram", {})
+            plan = api.plan(
+                ensemble_instance,
+                "widths",
+                sequence=ensemble_instance.sequence,
+                measurements=arguments,
+            )
+            validate_capacity(plan, workers=1, count=realizs)
+            if prefix is not None:
+                indices = _tail(directory, prefix, plan, realizs)
+            request = WidthRequest(
+                ensemble=dict(ensemble),
+                indices=indices if indices is not None else range(1, realizs + 1),
+                realizs=realizs,
+                plan_id=plan.id,
+                prefix=prefix,
+                measurements=dict(
+                    fields=list(plan.fields),
+                    coordinate=plan.coordinate,
+                    contacts=plan.contacts.record,
+                    states=list(plan.states),
+                    channels=list(plan.channels),
+                    multipliers=list(plan.multipliers),
+                    totals=plan.totals,
+                ),
+            )
+            return cls(
+                manifest=request,
+                tasks=tasks,
+                directory=str(directory),
+                plot=plot,
+                plot_arguments=histogram,
+            )
         if simulation_name == "states":
             if compound is not None:
                 raise ValueError("States do not accept a compound input.")
@@ -682,7 +796,7 @@ class ScientificSpec:
             raise ValueError("The scientific specification is missing fields.")
         arguments = dict(value)
         manifest = validate_mapping(arguments["manifest"], label="Simulation manifest")
-        for request in (SpectralRequest, StateRequest):
+        for request in (SpectralRequest, StateRequest, WidthRequest):
             if set(manifest) == set(attrs.fields_dict(request)):
                 arguments["manifest"] = request(**manifest)
                 return cls(**arguments)

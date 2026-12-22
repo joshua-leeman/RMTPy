@@ -16,14 +16,6 @@ from rmtpy.naming import format_fixed_decimal
 from rmtpy.simulations import ResonanceStatisticsSimulation
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
-from rmtpy.simulations.partial_widths_statistics.partial_width_histogram import (
-    PartialWidthHistogram,
-    PartialWidthHistogramPlot,
-)
-from rmtpy.simulations.partial_widths_statistics.total_width_histogram import (
-    TotalWidthHistogram,
-    TotalWidthHistogramPlot,
-)
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
     ResonanceHistogramPlot,
 )
@@ -41,6 +33,7 @@ from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
 )
 from tests.scattering_support import build_scattering_simulation, mock_references
 from tests.support import PlotTestCase, build_simulation
+from tests.test_partial_widths_statistics import estimate, width_plan
 
 
 def delay_histogram() -> TimeDelayHistogram:
@@ -262,33 +255,31 @@ class PlotNotationTests(PlotTestCase):
                         self.assertIn(plot.simulation_statement(), plot.axes.title)
 
     def test_indexed_width_axes_are_dimensionless_with_decade_labels(self):
-        simulation = build_simulation("widths", max_degree=0)
-        for plot, symbol in (
-            (
-                PartialWidthHistogramPlot(
-                    data=PartialWidthHistogram.create(state_index=0, channel_index=1),
-                    context=simulation.manifest,
-                ),
-                r"\Gamma_{01}",
-            ),
-            (
-                TotalWidthHistogramPlot(
-                    data=TotalWidthHistogram.create(state_index=0),
-                    context=simulation.manifest,
-                ),
-                r"\Gamma_{0}",
-            ),
-        ):
-            plot.set_derived_attributes()
-            self.assertIn(f"${symbol}$ PDF: $S", plot.axes.title)
-            self.assertEqual(plot.axes.xlabel, rf"${symbol}/\overline{{{symbol}}}$")
-            self.assertEqual(
-                plot.axes.ylabel, rf"$\overline{{{symbol}}}\,\widehat{{f}}_{{{symbol}}}$"
+        with tempfile.TemporaryDirectory() as root:
+            run = api.save(
+                api.sample(width_plan(), indices=range(1, 19), workers=1), store=root
             )
-            self.assertIn("$10^{0}$", plot.axes.xtick_labels)
-            self.assertIn("$10^{0}$", plot.axes.ytick_labels)
-            self.assertIn("$10^{+1}$", plot.axes.ytick_labels)
-            self.assertNotIn(r"\log", plot.axes.xlabel + plot.axes.ylabel)
+            for channel, symbol in ((1, r"\Gamma_{0,1}"), ("total", r"\Gamma_{0}")):
+                view = estimate(
+                    run, state=0, channel=channel, edges=np.geomspace(0.005, 25.0, 61)
+                )
+                figure, axes = plt.subplots()
+                api.plot(view, predictions=(), axes=axes, quantity="log_density")
+                figure.canvas.draw()
+                self.assertIn(f"${symbol}$ PDF", axes.get_title())
+                self.assertEqual(axes.get_xlabel(), rf"${symbol}/\overline{{{symbol}}}$")
+                self.assertEqual(
+                    axes.get_ylabel(),
+                    rf"$\overline{{{symbol}}}\,\widehat{{f}}_{{{symbol}}}$",
+                )
+                for axis in (axes.xaxis, axes.yaxis):
+                    self.assertEqual(axis.get_scale(), "log")
+                    self.assertIn(
+                        "$10^{0}$", [t.get_text() for t in axis.get_ticklabels()]
+                    )
+                self.assertIn("$10^{+1}$", [t.get_text() for t in axes.get_yticklabels()])
+                self.assertNotIn(r"\log", axes.get_xlabel() + axes.get_ylabel())
+                plt.close(figure)
 
     def test_delay_mean_legends_scale_errors_and_use_result_couplings(self):
         simulation = build_simulation(

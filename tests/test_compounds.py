@@ -5,9 +5,9 @@ from typing import cast
 
 import numpy as np
 
+from rmtpy import contacts
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, Poisson
-from rmtpy.ensembles.many_body_ensemble import UnitaryMatrix
 from tests.support import build_compound
 
 
@@ -262,8 +262,7 @@ class CompoundTests(unittest.TestCase):
         compound = build_compound()
         eigenvectors = np.array([[1.0, 1j], [1j, 1.0]]) / np.sqrt(2)
         original = eigenvectors.copy()
-        rotated, adjoint = compound._rotate_coupling_matrix_by_eigvecs(
-            cast(UnitaryMatrix, eigenvectors)
-        )
+        rotated = contacts.project(eigenvectors, compound.contacts)
+        adjoint = (compound.contacts.matrix.conj().T @ original).T
         np.testing.assert_array_equal(eigenvectors, original)
         np.testing.assert_allclose(adjoint, rotated.conj())

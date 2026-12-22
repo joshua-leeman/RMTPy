@@ -47,14 +47,6 @@ class SYKCompoundEnsemble(FermionicCompoundEnsemble):
         metadata={"dir_name": "contacts"},
     )
 
-    @property
-    @override
-    def physical_contacts(self) -> dict:
-        return {
-            **super().physical_contacts,
-            "candidate_occupations": self.channel_occupation_masks.tolist(),
-        }
-
     @override
     def format_latex(self, *, coupling_sweep: bool = False) -> str:
         expression = super().format_latex(coupling_sweep=coupling_sweep)
@@ -77,9 +69,7 @@ class SYKCompoundEnsemble(FermionicCompoundEnsemble):
             and self.ensemble.dyson_index == 4
             and (
                 self.num_open_channels % 2
-                or not np.allclose(
-                    self.couplings[::2], self.couplings[1::2], rtol=1e-12, atol=0
-                )
+                or not np.array_equal(self.couplings[::2], self.couplings[1::2])
             )
         ):
             raise ValueError(

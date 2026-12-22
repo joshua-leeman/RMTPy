@@ -80,7 +80,7 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
     _ = parser.add_argument(
         "--simulation-args",
         default="{}",
-        help="For states supply fields, coordinate, initial and physical times, optionally tile and evolution.",
+        help="For states supply fields, coordinate, initial and physical times, optionally tile and evolution. For widths supply raw fields, contacts, states, channels, multipliers, totals and a histogram for plotting.",
     )
     request = parser.add_mutually_exclusive_group(required=True)
     _ = request.add_argument(
@@ -97,7 +97,7 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
     )
     _ = parser.add_argument(
         "--prefix",
-        help="Saved state run ID in --directory. Schedule only the next --realizs draws.",
+        help="Saved state or width run ID in --directory. Schedule only the next --realizs draws.",
     )
     _ = parser.add_argument("--directory", "-dir", default="outputs")
     _ = parser.add_argument("--job-name")

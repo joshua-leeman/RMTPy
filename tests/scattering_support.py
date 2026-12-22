@@ -4,8 +4,8 @@ from unittest.mock import patch
 
 import numpy as np
 
+from rmtpy import solves
 from rmtpy.compounds import CompoundEnsemble
-from rmtpy.compounds._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
 from rmtpy.compounds.base_compound import MatrixFloatFunction
 from rmtpy.ensembles import GOE
 from rmtpy.scattering import (
@@ -94,17 +94,15 @@ def fake_scattering_samples(simulation: ScatteringCorrelationsSimulation, sample
             ),
         ) as stream,
         patch.object(
-            ReactionMatrixWorkspace,
-            "evaluate",
+            solves,
+            "reactions",
             side_effect=(
                 sample
                 for sample in samples
                 for _ in simulation.results[simulation.coupling_multipliers[0]]
             ),
         ),
-        patch.object(
-            ScatteringWorkspace, "scattering", side_effect=lambda reaction, *_: reaction
-        ),
+        patch.object(solves, "amplitudes", side_effect=lambda reaction, **_: reaction),
     ):
         yield stream
 

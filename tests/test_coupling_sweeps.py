@@ -10,8 +10,8 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
+from rmtpy import solves
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
-from rmtpy.compounds._scattering import ScatteringWorkspace
 from rmtpy.ensembles import GOE, GUE, SYK, Poisson
 from rmtpy.ensembles.many_body_ensemble import ManyBodyEnsemble
 from rmtpy.simulations import (
@@ -314,15 +314,17 @@ class SweepTests(unittest.TestCase):
             c.reaction_matrix_pair_stream((1,), energies=np.array([0.0, 0.2]))
         )
         k_before, k2_before = k.copy(), k2.copy()
-        workspace = ScatteringWorkspace(k.shape, k.dtype, delay=True)
+        workspace = solves.ChannelWorkspace(k.shape, k.dtype)
         for factor in (0.01, 100, 1):
-            s = workspace.scattering(k, factor**2)
+            s = solves.amplitudes(k, workspace=workspace, multiplier=factor)
             np.testing.assert_allclose(
                 s @ s.swapaxes(-1, -2).conj(),
                 np.broadcast_to(np.eye(s.shape[-1]), s.shape),
                 atol=3e-11,
             )
-            workspace.delays(k, k2, factor**2)
+            np.linalg.eigvalsh(
+                solves.wigner_smith(k, k2, workspace=workspace, multiplier=factor)
+            )
         np.testing.assert_array_equal(k, k_before)
         np.testing.assert_array_equal(k2, k2_before)
 
@@ -346,10 +348,13 @@ class SweepTests(unittest.TestCase):
         )
         for factory in factories:
             base = factory()
-            k, k2, _ = next(
-                base.reaction_matrix_pair_stream((1,), energies=np.array([0.12]))
+            energies = np.array([0.12])
+            workspace = base.channel_workspace(energies)
+            reaction = next(
+                base.channel_stream(
+                    (1,), energies=energies, workspace=workspace, derivative=True
+                )
             )
-            workspace = ScatteringWorkspace(k.shape, k.dtype, delay=True)
             for factor in (0.01, 10, 100):
                 control = factory()
                 control = attrs.evolve(control, couplings=factor * control.couplings)
@@ -357,16 +362,23 @@ class SweepTests(unittest.TestCase):
                     control.time_delays_stream((1,), energies=np.array([0.12]))
                 )
                 np.testing.assert_allclose(
-                    workspace.delays(k, k2, factor**2), expected, atol=1e-10, rtol=2e-8
+                    np.linalg.eigvalsh(
+                        solves.wigner_smith(
+                            reaction, workspace=workspace, multiplier=factor
+                        )
+                    ),
+                    expected,
+                    atol=1e-10,
+                    rtol=2e-8,
                 )
 
     def test_one_workspace_and_fixed_accumulator_storage_as_realizations_grow(self):
-        original = ScatteringWorkspace.__init__
+        original = solves.ChannelWorkspace.__init__
         sizes = []
         for realizs in (2, 30):
             simulation = build("delay", realizs=realizs)
             with patch.object(
-                ScatteringWorkspace, "__init__", autospec=True, side_effect=original
+                solves.ChannelWorkspace, "__init__", autospec=True, side_effect=original
             ) as allocate:
                 simulation.execute()
             self.assertEqual(allocate.call_count, 1)

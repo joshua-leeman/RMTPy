@@ -1,3 +1,4 @@
+import json
 import math
 import shutil
 import sys
@@ -9,7 +10,7 @@ import numpy as np
 import psutil
 
 from .draws import Generation, Sequence, SYKGeneration, unsigned
-from .records import Plan
+from .records import Plan, WidthPlan
 
 
 def normal_scale(law: str, radius: float, dimension: int) -> float:
@@ -178,7 +179,7 @@ def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
     matrix = 16 * d * d
     work = (
         0
-        if plan.generation.law == "Poisson" and not t
+        if plan.generation.law == "Poisson" and plan.experiment == "spectra"
         else matrix * (10 if t else 3) + 128 * d
     )
     if isinstance(plan.generation, SYKGeneration):
@@ -190,6 +191,11 @@ def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
         if t
         else 128 * 128 * (count + d) + 128 * count * d
     )
+    if isinstance(plan, WidthPlan):
+        record_bytes = len(plan.contact_record.encode())
+        work += 8 * matrix + 96 * d * plan.contacts.channels + 4 * record_bytes
+        receipts += (workers + 1) * record_bytes
+        inference += 6 * count * plan.row_bytes
     process_bytes = workers * psutil.Process().memory_info().rss if workers > 1 else 0
     return dict(
         workers=process_bytes + active * (work + 128 * d * tile + 4 * plan.row_bytes),
@@ -224,7 +230,41 @@ def validate_plan(plan: Plan) -> None:
         or plan.evolution not in ("native", "mixed")
     ):
         raise ValueError("Require raw energies and a positive tile size")
-    if plan.experiment == "spectra":
+    if isinstance(plan, WidthPlan):
+        from .contacts import validate_multipliers
+
+        if (
+            plan.experiment != "widths"
+            or plan.fields != ("energies", "intensity")
+            or plan.initial is not None
+            or plan.times
+            or plan.evolution != "native"
+            or plan.tile != 128
+            or type(plan.totals) is not bool
+            or plan.contact_record != _contact_record(plan.contacts)
+        ):
+            raise ValueError("Invalid closed-state width request")
+        for selection, size in (
+            (plan.states, plan.dimension),
+            (plan.channels, plan.contacts.channels),
+        ):
+            if (
+                type(selection) is not tuple
+                or not selection
+                or any(type(i) is not int or not 0 <= i < size for i in selection)
+                or len(set(selection)) != len(selection)
+            ):
+                raise ValueError("Specify distinct physical indices in range")
+        if plan.totals and len(plan.channels) != plan.contacts.channels:
+            raise ValueError("Total widths require every channel")
+        if (
+            type(plan.multipliers) is not tuple
+            or not plan.multipliers
+            or any(type(m) is not float or not math.isfinite(m) for m in plan.multipliers)
+        ):
+            raise ValueError("Specify finite real amplitude multipliers")
+        validate_multipliers(plan.contacts, plan.multipliers)
+    elif plan.experiment == "spectra":
         if plan != Plan(plan.sequence):
             raise ValueError("Request only complete raw energies for spectra")
     elif plan.experiment == "states":
@@ -240,6 +280,12 @@ def validate_plan(plan: Plan) -> None:
             )
     else:
         raise ValueError("Expected spectra or states")
+
+
+def _contact_record(contacts):
+    return json.dumps(
+        contacts.record, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
 
 
 def plan(
@@ -262,6 +308,8 @@ def plan(
     required = {"fields", "coordinate"}
     optional = set()
     settings = {}
+    if experiment == "widths":
+        required.update(("states", "channels", "totals", "contacts", "multipliers"))
     if experiment == "states":
         required.update(("initial", "times"))
         optional.update(("tile", "evolution"))
@@ -277,7 +325,29 @@ def plan(
             tile=measurements.get("tile", 128),
             evolution=measurements.get("evolution", "native"),
         )
-    spec = Plan(
+    if experiment == "widths":
+        from .contacts import prepare
+
+        contacts = prepare(measurements["contacts"], ensemble=generation)
+        multipliers = tuple(measurements["multipliers"])
+        if any(
+            isinstance(m, bool)
+            or not isinstance(m, (int, float, np.integer, np.floating))
+            or float(m) != m
+            for m in multipliers
+        ):
+            raise ValueError(
+                "Expected real amplitude multipliers representable in binary64"
+            )
+        settings = dict(
+            contact_record=_contact_record(contacts),
+            states=tuple(measurements["states"]),
+            channels=tuple(measurements["channels"]),
+            multipliers=tuple(map(float, multipliers)),
+            totals=measurements["totals"],
+        )
+    plan_type = WidthPlan if experiment == "widths" else Plan
+    spec = plan_type(
         sequence=replace(sequence, generation=generation),
         experiment=experiment,
         fields=tuple(measurements["fields"]),

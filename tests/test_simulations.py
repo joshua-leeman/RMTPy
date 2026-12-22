@@ -6,11 +6,11 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
+from rmtpy import api
 from rmtpy.simulations import (
     TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.enums import ExecutionState
-from rmtpy.simulations.partial_widths_statistics import PartialWidthsStatisticsSimulation
 from rmtpy.simulations.resonance_statistics import ResonanceStatisticsSimulation
 from rmtpy.simulations.time_delay_statistics import TimeDelayStatisticsSimulation
 from tests.scattering_support import mock_references
@@ -46,6 +46,17 @@ class SimulationWorkflowTests(unittest.TestCase):
             for experiment, measurements in (
                 ("spectra", dict(fields=("energies",))),
                 (
+                    "widths",
+                    dict(
+                        fields=("energies", "intensity"),
+                        contacts=np.eye(8, 2),
+                        states=(0, 1),
+                        channels=(0, 1),
+                        multipliers=(1.0,),
+                        totals=True,
+                    ),
+                ),
+                (
                     "states",
                     dict(fields=("energies", "populations"), initial=1, times=(0.0, 1.0)),
                 ),
@@ -62,6 +73,7 @@ class SimulationWorkflowTests(unittest.TestCase):
                 self.assertTrue(sample.valid.all())
                 draws.append([row.fingerprint for row in sample.rows])
             self.assertEqual(draws[0], draws[1])
+            self.assertEqual(draws[0], draws[2])
             self.assertEqual(len(set(draws[0])), 3)
         for family in FAMILIES:
             for source in ("GOE", "SYK"):
@@ -160,15 +172,40 @@ class SimulationWorkflowTests(unittest.TestCase):
 
     def test_selection_and_energy_validation_preserve_input_ownership(self) -> None:
         compound = build_compound()
-        for indices in ((), ((0, 0), (0, 0)), ((0, 0, 0),), ((2,),), ((0, 2),)):
-            with self.subTest(width_indices=indices), self.assertRaises(ValueError):
-                _ = PartialWidthsStatisticsSimulation(
-                    compound=compound, width_indices=indices, realizs=1
-                )
-        selected = PartialWidthsStatisticsSimulation(
-            compound=compound, width_indices=([1], [0, 0]), realizs=1
-        )
-        self.assertEqual(selected.width_indices, ((1,), (0, 0)))
+
+        def select(states, channels):
+            return api.plan(
+                compound.ensemble,
+                "widths",
+                sequence=compound.ensemble.sequence,
+                measurements=dict(
+                    fields=("energies", "intensity"),
+                    coordinate="raw",
+                    contacts=compound,
+                    states=states,
+                    channels=channels,
+                    multipliers=(1.0,),
+                    totals=False,
+                ),
+            )
+
+        for states, channels in (
+            ((), (0,)),
+            ((0, 0), (0,)),
+            ((0,), (0, 0)),
+            ((2,), (0,)),
+            ((0,), (2,)),
+        ):
+            with (
+                self.subTest(states=states, channels=channels),
+                self.assertRaises(ValueError),
+            ):
+                select(states, channels)
+        states = [1, 0]
+        selected = select(states, [0])
+        states.clear()
+        self.assertEqual(selected.states, (1, 0))
+        self.assertEqual(selected.channels, (0,))
         for indices in ((), (0, 0), (-1,), (2,)):
             with self.subTest(channel_indices=indices), self.assertRaises(ValueError):
                 _ = TransmissionCoefficientsSimulation(

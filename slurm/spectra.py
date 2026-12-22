@@ -40,6 +40,9 @@ def _layout(plan: Plan, count: int) -> dict:
             leakage=("draw", "time"),
         )
     sizes = dict(draw=count, level=d, basis=d, time=t)
+    if plan.experiment == "widths":
+        axes["intensity"] = ("draw", "strength", "state", "channel")
+        sizes.update(zip(axes["intensity"][1:], plan.intensity_shape, strict=True))
     return {
         name: dict(
             axes=labels,
@@ -178,7 +181,12 @@ def _plot(run, identifier, quantity):
 
 
 def _save_estimate(run, spec: ScientificSpec) -> None:
-    if run.plan.experiment == "states":
+    if run.plan.experiment == "widths":
+        if not spec.plot_arguments:
+            return
+        statistic = {"kind": "widths", **spec.plot_arguments}
+        quantity = None
+    elif run.plan.experiment == "states":
         if not spec.plot:
             return
         statistic = {"kind": "populations"}
@@ -235,7 +243,7 @@ def merge(
     private = Path(tempfile.mkdtemp(prefix=f".{workspace.name}.", dir=workspace.parent))
     offline = workspace.rename(private / "offline")
     try:
-        if plan.experiment == "states":
+        if plan.experiment in ("states", "widths"):
             _verify_publication(run, sample)
         reopened = api.load(run.id, store=spec.directory)
         if _contributions(reopened) != _contributions(sample):

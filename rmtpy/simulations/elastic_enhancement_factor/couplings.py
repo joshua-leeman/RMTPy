@@ -1,12 +1,8 @@
-import math
 import operator
 from collections.abc import Iterable
 
-import attrs
 import numpy as np
 
-from ...compounds import CompoundEnsemble
-from ...conversion import SourceDict
 from ...scattering import RealSeries
 from ..coupling_sweep import normalize_coupling_multipliers
 
@@ -68,20 +64,3 @@ def theory_coupling_grid(
     boundary = 10.0 ** (-baseline_alpha / 2)
     boundary_points = [boundary] if grid[0] <= boundary <= grid[-1] else []
     return to_coupling_multipliers(np.unique(np.r_[grid, sampled, boundary_points]))
-
-
-def normalize_compound_profile(source: SourceDict | CompoundEnsemble) -> CompoundEnsemble:
-    compound = CompoundEnsemble.create(source)
-    maximum = float(np.max(compound.couplings, initial=0.0))
-    if maximum == 0:
-        raise ValueError("An all-zero coupling profile cannot be mean-normalized.")
-    shape = compound.couplings / maximum
-    target = math.sqrt(compound.ensemble.spectral_radius)
-    target_maximum = target / float(np.mean(shape))
-    if math.isclose(maximum, target_maximum, rel_tol=8 * np.finfo(float).eps):
-        couplings = compound.couplings.copy()
-    else:
-        couplings = shape * target_maximum
-    normalized = attrs.evolve(compound, couplings=couplings)
-    normalized.couplings.flags.writeable = False
-    return normalized

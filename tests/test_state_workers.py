@@ -51,6 +51,8 @@ def observe_process():
     workspace = Path(os.environ["WORKSPACE"])
     rank = os.environ.get("SLURM_PROCID", "")
     events = []
+    from rmtpy import solves
+
     draw, solve = sampling.draw, states.eigensystem
 
     def observe_draw(*args, **kwargs):
@@ -61,7 +63,8 @@ def observe_process():
         events.append(["solve", kwargs["vectors"]])
         return solve(*args, **kwargs)
 
-    sampling.draw, states.eigensystem = observe_draw, observe_solve
+    sampling.draw = observe_draw
+    states.eigensystem = solves.eigensystem = observe_solve
     if os.environ["SLURM_JOB_ID"] == "generated39":
         tiles = states._population_tiles
 
@@ -158,7 +161,7 @@ def generated(root, label, spec):
         "-m",
         "slurm",
         "--simulation",
-        "states",
+        manifest.plan().experiment,
         "--ensemble",
         json.dumps(manifest.ensemble),
         "--simulation-args",
