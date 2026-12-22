@@ -10,6 +10,25 @@ from .records import Estimate, Prediction, StateResult, validate_result
 QUANTITIES = ("ordinary", "connected")
 
 
+def _mark_unavailable(axes, times, missing):
+    affected = {}
+    for statuses in missing:
+        for reason in np.unique(statuses):
+            if reason not in ("ok", "diagnostic_only"):
+                affected.setdefault(reason, np.zeros(len(times), dtype=bool))
+                affected[reason] |= statuses == reason
+    for i, (reason, mask) in enumerate(affected.items()):
+        axes.plot(
+            times[mask],
+            np.full_like(times[mask], 0.045),
+            "v",
+            transform=axes.get_xaxis_transform(),
+            color=("firebrick", "darkviolet", "saddlebrown", "teal")[i % 4],
+            scaley=False,
+            label=reason.replace("_", " "),
+        )
+
+
 def plot(
     estimate: Estimate | StateResult,
     *,
@@ -41,25 +60,28 @@ def plot(
             raise ValueError("Power comparisons require the same run, draws and times")
 
     artists = []
+    missing = []
     for quantity in QUANTITIES:
         values = getattr(estimate, quantity)
         errors = getattr(estimate, quantity + "_se")
         available = np.isfinite(values)
         label = quantity.capitalize()
-        if estimate.status(quantity) != "ok":
-            label += " (unavailable)"
-        elif estimate.se_status(quantity) != "ok":
+        if not available.all():
+            label += f" ({int((~available).sum())} unavailable)"
+        if available.any() and not np.isfinite(errors[available]).all():
             label += " (SE unavailable)"
-        else:
+        elif available.any():
             label += " ± SE"
         points = axes.errorbar(
             estimate.times[available],
             values[available],
-            yerr=errors[available] if estimate.se_status(quantity) == "ok" else None,
+            yerr=errors[available] if np.isfinite(errors[available]).any() else None,
             fmt="o",
             label=label,
         )
         artists.append(points)
+        if not available.all():
+            missing.append(estimate.point_status(quantity))
 
     order = slice(None)
     if predictions and np.any(estimate.times[1:] < estimate.times[:-1]):
@@ -67,32 +89,40 @@ def plot(
     for curve in predictions:
         model = (
             "Band-center bulk approximation"
-            if curve.method == "bulk-v3"
+            if curve.method == "bulk-v3a"
             else curve.method
         )
         for i, quantity in enumerate(QUANTITIES):
             values = getattr(curve, quantity).copy()
             if quantity == "ordinary":
                 values[curve.details.get("outside_unit_interval", [])] = np.nan
-            missing = np.count_nonzero(~np.isfinite(values))
+            count = np.count_nonzero(~np.isfinite(values))
             (line,) = axes.plot(
                 curve.times[order],
                 values[order],
                 color=artists[i].lines[0].get_color(),
                 label=f"{model} ({quantity})"
-                + (f" · {missing} unavailable" if missing else ""),
+                + (f" · {count} unavailable" if count else ""),
             )
             artists.append(line)
+            if count:
+                missing.append(curve.point_status(quantity))
     if "single" in estimate.extra:
         position = estimate.details["single"]
+        single = estimate.extra["single"]
+        count = np.count_nonzero(~np.isfinite(single))
         (points,) = axes.plot(
             estimate.times,
-            estimate.extra["single"],
+            single,
             ".",
-            label=f"Ordinary · row {position}",
+            label=f"Ordinary · row {position}"
+            + (f" · {count} unavailable" if count else ""),
         )
         artists.append(points)
+        if count:
+            missing.append(estimate.point_status("single"))
 
+    _mark_unavailable(axes, estimate.times, missing)
     label = "Physical time" if estimate.coordinate == "raw" else "Conjugate time"
     axes.set_xlabel(f"{label} [{estimate.time_unit}]")
     axes.set_ylabel(f"Spectral power [{estimate.unit}]")
@@ -114,9 +144,9 @@ def export(
     if type(result) not in (Estimate, Prediction, StateResult):
         raise TypeError("Expected a power estimate or prediction")
     if selection != "values_and_errors" and not (
-        selection == "all_series" and type(result) is Estimate
+        selection == "all_series" and isinstance(result, Estimate | Prediction)
     ):
-        raise ValueError("Select values_and_errors or all_series for a power estimate")
+        raise ValueError("Select values_and_errors or all_series for a power result")
     validate_result(result)
     generation = result.generation
     metadata = dict(
@@ -157,6 +187,7 @@ def export(
         "time",
         "basis",
         "quantity",
+        "role",
         "value",
         "status",
         "spread",
@@ -166,62 +197,44 @@ def export(
     with Path(destination).open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns)
         writer.writeheader()
-        if isinstance(result, StateResult):
-            names = sorted(k for k in result.values if not k.endswith(("_se", "_spread")))
-        elif selection == "all_series":
-            names = (*QUANTITIES, "plugin") + (
-                ("single",) if "single" in result.extra else ()
-            )
-        else:
-            names = QUANTITIES
         payload = result.payload
+        names = QUANTITIES
+        if isinstance(result, StateResult) or selection == "all_series":
+            names = sorted(
+                name
+                for name in payload
+                if name != "times" and not name.endswith(("_se", "_spread"))
+            )
         for name in names:
             values = payload[name]
             errors = payload.get(name + "_se")
             spread = payload.get(name + "_spread")
+            diagnostic = name in result.details.get("diagnostics", ())
+            statuses = result.point_status(name)
+            se_statuses = (
+                result.point_status(name + "_se") if errors is not None else None
+            )
             for index in np.ndindex(values.shape):
                 value = values[index]
                 i = index[-1]
-                status = "ok"
+                status = statuses[index]
                 error = None if errors is None else errors[index]
-                se_status = "not_applicable" if errors is None else "ok"
-                if isinstance(result, StateResult):
-                    if np.isinf(value):
-                        status = "divergent"
-                    if np.isnan(value):
-                        status = "unavailable"
-                        if name.startswith("kl") and i in result.details.get(
-                            "unresolved_kl", []
-                        ):
-                            status = "unresolved_leakage"
-                    if error is not None and not np.isfinite(error):
-                        se_status = "unavailable"
-                elif name in ("single", "plugin"):
-                    if not np.isfinite(value):
-                        status = "unavailable"
-                else:
-                    status = result.status(name)
-                    se_status = result.se_status(name)
-                    if status == "ok" and not np.isfinite(value):
-                        status = "unsupported"
-                    if name == "ordinary" and i in result.details.get(
-                        "outside_unit_interval", []
-                    ):
-                        status = "outside_unit_interval"
-                    if se_status == "ok" and not np.isfinite(error):
-                        se_status = "unavailable"
+                se_status = (
+                    "not_applicable" if se_statuses is None else se_statuses[index]
+                )
                 writer.writerow(
                     dict(
                         **metadata,
                         time=result.times[i],
                         basis=index[0] if values.ndim == 2 else None,
                         quantity=name,
+                        role="diagnostic" if diagnostic else "physical",
                         value=value if not np.isnan(value) else None,
                         status=status,
                         spread=spread[index]
                         if spread is not None and np.isfinite(spread[index])
                         else None,
-                        se=error if se_status == "ok" else None,
+                        se=error if se_status in ("ok", "diagnostic_only") else None,
                         se_status=se_status,
                     )
                 )
@@ -261,18 +274,22 @@ def _plot_states(estimate, predictions, axes, quantity):
     if not series:
         raise ValueError(f"Quantity {quantity} unavailable for this selection")
     artists = []
+    missing = []
     for result, key, label in series:
         y = result.values[key]
         se = result.values.get(key + "_se", np.full_like(y, np.nan))
+        statuses = np.atleast_2d(result.point_status(key))
+        if key.removesuffix("_se") in result.details.get("diagnostics", ()):
+            label += " (raw diagnostic)"
         for j, (levels, errors) in enumerate(
             zip(np.atleast_2d(y), np.atleast_2d(se), strict=True)
         ):
-            keep = np.isfinite(levels)
+            keep = np.isfinite(levels) & (statuses[j] != "outside_unit_interval")
             visible = errors[keep]
             title = label + (f" [{j}]" if y.ndim == 2 else "")
             if not keep.all():
                 title += f" ({int((~keep).sum())} unavailable)"
-            if not np.isfinite(visible).all():
+            if key + "_se" in result.values and not np.isfinite(visible).all():
                 title += " (SE incomplete)"
             artists.append(
                 axes.errorbar(
@@ -283,6 +300,9 @@ def _plot_states(estimate, predictions, axes, quantity):
                     label=title,
                 )
             )
+            if not keep.all():
+                missing.append(statuses[j])
+    _mark_unavailable(axes, estimate.times, missing)
     if axes.get_autoscaley_on() and quantity in (
         "hs",
         "kl",
@@ -296,7 +316,8 @@ def _plot_states(estimate, predictions, axes, quantity):
 
         _set_tick_aligned_ylim(axes, nonnegative=True)
     axes.set_xlabel("Physical time [1/E]")
-    axes.set_ylabel(quantity.replace("_", " ").capitalize() + " [1]")
+    name = quantity.replace("_", " ").capitalize().replace("Kl", "KL").replace("Hs", "HS")
+    axes.set_ylabel(name + " [1]")
     axes.legend(
         title=f"Seed {estimate.details['initial']} · draws {estimate.retained}/{estimate.attempted}"
     )

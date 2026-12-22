@@ -84,6 +84,22 @@ def readonly(values: np.ndarray) -> np.ndarray:
     return np.frombuffer(values.tobytes(), dtype=values.dtype).reshape(values.shape)
 
 
+def withhold(details, series, names, mask, reason):
+    times = np.flatnonzero(mask).tolist()
+    if not times:
+        return
+    for quantity in names:
+        for name in (quantity, quantity + "_se", quantity + "_spread"):
+            if name not in series:
+                continue
+            reasons = details.setdefault("withheld", {}).setdefault(name, {})
+            previous = reasons.get(reason)
+            reasons[reason] = (
+                times if not previous else sorted(set(previous).union(times))
+            )
+            series[name][..., mask] = np.nan
+
+
 @dataclass(frozen=True)
 class Plan:
     sequence: Sequence
@@ -112,7 +128,9 @@ class Plan:
     def measurement_id(self) -> str:
         return digest(
             {
-                "method": "indexed-eigensystem-v3",
+                "method": "indexed-eigensystem-v3a"
+                if self.experiment == "states"
+                else "indexed-eigensystem-v3",
                 "initial": self.initial,
                 "physical_times": self.times,
                 "evolution": self.evolution,
@@ -258,6 +276,43 @@ class Result:
     def excluded(self):
         return int(self.details.get("excluded_count", 0))
 
+    def point_status(self, name: str) -> np.ndarray:
+        values = self.payload[name]
+        status = np.full(values.shape, "ok", dtype=object)
+        status[np.isnan(values)] = self._missing_reason(name)
+        status[np.isinf(values)] = "divergent"
+        if name == "ordinary":
+            status[self.details.get("outside_unit_interval", [])] = (
+                "outside_unit_interval"
+            )
+        if name.removesuffix("_se") in ("power", "deficit"):
+            for key in ("power", "deficit"):
+                base = self.payload.get(key)
+                if base is not None:
+                    status[(base < 0) | (base > 1)] = "outside_unit_interval"
+        invalid = self.details.get("invalid_prediction", [])
+        if invalid:
+            columns = np.zeros(len(self.times), dtype=bool)
+            columns[invalid] = True
+            status[columns & np.isnan(values)] = "unsupported"
+        if name.startswith("kl") and not name.endswith("_se"):
+            for i in self.details.get("unresolved_kl", []):
+                if np.isnan(values[i]):
+                    status[i] = "unresolved_leakage"
+        withheld = self.details.get("withheld", {})
+        if name.removesuffix("_se") in self.details.get("diagnostics", ()):
+            uncertain = np.zeros(len(self.times), dtype=bool)
+            for reasons in withheld.values():
+                for positions in reasons.values():
+                    uncertain[positions] = True
+            status[uncertain & np.isfinite(values)] = "diagnostic_only"
+        for reason in sorted(withheld.get(name, {}), reverse=True):
+            status[..., withheld[name][reason]] = reason
+        return status
+
+    def _missing_reason(self, name: str) -> str:
+        return "unavailable"
+
     def __post_init__(self):
         object.__setattr__(self, "times", readonly(self.times))
         if self.calculation_digest is None:
@@ -321,6 +376,14 @@ class PowerResult(Result):
     def payload(self):
         return {name: getattr(self, name) for name in self.arrays} | self.extra
 
+    def status(self, quantity: str) -> str:
+        statuses = self.point_status(quantity)
+        return statuses[0] if np.all(statuses == statuses[0]) else "mixed"
+
+    def se_status(self, quantity: str) -> str:
+        name = quantity + "_se"
+        return self.status(name) if name in self.payload else "not_applicable"
+
 
 @dataclass(frozen=True, eq=False, kw_only=True)
 class Estimate(PowerResult):
@@ -328,28 +391,17 @@ class Estimate(PowerResult):
     ordinary_se: np.ndarray
     connected_se: np.ndarray
     plugin: np.ndarray
-    method = "power-v3"
+    method = "power-v3a"
     uncertainty = "delete_draw"
     arrays = ("times", "ordinary", "connected", "ordinary_se", "connected_se", "plugin")
 
-    def status(self, quantity: str) -> str:
-        minimum, reason = {
-            "ordinary": (1, "need_1_draw"),
-            "connected": (2, "need_2_draws"),
-        }[quantity]
+    def _missing_reason(self, name):
+        if name.removesuffix("_se") not in ("ordinary", "connected", "deficit"):
+            return "unavailable"
+        minimum = (2 if name.startswith("connected") else 1) + name.endswith("_se")
         if self.retained < minimum:
-            return reason
-        return "ok" if np.isfinite(getattr(self, quantity)).any() else "zero_denominator"
-
-    def se_status(self, quantity: str) -> str:
-        minimum = {"ordinary": 2, "connected": 3}[quantity]
-        if self.retained < minimum:
-            return f"need_{minimum}_draws"
-        return (
-            "ok"
-            if np.isfinite(getattr(self, quantity + "_se")).any()
-            else "unsupported_deletion"
-        )
+            return "need_1_draw" if minimum == 1 else f"need_{minimum}_draws"
+        return "unsupported_deletion" if name.endswith("_se") else "zero_denominator"
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -358,16 +410,30 @@ class Prediction(PowerResult):
 
     @property
     def method(self):
-        return self.details.get("model", "paired_uniform-v3")
+        return self.details.get("model", "paired_uniform-v3a")
 
     uncertainty = None
     arrays = ("times", "ordinary", "connected")
 
-    def status(self, quantity: str) -> str:
-        return "ok" if np.isfinite(getattr(self, quantity)).any() else "unsupported"
+    def _missing_reason(self, name):
+        return "unsupported"
 
-    def se_status(self, quantity: str) -> str:
-        return "not_applicable"
+
+def _validate_state_values(name, values):
+    bounded = name in (
+        "populations",
+        "prediction",
+        "survival",
+        "predicted_survival",
+        "purity",
+    )
+    if bounded and ((values < 0).any() or (values > 1).any()):
+        raise ValueError(f"Invalid probability or purity in {name}")
+    nonnegative = name in ("entropy", "distance") or (
+        name.startswith(("kl", "hs")) and not name.endswith("_difference")
+    )
+    if nonnegative and (values < 0).any():
+        raise ValueError(f"Negative physical value in {name}")
 
 
 def validate_result(result: Result) -> None:
@@ -402,7 +468,21 @@ def validate_result(result: Result) -> None:
             raise ValueError("Expected physical population series")
     elif set(result.extra).intersection(result.arrays) or result.reference_ids:
         raise ValueError("Incompatible spectrum supplement")
-    for name, values in result.payload.items():
+    payload = result.payload
+    for name, reasons in result.details.get("withheld", {}).items():
+        if name not in payload or name == "times":
+            raise ValueError(f"Unknown withheld series {name}")
+        for reason, positions in reasons.items():
+            if (
+                not re.fullmatch("[a-z][a-z0-9_]*", reason)
+                or reason == "ok"
+                or not positions
+                or min(positions) < 0
+                or max(positions) >= result.times.size
+                or not np.isnan(payload[name][..., positions]).all()
+            ):
+                raise ValueError(f"Inconsistent reason for withholding {name}")
+    for name, values in payload.items():
         if (
             not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]*", name)
             or values.dtype != np.float64
@@ -411,8 +491,18 @@ def validate_result(result: Result) -> None:
             raise ValueError(f"Invalid {name} representation")
         if name == "times":
             continue
-        if name.endswith(("_se", "_spread")) and (values < 0).any():
-            raise ValueError(f"Negative uncertainty in {name}")
+        if name.endswith(("_se", "_spread")):
+            quantity = name.rsplit("_", 1)[0]
+            if (
+                quantity not in payload
+                or payload[quantity].shape != values.shape
+                or np.isinf(values).any()
+                or (values < 0).any()
+                or np.isfinite(values[~np.isfinite(payload[quantity])]).any()
+            ):
+                raise ValueError(f"Invalid uncertainty in {name}")
+        elif isinstance(result, StateResult):
+            _validate_state_values(name, values)
         if isinstance(result, PowerResult):
             if np.isinf(values).any() or (values < 0).any():
                 raise ValueError(f"Invalid {name} values")

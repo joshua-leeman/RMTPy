@@ -1,13 +1,35 @@
+from sys import float_info
+
 import numpy as np
 from scipy.special import kl_div, xlogy
 
 
-def _relative_entropy(p, q):
+def _complement(p, index):
+    return p[:index].sum(axis=0) + p[index + 1 :].sum(axis=0)
+
+
+def _difference(p, q):
+    delta = p - q
+    dominant = (p > 0.5) & (q > 0.5)
+    other = np.where(dominant, 0, delta).sum(axis=0)
+    return np.where(dominant, -other, delta)
+
+
+def _cross_entropy(p, q):
+    terms = -xlogy(p, q)
+    dominant = q > 0.5
+    tail = np.where(dominant, 0, q).sum(axis=0)
+    log_dominant = np.log1p(-tail, where=dominant.any(axis=0), out=np.zeros_like(tail))
+    np.multiply(-p, log_dominant, where=dominant, out=terms)
+    return terms.sum(axis=0)
+
+
+def _relative_entropy(p, q, delta):
     terms = kl_div(p, q)
-    close = (q > 0) & (abs(p - q) < 1e-3 * q)
-    z = (p[close] - q[close]) / q[close]
+    close = (q > 0) & (abs(delta) < 1e-3 * q)
+    z = delta[close] / q[close]
     terms[close] = q[close] * z**2 * (1 / 2 + z * (-1 / 6 + z * (1 / 12 - z / 20)))
-    return terms.sum(axis=0) + (p.sum(axis=0) - q.sum(axis=0))
+    return terms.sum(axis=0)
 
 
 def _ratio(numerator, denominator):
@@ -18,25 +40,25 @@ def _ratio(numerator, denominator):
 
 def _baselines(p):
     return {
-        "hs_baseline": 1 - np.sum(p**2, axis=0),
-        "kl_baseline": -xlogy(p, p).sum(axis=0),
+        "hs_baseline": 2 * np.sum(p[1:] * np.cumsum(p[:-1], axis=0), axis=0),
+        "kl_baseline": _cross_entropy(p, p),
     }
 
 
 def _losses(p, q, baseline, *, partner=None):
-    hs = 1 + np.sum(q**2, axis=0) - 2 * np.sum(p * q, axis=0)
-    kl = -xlogy(p, q).sum(axis=0)
-    excess = _relative_entropy(p, q)
-    scores = {}
+    delta = _difference(p, q)
+    squared = np.sum(delta**2, axis=0)
+    hs = baseline["hs_baseline"] + squared
+    kl = _cross_entropy(p, q)
+    excess = _relative_entropy(p, q, delta)
     if partner is not None:
-        scores["raw_kl"] = kl.copy()
         leakage = (p[partner] > 0) & (q[partner] == 0)
         kl[leakage] = np.nan
         excess[leakage] = np.nan
-    return scores | {
-        "distance": np.sum(abs(p - q), axis=0) / 2,
+    return {
+        "distance": np.sum(abs(delta), axis=0) / 2,
         "hs": hs,
-        "hs_excess": np.sum((p - q) ** 2, axis=0),
+        "hs_excess": squared,
         "hs_ratio": _ratio(hs, baseline["hs_baseline"]),
         "kl": kl,
         "kl_excess": excess,
@@ -70,19 +92,24 @@ def score(populations, *, prediction):
 
 def _observables(p, initial, partner):
     baseline = _baselines(p)
-    redistribution = p - (1 - p[initial]) / (len(p) - 1)
+    escaped = _complement(p, initial)
+    redistribution = p - escaped / (len(p) - 1)
     redistribution[initial] = 0
     values = baseline | {
         "populations": p,
         "survival": p[initial],
         "redistribution": redistribution,
-        "purity": np.sum(p**2, axis=0),
+        "purity": np.where(
+            baseline["hs_baseline"] < 0.5,
+            1 - baseline["hs_baseline"],
+            np.sum(p**2, axis=0),
+        ),
         "entropy": baseline["kl_baseline"],
     }
     if partner is not None:
         values["leakage"] = p[partner]
         if len(p) > 2:
-            allowed = p - (1 - p[initial]) / (len(p) - 2)
+            allowed = p - escaped / (len(p) - 2)
             allowed[[initial, partner]] = 0
             values["allowed_redistribution"] = allowed
     return values
@@ -121,6 +148,62 @@ def _strata(state_ids, reference_ids):
             )
 
 
+def _frame_slope(point, initial):
+    deficit = point["deficit"]
+    nonseed = point["prediction"].copy()
+    nonseed[initial] = 0
+    slope = np.divide(-nonseed, deficit, out=np.zeros_like(nonseed), where=deficit > 0)
+    slope[initial] = -slope.sum(axis=0)
+    return slope
+
+
+def _deletion_changes(deleted, point, initial, slope):
+    p = deleted["populations"].copy()
+    p[initial] = np.where(
+        point["survival"] > 0.5,
+        _complement(point["populations"], initial) - _complement(p, initial),
+        p[initial] - point["survival"],
+    )
+    deleted["populations"] = p
+    deleted["survival"] = p[initial]
+    deleted["purity"] = np.where(
+        point["purity"] > 0.5, -deleted["hs_baseline"], deleted["purity"]
+    )
+    if "power" in deleted:
+        change = np.where(
+            point["power"] > 0.5,
+            point["deficit"] - deleted["deficit"],
+            deleted["power"] - point["power"],
+        )
+        deleted["power"] = change
+        deleted["deficit"] = -change
+        if slope is not None:
+            valid = np.isfinite(deleted["prediction"])
+            deleted["prediction"] = np.where(valid, slope * change, np.nan)
+            deleted["predicted_survival"] = deleted["prediction"][initial]
+            deleted["contrast"] = p[initial] - deleted["predicted_survival"]
+        else:
+            deleted["contrast"] = p[initial]
+        for metric in ("hs", "kl"):
+            deleted[metric + "_ratio"] = _ratio(
+                deleted[metric + "_excess"], deleted[metric + "_baseline"]
+            )
+
+
+def _trace_unresolved(rows, epsilon):
+    total = rows.sum(axis=1)
+    peak = rows.max(axis=1)
+    rounding = 8 * rows.shape[1] * np.finfo(float).eps
+    budget = rounding + np.sqrt(epsilon) * (total - peak)
+    return ((peak > 1) | (abs(total - 1) > budget)).any(axis=0)
+
+
+def resolved_power(average):
+    power, deficit = average
+    coherent = deficit < 0.5
+    return np.where(coherent, 1 - deficit, power), np.where(coherent, deficit, 1 - power)
+
+
 def joint_statistics(
     rows,
     *,
@@ -132,19 +215,28 @@ def joint_statistics(
     fixed=None,
     predict=None,
     compare=None,
+    epsilon=float_info.epsilon,
 ):
+    trace = _trace_unresolved(rows, epsilon)
     p = rows.mean(axis=0)
-    power = powers.mean(axis=0) if powers is not None else fixed
+    calibration = powers.mean(axis=0) if powers is not None else fixed
 
-    def calculate(sample, calibration):
+    def calculate(raw, spectral, *, deleting=False):
+        sample = np.where(trace, np.nan, raw)
         result = _observables(sample, initial, partner)
+        if partner is not None:
+            result["leakage"] = raw[partner]
         if predict is not None:
-            q = predict(calibration)
+            power, deficit = resolved_power(spectral) if powers is not None else spectral
+            q = predict(power, deficit)
+            if partner is not None:
+                result["raw_kl"] = _cross_entropy(raw, q)
             result.update(
-                power=calibration,
+                power=power,
+                deficit=deficit,
                 prediction=q,
                 predicted_survival=q[initial],
-                contrast=sample[initial] - q[initial],
+                contrast=_difference(sample, q)[initial],
             )
             result.update(_losses(sample, q, result, partner=partner))
             if compare is not None:
@@ -152,13 +244,19 @@ def joint_statistics(
                 for quantity in ("hs", "kl"):
                     a, b = result[quantity], other[quantity]
                     with np.errstate(invalid="ignore"):
-                        result[quantity + "_difference"] = a - b
-                        result[quantity + "_comparison_ratio"] = _ratio(a, b)
+                        difference = (
+                            result[quantity + "_excess"] - other[quantity + "_excess"]
+                        )
+                        result[quantity + "_difference"] = difference
+                        result[quantity + "_comparison_ratio"] = _ratio(
+                            difference if deleting else a, b
+                        )
         return result
 
-    values = calculate(p, power)
-    state_only = set(_observables(p, initial, partner))
-    reference_only = {"power", "prediction", "predicted_survival"}
+    values = calculate(p, calibration)
+    slope = _frame_slope(values, initial) if powers is not None else None
+    state_only = set(_observables(np.where(trace, np.nan, p), initial, partner))
+    reference_only = {"power", "deficit", "prediction", "predicted_survival"}
     variance = {key: np.zeros_like(value) for key, value in values.items()}
     for states, refs in _strata(state_ids, reference_ids):
         count = max(len(states), len(refs))
@@ -181,8 +279,10 @@ def joint_statistics(
         with np.errstate(invalid="ignore"):
             for i, (ps, Fs) in enumerate(omissions, 1):
                 sample = p if ps is None else ps
-                calibration = power if Fs is None else Fs
-                deleted = calculate(sample, calibration)
+                deleted = calculate(
+                    sample, calibration if Fs is None else Fs, deleting=True
+                )
+                _deletion_changes(deleted, values, initial, slope)
                 for key in affected:
                     value = deleted[key]
                     if i == 1:
@@ -206,12 +306,25 @@ def joint_statistics(
                 values[name + "_scaled_excess" + suffix] = (
                     values[name + "_excess" + suffix] * factor
                 )
+    population_variates = np.where(trace, np.nan, rows)
+    population_variates[:, initial] = np.where(
+        p[initial] > 0.5,
+        -_complement(population_variates.swapaxes(0, 1), initial),
+        population_variates[:, initial],
+    )
     values["populations_spread"] = (
-        rows.std(axis=0, ddof=1) if len(rows) > 1 else np.full_like(p, np.nan)
+        population_variates.std(axis=0, ddof=1)
+        if len(rows) > 1
+        else np.full_like(p, np.nan)
     )
     values["survival_spread"] = values["populations_spread"][initial]
     if powers is not None:
         values["power_spread"] = (
-            powers.std(axis=0, ddof=1) if len(powers) > 1 else np.full_like(power, np.nan)
+            np.where(values["power"] > 0.5, -powers[:, 1], powers[:, 0]).std(
+                axis=0, ddof=1
+            )
+            if len(powers) > 1
+            else np.full_like(values["power"], np.nan)
         )
+    values["trace_unresolved"] = trace.astype(float)
     return values

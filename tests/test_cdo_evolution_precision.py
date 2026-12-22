@@ -120,7 +120,18 @@ class EvolutionPrecision(unittest.TestCase):
         assert_allclose(evolve(levels, np.eye(4)), np.eye(4)[:, [0, 0, 0]], atol=1e-14)
         shifted = levels.copy()
         shifted[1] += 1e-8
-        self.assertGreater(np.max(abs(evolve(shifted, V) - evolve(levels, V))), 0.001)
+        mixed = np.array(
+            [[1, 1, 0, 0], [1, -1, 0, 0], [0, 0, 1, 1], [0, 0, 1, -1]],
+            dtype=float,
+        ) / np.sqrt(2)
+        transfer = np.sin(0.5 * shifted[1] * np.asarray(times)) ** 2
+        expected = np.zeros((4, len(times)))
+        expected[0] = 1 - transfer
+        expected[1] = transfer
+        split = evolve(shifted, mixed)
+        assert_allclose(split, expected, atol=1e-14, rtol=0)
+        self.assertGreater(np.max(abs(split - evolve(levels, mixed))), 0.2)
+        assert_allclose(evolve(shifted, np.eye(4)), evolve(levels, np.eye(4)), atol=1e-14)
 
     def test_failures_are_not_completed_rows(self):
         plan = state_plan()

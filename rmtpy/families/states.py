@@ -2,11 +2,12 @@ import numpy as np
 import psutil
 
 from ..draws import Draw, check_input, component_digest
-from ..power import trace_amplitude
-from ..records import Observation, Plan, Run, StateResult
+from ..evolution import _precision, amplitudes, phase_diagnostics
+from ..power import complete_power
+from ..records import Observation, Plan, Run, StateResult, withhold
 from ..solves import eigensystem
 from ..theory import spectra, states
-from .state_statistics import joint_statistics
+from .state_statistics import joint_statistics, resolved_power
 
 
 def _partner(plan):
@@ -18,66 +19,6 @@ def _partner(plan):
         )
         return plan.initial ^ flip
     return (plan.initial + plan.dimension // 2) % plan.dimension
-
-
-def _precision(native, evolution):
-    if evolution == "native":
-        return np.dtype(native)
-    if evolution == "mixed":
-        return np.dtype("float32" if np.dtype(native) == np.float64 else "float64")
-    raise ValueError("Use native or mixed evolution")
-
-
-def amplitudes(levels, vectors, *, initial_index, times, tile, evolution="native"):
-    dimension = len(levels)
-    if (
-        not 0 <= initial_index < dimension
-        or type(initial_index) is not int
-        or type(tile) is not int
-        or tile < 1
-        or vectors.shape != (dimension, dimension)
-        or vectors.dtype.char not in "fdFD"
-        or not np.isfinite(vectors).all()
-        or levels.shape != (dimension,)
-        or levels.dtype.kind not in "iuf"
-    ):
-        raise ValueError("Invalid basis seed, eigensystem or tile size")
-    times = np.asarray(times)
-    if times.ndim != 1 or times.size == 0 or times.dtype.kind not in "iuf":
-        raise ValueError("Supply a nonempty vector of physical times")
-    energies = levels.astype(float)
-    precision = _precision(vectors.real.dtype, evolution)
-    dtype = np.dtype(precision.char.upper())
-    V = np.asarray(
-        vectors, dtype=dtype if np.iscomplexobj(vectors) else precision, order="F"
-    )
-    initial = V[initial_index].conj().copy()
-    roundoff = max(np.finfo(vectors.real.dtype).eps, np.finfo(precision).eps)
-    if abs(np.vdot(initial, initial) - 1) > 64 * dimension * roundoff:
-        raise FloatingPointError("evolution")
-    shape = dimension, min(tile, len(times))
-    phases = np.empty(shape, dtype=np.complex128, order="F")
-    weights = np.empty(shape, dtype=dtype, order="F")
-    psi = np.empty_like(weights)
-    for start in range(0, len(times), tile):
-        interval = slice(start, start + tile)
-        t = times[interval].astype(float)
-        phase = phases[:, : len(t)]
-        phase.real.fill(0)
-        with np.errstate(invalid="ignore", over="ignore"):
-            np.multiply(-energies[:, None], t, out=phase.imag)
-        if not np.isfinite(phase).all():
-            raise FloatingPointError("nonfinite_phase")
-        np.exp(phase, out=phase)
-        weighted = weights[:, : len(t)]
-        np.multiply(phase, initial[:, None], out=weighted)
-        state = psi[:, : len(t)]
-        if np.iscomplexobj(V):
-            np.matmul(V, weighted, out=state)
-        else:
-            np.matmul(V, weighted.real, out=state.real)
-            np.matmul(V, weighted.imag, out=state.imag)
-        yield interval, state.copy()
 
 
 def populations(levels, vectors, *, initial_index, times, tile=128, evolution="native"):
@@ -169,18 +110,12 @@ def measure(draw: Draw, *, plan: Plan, workspace=None) -> Observation:
 
 
 def _powers(rows, times, generation):
-    powers = np.empty((len(rows), len(times)))
+    powers = np.empty((len(rows), 2, len(times)))
     for i, row in enumerate(rows):
-        trace = trace_amplitude(
-            row.energies,
-            times=times,
-            window=None,
-            multiplicity=generation.multiplicity,
-            widths=None,
+        _, ordinary, deficit = complete_power(
+            row.energies, times=times, multiplicity=generation.multiplicity
         )
-        powers[i] = abs(trace) ** 2 / generation.dimension**2
-        if row.energies[0] == row.energies[-1]:
-            powers[i] = 1
+        powers[i] = ordinary, deficit
     return powers
 
 
@@ -192,15 +127,15 @@ def _frame(generation):
 
 def _reference_power(generation, frame, times):
     if generation.dimension == generation.multiplicity:
-        return np.ones_like(times)
+        return np.ones_like(times), np.zeros_like(times)
     if generation.law == "Poisson":
-        return spectra.poisson_power(
+        return spectra.poisson_calibration(
             times,
             dimension=generation.dimension,
             multiplicity=generation.multiplicity,
             radius=generation.radius,
-        )[0]
-    return spectra.full_power(
+        )
+    return spectra.bulk_calibration(
         times,
         symmetry=frame,
         dimension=generation.dimension,
@@ -251,6 +186,58 @@ def _cohorts(run, reference):
     return [
         {key: row for key, row in cohort.items() if row.valid} for cohort in (state, ref)
     ]
+
+
+def _phase_screen(rows, times, generation):
+    evidence = phase_diagnostics(rows, times=times, generation=generation)
+    phase = evidence.pop("phase_unresolved")
+    if all(row.energies[0] == row.energies[-1] for row in rows):
+        phase.fill(False)
+    return evidence, phase
+
+
+def _qualify(values, details, state, ref, plan, times, same_parent):
+    generation = plan.generation
+    evidence, phase = _phase_screen(state.values(), times, generation)
+    reference_phase = phase
+    if ref and not same_parent:
+        external, reference_phase = _phase_screen(ref.values(), times, generation)
+        evidence.update({"reference_" + name: array for name, array in external.items()})
+
+    maximum = np.zeros_like(times)
+    trace = values.pop("trace_unresolved").astype(bool)
+    for row in state.values():
+        np.maximum(maximum, abs(row.norm_error), out=maximum)
+    evidence["max_norm_error"] = maximum
+    details["phase_screen"] = (
+        "Sensitivity, physical solve residual or split phase reaches sqrt(input epsilon). No forward error bound."
+    )
+    details["trace_screen"] = (
+        "Any probability above one or norm defect beyond binary64 reduction allowance plus sqrt(working epsilon) times mass away from the largest population."
+    )
+    details["diagnostics"] = sorted(
+        set(evidence) | ({"leakage", "raw_kl"} & values.keys())
+    )
+    names = {k for k in values if not k.endswith(("_se", "_spread"))}
+    physical = names.difference(details["diagnostics"])
+    calibrated = {"power", "deficit", "prediction", "predicted_survival"}
+    empirical = {
+        "populations",
+        "survival",
+        "purity",
+        "entropy",
+        "redistribution",
+        "allowed_redistribution",
+        "hs_baseline",
+        "kl_baseline",
+    }
+    withhold(details, values, physical - calibrated, trace, "trace_unresolved")
+    withhold(details, values, physical - calibrated, phase, "phase_unresolved")
+    if ref:
+        reason = "phase_unresolved" if same_parent else "reference_phase_unresolved"
+        affected = calibrated if same_parent else physical - empirical
+        withhold(details, values, affected, reference_phase, reason)
+    values.update(evidence)
 
 
 def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
@@ -341,19 +328,16 @@ def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
             if np.any(np.diff(row.energies)[1::2] <= 2 * (row.residual or 0))
         ]
 
-    def prediction(power):
-        q = states.populations(
+    def prediction(power, deficit):
+        return states.populations(
             power,
+            deficit=deficit,
             dimension=dimension,
             initial_index=plan.initial,
             frame=frame,
             partner=partner,
+            scalar=scalar,
         )
-        if scalar and partner is not None:
-            seed = q[plan.initial].copy()
-            q[:] = (1 - seed) / (dimension - 1)
-            q[plan.initial] = seed
-        return q
 
     scratch = 128 * (n * dimension + m + 80 * dimension)
     available = psutil.virtual_memory().available - 3 * 8 * (20 * dimension + 100) * len(
@@ -372,9 +356,10 @@ def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
         if law == "analytical":
             fixed = _reference_power(generation, frame, t)
         elif law == "fixed":
-            fixed, powers = powers.mean(axis=0), None
+            fixed, powers = resolved_power(powers.mean(axis=0)), None
         batch = joint_statistics(
             rows,
+            epsilon=max(np.finfo(generation.precision).eps, np.finfo(precision).eps),
             initial=plan.initial,
             partner=partner,
             state_ids=list(state),
@@ -382,7 +367,7 @@ def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
             reference_ids=list(ref) if powers is not None else (),
             fixed=fixed,
             predict=prediction if law else None,
-            compare=prediction(_reference_power(generation, frame, t))
+            compare=prediction(*_reference_power(generation, frame, t))
             if compare
             else None,
         )
@@ -390,19 +375,11 @@ def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
             if key not in values:
                 values[key] = np.empty((*batch_values.shape[:-1], len(times)))
             values[key][..., interval] = batch_values
-    max_energy = max(float(abs(row.energies).max()) for row in state.values())
-    max_residual = max(row.residual or 0.0 for row in state.values())
-    values["phase_per_relative_epsilon"] = (
-        abs(times) * max_energy * float(np.finfo(generation.precision).eps)
-    )
-    values["residual_times_time"] = abs(times) * max_residual
     details["observations_above_one"] = [
         [list(k), np.flatnonzero((r.populations > 1).any(axis=0)).tolist()]
         for k, r in state.items()
         if (r.populations > 1).any()
     ]
-    if partner is not None:
-        values["max_split_phase"] = abs(times) * split
     if law:
         details["invalid_prediction"] = np.flatnonzero(
             ~np.isfinite(values["predicted_survival"])
@@ -410,15 +387,26 @@ def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
         details["invalid_reason"] = "nonphysical or singular power, or split sole doublet"
         details["divergent_kl"] = np.flatnonzero(np.isinf(values["kl"])).tolist()
         details["unresolved_kl"] = np.flatnonzero(
-            np.isnan(values["kl"]) & np.isfinite(values["predicted_survival"])
+            np.isnan(values["kl"])
+            & np.isfinite(values["predicted_survival"])
+            & (values["trace_unresolved"] == 0)
         ).tolist()
+    _qualify(
+        values,
+        details,
+        state,
+        ref,
+        plan,
+        times,
+        reference is not None and reference.id == run.id,
+    )
     return StateResult(
         parent_id=run.id,
         membership=run.membership,
         generation=generation,
         retained=n,
         times=times,
-        method="states-" + (law or "populations") + "-v3",
+        method="states-" + (law or "populations") + "-v3a",
         kind="prediction" if law else "estimate",
         details=details,
         values=values,

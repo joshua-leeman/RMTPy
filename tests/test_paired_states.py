@@ -9,8 +9,10 @@ from rmtpy.theory import states
 from tests.cdo_support import SavedStates, state_plan
 
 
-def paired(power):
-    return states.populations(power, dimension=4, initial_index=0, frame="GSE", partner=2)
+def paired(power, deficit):
+    return states.populations(
+        power, deficit=deficit, dimension=4, initial_index=0, frame="GSE", partner=2
+    )
 
 
 class PairedStates(SavedStates):
@@ -23,13 +25,13 @@ class PairedStates(SavedStates):
             rows.append(populations(E, V, initial_index=0, times=[np.pi / 2]))
         power = np.cos(scales * np.pi / 2) ** 2
         assert_allclose(rows[-1][:, 0], [0, 1, 0, 0], atol=1e-14)
-        assert_allclose(paired([0])[:, 0], [0.2, 0.4, 0, 0.4], atol=1e-14)
+        assert_allclose(paired([0], [1])[:, 0], [0.2, 0.4, 0, 0.4], atol=1e-14)
         values = joint_statistics(
             np.stack(rows),
             initial=0,
             partner=2,
             state_ids=range(5),
-            powers=power[:, None],
+            powers=np.stack([power, np.sin(scales * np.pi / 2) ** 2], axis=1)[:, :, None],
             reference_ids=range(5),
             predict=paired,
         )
@@ -52,7 +54,9 @@ class PairedStates(SavedStates):
                 0,
                 1,
             )[0]
-            self.assertAlmostEqual(paired([F])[0, 0], expected, 14)
+            self.assertAlmostEqual(
+                paired([F], [np.sin(phase / 2) ** 2])[0, 0], expected, 14
+            )
         q = states.populations(
             [1, 0], dimension=2, initial_index=1, frame="GSE", partner=0
         )
@@ -83,7 +87,7 @@ class PairedStates(SavedStates):
             assert_allclose(q[2], (a + 4 * F) / (a + 4), rtol=0, atol=1e-14)
             assert_allclose(q.sum(axis=0), 1, rtol=0, atol=1e-14)
             self.assertTrue((q >= 0).all())
-        self.assertTrue(np.isnan(paired([1 + 1e-12, -1e-12])).all())
+        self.assertTrue(np.isnan(paired([1 + 1e-12, -1e-12], [-1e-12, 1 + 1e-12])).all())
 
     def test_time_reversal_and_indexed_reference(self):
         J = np.kron([[0, 1], [-1, 0]], np.eye(2))

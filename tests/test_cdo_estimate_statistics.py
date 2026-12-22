@@ -109,8 +109,8 @@ class StateLosses(unittest.TestCase):
                 initial=0,
                 partner=None,
                 state_ids=range(5),
-                fixed=np.ones(1),
-                predict=lambda _: q[:, None],
+                fixed=np.array([[1.0], [0.0]]),
+                predict=lambda *_: q[:, None],
             )
             for name in (
                 "hs",

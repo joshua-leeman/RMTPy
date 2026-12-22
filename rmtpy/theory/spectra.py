@@ -8,6 +8,17 @@ from scipy.integrate import IntegrationWarning, quad
 from scipy.special import j1
 
 
+def _sinc_deficit(argument, phi):
+    near_origin = np.abs(argument) <= 0.5
+    squared = argument[near_origin] ** 2
+    coefficients = [(-1) ** (k + 1) / factorial(2 * k + 1) for k in range(1, 8)]
+    deficit = np.array(1 - phi)
+    deficit[near_origin] = squared * np.polynomial.polynomial.polyval(
+        squared, coefficients
+    )
+    return deficit
+
+
 def poisson_power(
     times: NDArray[np.float64],
     *,
@@ -28,17 +39,17 @@ def poisson_power(
 
     phi = np.ones_like(argument)
     np.divide(np.sin(argument), argument, out=phi, where=argument != 0)
-    one_minus_phi = 1 - phi
-    near_origin = np.abs(argument) <= 0.5
-    squared = argument[near_origin] ** 2
-    coefficients = [(-1) ** (k + 1) / factorial(2 * k + 1) for k in range(1, 8)]
-    one_minus_phi[near_origin] = squared * np.polynomial.polynomial.polyval(
-        squared, coefficients
-    )
-
     ordinary = 1 / blocks + (1 - 1 / blocks) * phi**2
-    connected = one_minus_phi * (1 + phi) / blocks
+    connected = _sinc_deficit(argument, phi) * (1 + phi) / blocks
     return ordinary, connected
+
+
+def poisson_calibration(times, *, dimension, multiplicity, radius):
+    ordinary, connected = poisson_power(
+        times, dimension=dimension, multiplicity=multiplicity, radius=radius
+    )
+    blocks = dimension // multiplicity
+    return ordinary, (blocks - 1) * connected
 
 
 def unit_plateau(tau, *, dyson_index: int) -> np.ndarray:
@@ -174,7 +185,7 @@ def bulk_connected(
     return g * unit_plateau(tau, dyson_index=beta) / dimension
 
 
-def full_power(
+def bulk_calibration(
     times, *, symmetry: str, dimension: int, coordinate: str, radius: float | None = None
 ):
     connected = bulk_connected(
@@ -186,13 +197,38 @@ def full_power(
     )
     times = np.asarray(times, dtype=float)
     if coordinate == "ensemble":
-        amplitude = np.sinc(times * dimension / (2 * np.pi))
+        argument = times * dimension / 2
+        amplitude = np.sinc(argument / np.pi)
+        deficit = _sinc_deficit(argument, amplitude)
     else:
         argument = radius * times
         amplitude = np.divide(
             2 * j1(argument), argument, out=np.ones_like(argument), where=argument != 0
         )
-    return amplitude**2 + connected
+        deficit = np.array(1 - amplitude)
+        near_origin = np.abs(argument) <= 0.5
+        squared = (argument[near_origin] / 2) ** 2
+        coefficients = [
+            (-1) ** (k + 1) / (factorial(k) * factorial(k + 1)) for k in range(1, 8)
+        ]
+        deficit[near_origin] = squared * np.polynomial.polynomial.polyval(
+            squared, coefficients
+        )
+    ordinary = amplitude**2 + connected
+    return ordinary, deficit * (1 + amplitude) - connected
+
+
+def full_power(
+    times, *, symmetry: str, dimension: int, coordinate: str, radius: float | None = None
+):
+    ordinary, _ = bulk_calibration(
+        times,
+        symmetry=symmetry,
+        dimension=dimension,
+        coordinate=coordinate,
+        radius=radius,
+    )
+    return ordinary
 
 
 def uniform_window(times, *, dimension, multiplicity, radius, window):

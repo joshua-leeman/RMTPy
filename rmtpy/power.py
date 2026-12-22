@@ -66,22 +66,45 @@ def _check_blocks(dimension: int, multiplicity: int) -> None:
         raise ValueError("Expected a complete set of singlets or doublets.")
 
 
-def trace_amplitude(
-    x, *, times, window: Window | None, multiplicity: int, widths: None
-) -> np.ndarray:
+def _arguments(x, times, multiplicity, window):
     levels = np.asarray(x, dtype=float)
     times = np.asarray(times, dtype=float)
-    if widths is not None or levels.ndim != 1 or times.ndim != 1:
-        raise ValueError("Expected levels and times as vectors, without widths.")
+    if levels.ndim != 1 or times.ndim != 1:
+        raise ValueError("Expected levels and times as vectors.")
     _check_blocks(levels.size, multiplicity)
     argument = times if window is None else times / multiplicity
     with np.errstate(over="ignore", invalid="ignore"):
         phases = np.outer(argument, levels)
     if not np.isfinite(phases).all():
         raise ValueError("Level × argument must be finite.")
-    terms = np.exp(-1j * phases)
+    return phases
+
+
+def complete_power(levels, *, times, multiplicity):
+    phases = _arguments(levels, times, multiplicity, None)
+    trace = np.exp(-1j * phases).sum(axis=1)
+    ordinary = np.abs(trace / phases.shape[1]) ** 2
+    deficit = 1 - ordinary
+    coherent = ordinary > 0.5
+    if coherent.any():
+        energies = np.asarray(levels, dtype=float)
+        center = 0.5 * energies.min() + 0.5 * energies.max()
+        angles = np.outer(np.asarray(times, dtype=float)[coherent], energies - center)
+        deviations = np.expm1(-1j * angles)
+        deviations -= deviations.mean(axis=1, keepdims=True)
+        deficit[coherent] = (np.abs(deviations) ** 2).mean(axis=1)
+        ordinary[coherent] = 1 - deficit[coherent]
+    return trace, ordinary, deficit
+
+
+def trace_amplitude(
+    x, *, times, window: Window | None, multiplicity: int, widths: None
+) -> np.ndarray:
+    if widths is not None:
+        raise ValueError("Expected levels without widths.")
+    terms = np.exp(-1j * _arguments(x, times, multiplicity, window))
     if window is not None:
-        if window.weights.shape != levels.shape or not np.isfinite(window.weights).all():
+        if window.weights.shape != np.shape(x) or not np.isfinite(window.weights).all():
             raise ValueError("Require one finite weight per level")
         terms *= window.weights
     return terms.sum(axis=1)
@@ -114,7 +137,7 @@ def estimate_power(
     window: list[Window] | None,
     multiplicity: int,
     uncertainty: str,
-    common_phase: np.ndarray | None = None,
+    complete_rows: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Power:
     _check_blocks(dimension, multiplicity)
     if uncertainty != "delete_draw":
@@ -138,12 +161,23 @@ def estimate_power(
         if denominator == 0:
             return Power(*(missing.copy() for _ in range(5)))
 
-    powers = np.abs(traces) ** 2
-    if common_phase is not None:
-        if common_phase.shape != (n,) or common_phase.dtype != bool or window is not None:
-            raise ValueError("Identify common phases only on complete spectra")
-        powers[common_phase] = dimension**2
-    ordinary = powers.mean(axis=0) / denominator
+    if complete_rows is not None:
+        powers, deficits = complete_rows
+        if (
+            window is not None
+            or powers.shape != rows.shape
+            or deficits.shape != rows.shape
+        ):
+            raise ValueError("Require power and deficit for every complete trace")
+        ordinary = powers.mean(axis=0)
+        coherent = ordinary > 0.5
+        ordinary[coherent] = 1 - deficits[:, coherent].mean(axis=0)
+        variation = np.where(coherent, deficits, powers)
+    else:
+        powers = np.abs(traces) ** 2
+        ordinary = powers.mean(axis=0) / denominator
+        if window is None:
+            variation = powers / denominator
     fluctuations = _center(traces)
     plugin = fluctuations.mean(axis=0) / denominator
     if n == 1:
@@ -152,7 +186,7 @@ def estimate_power(
     factor = np.sqrt((n - 1) / n)
     connected_se = missing
     if window is None:
-        ordinary_se = _spread(powers) / (np.sqrt(n * (n - 1)) * denominator)
+        ordinary_se = _spread(variation) / np.sqrt(n * (n - 1))
         if n >= 3:
             connected_se = (
                 factor * _spread(fluctuations) * n / ((n - 1) * (n - 2) * denominator)

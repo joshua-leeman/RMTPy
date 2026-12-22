@@ -6,19 +6,21 @@ import psutil
 
 from ..coordinates import CountReference, distinct_gaps, map_levels
 from ..draws import Draw, check_input, component_digest
+from ..evolution import phase_diagnostics
 from ..plans import ensemble_for
 from ..power import (
     common_weights,
+    complete_power,
     estimate_power,
     level_weights,
     trace_amplitude,
     window_spec,
 )
-from ..records import Estimate, Observation, Plan, Prediction, Run
+from ..records import Estimate, Observation, Plan, Prediction, Run, withhold
 from ..solves import eigensystem
 from ..theory.spectra import (
+    bulk_calibration,
     bulk_connected,
-    full_power,
     gaussian_bulk,
     poisson_power,
     uniform_window,
@@ -192,6 +194,44 @@ def _weights(levels, window, dimension, g, details):
     return windows, factors, norm
 
 
+def _qualify_phases(rows, mapped, arguments, details, series, extra):
+    observations = rows.rows
+
+    def diagnostics(selection):
+        return phase_diagnostics(
+            [observations[index] for index in selection],
+            times=arguments,
+            generation=rows.plan.generation,
+            levels=None if details["coordinate"] == "raw" else selection.values(),
+        )
+
+    evidence = diagnostics(mapped)
+    withhold(
+        details,
+        series | extra,
+        ("ordinary", "connected", "plugin", "deficit"),
+        evidence["phase_unresolved"],
+        "phase_unresolved",
+    )
+    single = details["single"]
+    if single is not None:
+        selected = diagnostics({single: mapped[single]})
+        withhold(
+            details, extra, ("single",), selected["phase_unresolved"], "phase_unresolved"
+        )
+        evidence.update({"single_" + key: value for key, value in selected.items()})
+    details["diagnostics"] = list(evidence)
+    details["phase_check"] = (
+        "Flag phase sensitivity, physical residual times argument or split phase "
+        "reaching sqrt(generation epsilon) radians. This screen cannot bound "
+        "forward error. Mapped coordinates omit raw residuals. An auxiliary "
+        "Poisson solve does not determine physical energy errors."
+    )
+    extra.update(
+        {key: value.astype(float, copy=False) for key, value in evidence.items()}
+    )
+
+
 def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
     if (
         statistic.get("kind") != "power"
@@ -212,7 +252,8 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
     generation = rows.plan.generation
     d, g = generation.dimension, generation.multiplicity
     window = window_spec(statistic["window"])
-    if 256 * len(times) + 16 * d * len(mapped) > psutil.virtual_memory().available:
+    grid_bytes = 512 * len(times)
+    if grid_bytes + 16 * d * len(mapped) > psutil.virtual_memory().available:
         raise MemoryError("Insufficient room for spectral weights and output grid")
     arguments = times if window is None else times / g
     details.update(
@@ -222,53 +263,62 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
         single=single,
     )
     windows, factors, norm = _weights(mapped.values(), window, d, g, details)
-    common_phase = (
-        None
-        if window is not None
-        else np.array([x[0] == x[-1] for x in mapped.values()], dtype=bool)
-    )
     series = {name: np.empty_like(times) for name in Estimate.arrays if name != "times"}
     extra = dict(ordinary_spread=np.full_like(times, np.nan))
+    if window is None:
+        extra["deficit"] = np.full_like(times, np.nan)
     if single is not None:
         extra["single"] = np.full_like(times, np.nan)
         position = list(mapped).index(single)
     bytes_per_time = 256 * len(mapped) + 64 * d
     tile_size = min(
-        128, (psutil.virtual_memory().available - 256 * len(times)) // bytes_per_time
+        128, (psutil.virtual_memory().available - grid_bytes) // bytes_per_time
     )
     if tile_size < 1:
         raise MemoryError("Insufficient room for spectral inference")
     for start in range(0, len(times), tile_size):
         tile = slice(start, start + tile_size)
         amplitudes = np.empty((len(mapped), times[tile].size), dtype=np.complex128)
-        for i, x in enumerate(mapped.values()):
-            amplitudes[i] = trace_amplitude(
-                x,
-                times=times[tile],
-                window=None if windows is None else windows[i],
-                multiplicity=g,
-                widths=None,
-            )
+        complete_rows = None
+        if windows is None:
+            powers = np.empty(amplitudes.shape)
+            deficits = np.empty_like(powers)
+            for i, x in enumerate(mapped.values()):
+                amplitudes[i], powers[i], deficits[i] = complete_power(
+                    x, times=times[tile], multiplicity=g
+                )
+            complete_rows = powers, deficits
+            if mapped:
+                extra["deficit"][tile] = deficits.mean(axis=0)
+        else:
+            for i, x in enumerate(mapped.values()):
+                amplitudes[i] = trace_amplitude(
+                    x, times=times[tile], window=windows[i], multiplicity=g, widths=None
+                )
+            if norm:
+                powers = np.abs(amplitudes * factors[:, None]) ** 2 / norm
         power = estimate_power(
             amplitudes,
             dimension=d,
             window=windows,
             multiplicity=g,
             uncertainty=uncertainty,
-            common_phase=common_phase,
+            complete_rows=complete_rows,
         )
         for name, values in series.items():
             values[tile] = getattr(power, name)
         if norm:
-            powers = np.abs(amplitudes * factors[:, None]) ** 2 / norm
-            if common_phase is not None:
-                powers[common_phase] = 1.0
             if len(mapped) > 1:
-                extra["ordinary_spread"][tile] = np.std(
-                    powers - powers[0], axis=0, ddof=1
+                extra["ordinary_spread"][tile] = (
+                    power.ordinary_se * np.sqrt(len(mapped))
+                    if windows is None
+                    else np.std(powers - powers[0], axis=0, ddof=1)
                 )
             if single is not None:
                 extra["single"][tile] = powers[position]
+    if window is None:
+        extra["deficit_se"] = series["ordinary_se"].copy()
+    _qualify_phases(rows, mapped, arguments, details, series, extra)
     return Estimate(
         parent_id=rows.id,
         membership=rows.membership,
@@ -300,7 +350,8 @@ def predict(rows: Run, *, model, reference: None) -> Prediction:
         )
     window = window_spec(model.get("window"))
     law = model["law"]
-    details = dict(window=window, coordinate=coordinate, model=law + "-v3")
+    details = dict(window=window, coordinate=coordinate, model=law + "-v3a")
+    extra = {}
     if law in ("uniform", "paired_uniform"):
         if generation.law != "Poisson" or (law == "paired_uniform" and g != 2):
             raise ValueError("Require matching independent uniform energy blocks")
@@ -309,6 +360,7 @@ def predict(rows: Run, *, model, reference: None) -> Prediction:
             ordinary, connected = poisson_power(
                 times, dimension=d, multiplicity=g, radius=radius
             )
+            extra["deficit"] = (d // g - 1) * connected
         else:
             ordinary, connected = uniform_window(
                 times, dimension=d, multiplicity=g, radius=radius, window=window
@@ -331,11 +383,13 @@ def predict(rows: Run, *, model, reference: None) -> Prediction:
                 radius=generation.radius,
             )
             connected = bulk_connected(times, **parameters)
-            ordinary = full_power(times, **parameters)
+            ordinary, deficit = bulk_calibration(times, **parameters)
             details["assumptions"] = (
                 "Bulk approximation at band center. Unreliable at short times"
             )
-            details["outside_unit_interval"] = np.flatnonzero(ordinary > 1).tolist()
+            details["outside_unit_interval"] = np.flatnonzero(
+                (ordinary > 1) | (deficit < 0)
+            ).tolist()
             details["log_singularity"] = np.flatnonzero(np.isnan(connected)).tolist()
         elif (
             coordinate == "ensemble"
@@ -368,6 +422,7 @@ def predict(rows: Run, *, model, reference: None) -> Prediction:
         coordinate=coordinate,
         time_unit="1/E" if coordinate == "raw" else "1/state",
         details=details,
+        extra=extra,
     )
 
 
