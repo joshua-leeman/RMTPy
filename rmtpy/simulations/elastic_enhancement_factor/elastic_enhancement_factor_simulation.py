@@ -255,7 +255,9 @@ class ElasticEnhancementFactorSimulation(Simulation):
             shape, ensemble.dimension, ensemble.complex_dtype, complex_energies=False
         )
         scattering_workspace = ScatteringWorkspace(shape, ensemble.complex_dtype)
-        for eigenvalues, eigenvectors in ensemble.eigsys_stream(realizs=self.realizs):
+        for eigenvalues, eigenvectors in ensemble.eigsys_stream(
+            indices=self.indices, observe=self._observe_draw
+        ):
             coupling, conjugated_coupling = (
                 self.compound._rotate_coupling_matrix_by_eigvecs(eigenvectors)
             )
@@ -407,6 +409,7 @@ def run_elastic_enhancement_factor_simulation(
     *,
     compound: CompoundEnsemble,
     realizs: int,
+    indices: tuple[int, ...] | None = None,
     channel_pairs: Iterable[tuple[int, int]] = ((0, 1),),
     coupling_multipliers: object = DEFAULT_ELASTIC_ENHANCEMENT_COUPLING_MULTIPLIERS,
     jackknife_blocks: int = 16,
@@ -427,6 +430,7 @@ def run_elastic_enhancement_factor_simulation(
         compute_theory=compute_theory,
         compound=compound,
         realizs=realizs,
+        indices=indices,
         channel_pairs=channel_pairs,
         coupling_multipliers=coupling_multipliers,
         jackknife_blocks=jackknife_blocks,

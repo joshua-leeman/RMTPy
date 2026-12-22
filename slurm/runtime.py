@@ -1,210 +1,401 @@
 import argparse
-import fcntl
 import json
+import multiprocessing
 import os
 import shutil
+import sys
 import tempfile
 from collections.abc import Sequence
-from copy import deepcopy
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import cast
+from uuid import uuid4
 
-from rmtpy.serialization import json_value
+import attrs
+
+from rmtpy.records import canonical, digest, environment
 from rmtpy.simulations import (
     ResonanceStatisticsSimulation,
     Simulation,
-    TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.base_simulation import MANIFEST_FILE_NAME, SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
+from rmtpy.simulations.realizations import payload_hash, sample_digest, verify_payloads
 from rmtpy.simulations.resonance_statistics.weisskopf_reference import WeisskopfReference
 
 from .configuration import ScientificSpec
 
-SPEC_FILE_NAME: str = "spec.json"
-WORKSPACE_MARKER: str = ".rmtpy-slurm-workspace"
-PRODUCTION_DIRECTORY_NAME: str = "production"
-COMPLETE_MARKER: str = "complete"
+SPEC_FILE_NAME = "spec.json"
+WORKSPACE_MARKER = ".rmtpy-slurm-workspace"
+PRODUCTION_DIRECTORY_NAME = "production"
+EMPTY_DIRECTORY_NAME = "empty"
+COMPLETE_MARKER = "receipt.json"
+REFERENCE_FILE = "weisskopf_reference.npz"
 
 
-class RuntimeArguments(argparse.Namespace):
-    command: str = ""
-    work_dir: Path = Path(".")
-    spec_json: str = ""
-
-
-def prepare_workspace(work_directory: str | Path, spec: ScientificSpec, /) -> Path:
-    work_directory = Path(work_directory)
-    try:
-        work_directory.mkdir(parents=True)
-    except FileExistsError as exc:
-        raise FileExistsError(f"Workspace `{work_directory}` already exists.") from exc
-    (work_directory / WORKSPACE_MARKER).touch(exist_ok=False)
-    with (work_directory / SPEC_FILE_NAME).open("x", encoding="utf-8") as file:
-        _ = file.write(
-            json.dumps(spec.to_dict(), allow_nan=False, ensure_ascii=False, indent=2)
-        )
-        _ = file.write("\n")
+def _write(path: Path, record: dict) -> None:
+    with path.open("x", encoding="utf-8") as file:
+        json.dump(record, file, allow_nan=False, ensure_ascii=False, sort_keys=True)
+        file.write("\n")
         file.flush()
         os.fsync(file.fileno())
-    (work_directory / PRODUCTION_DIRECTORY_NAME).mkdir()
 
-    return work_directory
+
+def _sequence(manifest: SimulationManifest) -> dict:
+    (sequence,) = manifest.rng["sequences"]
+    return {
+        "generation": sequence["generation"],
+        "seed": sequence["seed"],
+        "stream": sequence["stream"],
+    }
+
+
+def _plan(manifest: SimulationManifest) -> dict:
+    return {
+        "sequence": _sequence(manifest),
+        "measurement": manifest.rng["measurement"],
+        "dtype": manifest.dtype,
+        "contacts": manifest.rng.get("contacts"),
+    }
+
+
+def prepare_workspace(
+    work_directory: str | Path, spec: ScientificSpec, /, *, scheduler: str = "slurm"
+) -> Path:
+    if scheduler not in ("local", "slurm"):
+        raise ValueError("Unknown worker scheduler.")
+    workspace = Path(work_directory)
+    if Path(spec.directory).resolve().is_relative_to(workspace.resolve()):
+        raise ValueError("The result must be outside the disposable workspace.")
+    simulation = spec.create_simulation()
+    plan = _plan(spec.manifest)
+    requested = canonical(spec.manifest.configuration)
+    reproduced = canonical(simulation.manifest.configuration)
+    if requested != reproduced or canonical(plan) != canonical(
+        _plan(simulation.manifest)
+    ):
+        raise ValueError("Job description does not reproduce the requested measurement.")
+    workspace.mkdir(parents=True)
+    _write(workspace / SPEC_FILE_NAME, spec.to_dict())
+    reference = None
+    if isinstance(simulation, ResonanceStatisticsSimulation):
+        normalization = WeisskopfReference.compute(simulation.compound)
+        normalization._save_archive(workspace / REFERENCE_FILE)
+        reference = payload_hash(workspace / REFERENCE_FILE)
+    (workspace / PRODUCTION_DIRECTORY_NAME).mkdir()
+    (workspace / EMPTY_DIRECTORY_NAME).mkdir()
+    _write(
+        workspace / WORKSPACE_MARKER,
+        {
+            "attempt": uuid4().hex,
+            "scheduler": scheduler,
+            "job_id": os.environ.get("SLURM_JOB_ID") if scheduler == "slurm" else None,
+            "workspace": str(workspace.resolve()),
+            "allocation": payload_hash(workspace / SPEC_FILE_NAME),
+            "plan": digest(plan),
+            "sequence": digest(_sequence(spec.manifest)),
+            "environment": dict(environment()),
+            "reference": reference,
+        },
+    )
+    return workspace
+
+
+def _load_job(workspace: Path) -> tuple[ScientificSpec, dict]:
+    marker = workspace / WORKSPACE_MARKER
+    if workspace.is_symlink() or marker.is_symlink() or not marker.is_file():
+        raise ValueError(f"`{workspace}` is not an RMTPy Slurm workspace.")
+    job = json.loads(marker.read_text(encoding="utf-8"))
+    path = workspace / SPEC_FILE_NAME
+    if (
+        job["workspace"] != str(workspace.resolve())
+        or job["scheduler"] not in ("local", "slurm")
+        or job["job_id"]
+        != (os.environ.get("SLURM_JOB_ID") if job["scheduler"] == "slurm" else None)
+        or job["allocation"] != payload_hash(path)
+    ):
+        raise ValueError("Workspace, job or allocation changed after preparation.")
+    spec = ScientificSpec.from_json(path.read_text(encoding="utf-8"))
+    if job["plan"] != digest(_plan(spec.manifest)) or job["sequence"] != digest(
+        _sequence(spec.manifest)
+    ):
+        raise ValueError("Scientific plan changed after preparation.")
+    if Path(spec.directory).resolve().is_relative_to(workspace.resolve()):
+        raise ValueError("The result must be outside the disposable workspace.")
+    directories = {PRODUCTION_DIRECTORY_NAME, EMPTY_DIRECTORY_NAME}
+    allowed = {SPEC_FILE_NAME, WORKSPACE_MARKER, "merge-errors.log"} | directories
+    if spec.manifest.simulation_class is ResonanceStatisticsSimulation:
+        if job["reference"] != payload_hash(workspace / REFERENCE_FILE):
+            raise ValueError("Shared Weisskopf reference changed after preparation.")
+        allowed.add(REFERENCE_FILE)
+    for entry in workspace.iterdir():
+        if (
+            entry.is_symlink()
+            or entry.name not in allowed
+            or (entry.name not in directories and not entry.is_file())
+        ):
+            raise ValueError(f"Unexpected workspace entry `{entry.name}`.")
+    for name in directories:
+        if not (workspace / name).is_dir():
+            raise ValueError(f"Invalid workspace directory `{name}`.")
+    return spec, job
 
 
 def load_spec(work_directory: str | Path, /) -> ScientificSpec:
-    work_directory = Path(work_directory)
-    if not (work_directory / WORKSPACE_MARKER).is_file():
-        raise ValueError(f"`{work_directory}` is not an RMTPy Slurm workspace.")
+    spec, _ = _load_job(Path(work_directory))
+    return spec
 
-    return ScientificSpec.from_json(
-        (work_directory / SPEC_FILE_NAME).read_text(encoding="utf-8")
-    )
+
+def _files(directory: Path) -> dict[str, str]:
+    files = {}
+    for path in directory.rglob("*"):
+        if path.is_symlink():
+            raise ValueError(f"Unexpected symlink in `{directory}`.")
+        if path != directory / COMPLETE_MARKER and not path.is_dir():
+            files[str(path.relative_to(directory))] = payload_hash(path)
+    return files
+
+
+def _receipt(
+    job: dict,
+    rank: int,
+    assigned: tuple[int, ...],
+    payloads: dict[str, str],
+    manifest: SimulationManifest | None,
+) -> dict:
+    draws = []
+    failures = []
+    if manifest is not None:
+        (sequence,) = manifest.rng["sequences"]
+        if (
+            digest(_plan(manifest)) != job["plan"]
+            or sequence["environment"] != job["environment"]
+            or manifest.execution["execution_state"] != ExecutionState.COMPLETE
+        ):
+            raise ValueError(f"Rank {rank} has inconsistent measurement or environment.")
+        draws = sequence["draws"]
+        failures = manifest.rng["failures"]
+    observed = [draw["index"] for draw in draws]
+    if canonical(observed) != canonical(assigned) or failures:
+        raise ValueError(f"Rank {rank} did not measure its exact assignment.")
+    return {
+        "attempt": job["attempt"],
+        "scheduler": job["scheduler"],
+        "job_id": job["job_id"],
+        "allocation": job["allocation"],
+        "plan": job["plan"],
+        "sequence": job["sequence"],
+        "reference": job["reference"],
+        "rank": rank,
+        "assigned": list(assigned),
+        "observed": observed,
+        "inputs": digest(draws),
+        "probes": digest(manifest.rng["probes"]) if manifest else None,
+        "environment": job["environment"],
+        "count": len(observed),
+        "failures": failures,
+        "payloads": payloads,
+    }
 
 
 def run_production_rank(work_directory: str | Path, /) -> Path:
-    work_directory = Path(work_directory)
-    spec = load_spec(work_directory)
     try:
         rank = int(os.environ["SLURM_PROCID"])
         tasks = int(os.environ["SLURM_NTASKS"])
     except (KeyError, ValueError) as exc:
-        raise RuntimeError(
-            "Distributed runtime commands must be launched by `srun`."
-        ) from exc
-    if tasks != spec.tasks:
-        raise ValueError(f"Slurm launched {tasks} tasks; the job expects {spec.tasks}.")
-    if not 0 <= rank < tasks:
-        raise ValueError(f"Invalid Slurm process rank {rank} for {tasks} tasks.")
+        raise RuntimeError("Missing or invalid Slurm rank or task count.") from exc
+    return _run_rank(Path(work_directory), rank, tasks, scheduler="slurm")
 
-    rank_directory = work_directory / PRODUCTION_DIRECTORY_NAME / f"job_{rank}_outputs"
-    rank_directory.mkdir()
-    simulation = spec.create_simulation(rank=rank)
-    if isinstance(simulation, ResonanceStatisticsSimulation):
-        _share_weisskopf_reference(work_directory, simulation)
-    simulation.execute()
 
-    destination = simulation.save(rank_directory)
-    (rank_directory / COMPLETE_MARKER).touch(exist_ok=False)
+def run_local(spec: ScientificSpec, *, workspace: Path) -> Path:
+    prepare_workspace(workspace, spec, scheduler="local")
+    with ProcessPoolExecutor(
+        max_workers=spec.tasks, mp_context=multiprocessing.get_context("spawn")
+    ) as workers:
+        futures = [
+            workers.submit(_run_rank, workspace, rank, spec.tasks, scheduler="local")
+            for rank in reversed(range(spec.tasks))
+        ]
+        for future in as_completed(futures):
+            future.result()
+    return merge_production(workspace)
+
+
+def _run_rank(workspace: Path, rank: int, tasks: int, *, scheduler: str) -> Path:
+    spec, job = _load_job(workspace)
+    if scheduler != job["scheduler"] or tasks != spec.tasks:
+        raise ValueError("Worker launch differs from the prepared task layout.")
+    assigned = spec.assigned_indices(rank)
+    parent = PRODUCTION_DIRECTORY_NAME if assigned else EMPTY_DIRECTORY_NAME
+    directory = workspace / parent / f"job_{rank}_outputs"
+    directory.mkdir()
+    simulation = None
+    destination = directory
+    try:
+        if dict(environment()) != job["environment"]:
+            raise ValueError("Worker numerical environment changed after preparation.")
+        if assigned:
+            simulation = spec.create_simulation(rank=rank)
+            if digest(_plan(simulation.manifest)) != job["plan"]:
+                raise ValueError("Worker measurement differs from the prepared job.")
+            if isinstance(simulation, ResonanceStatisticsSimulation):
+                simulation.use_weisskopf_reference(
+                    WeisskopfReference.load(workspace / REFERENCE_FILE)
+                )
+            simulation.execute()
+            destination = simulation._save(directory)
+        receipt = _receipt(
+            job,
+            rank,
+            assigned,
+            _files(directory),
+            simulation.manifest if simulation else None,
+        )
+        _write(directory / COMPLETE_MARKER, receipt)
+    except Exception as error:
+        _write(
+            directory / "failure.json",
+            {
+                "attempt": job["attempt"],
+                "rank": rank,
+                "assigned": list(assigned),
+                "reason": str(error),
+                "evidence": simulation.manifest.rng if simulation else None,
+            },
+        )
+        raise
     return destination
 
 
-def _share_weisskopf_reference(
-    directory: Path, simulation: ResonanceStatisticsSimulation
-) -> None:
-    target = directory / "weisskopf_reference.npz"
-    with (directory / ".weisskopf.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if target.is_file():
-            reference = WeisskopfReference.load(target)
-        else:
-            reference = WeisskopfReference.compute(simulation.compound)
-            with tempfile.TemporaryDirectory(
-                prefix=".weisskopf-", dir=directory
-            ) as temporary:
-                staged = Path(temporary)
-                reference.save(directory=staged)
-                os.replace(staged / reference.to_path, target)
-        simulation.use_weisskopf_reference(reference)
+def _validate_production_ranks(
+    workspace: Path, spec: ScientificSpec, job: dict
+) -> list[dict]:
+    expected = {PRODUCTION_DIRECTORY_NAME: set(), EMPTY_DIRECTORY_NAME: set()}
+    receipts = []
+    for rank in range(spec.tasks):
+        assigned = spec.assigned_indices(rank)
+        parent = PRODUCTION_DIRECTORY_NAME if assigned else EMPTY_DIRECTORY_NAME
+        directory = workspace / parent / f"job_{rank}_outputs"
+        expected[parent].add(directory)
+        marker = directory / COMPLETE_MARKER
+        if directory.is_symlink() or marker.is_symlink() or not marker.is_file():
+            raise ValueError(f"Production rank {rank} did not complete.")
+        receipt = json.loads(marker.read_text(encoding="utf-8"))
+        payloads = _files(directory)
+        if not isinstance(receipt, dict) or receipt.get("payloads") != payloads:
+            raise ValueError(f"Rank {rank} payloads changed after worker completion.")
+        manifest = None
+        if assigned:
+            manifests = list(directory.rglob(MANIFEST_FILE_NAME))
+            if len(manifests) != 1:
+                raise ValueError(f"Rank {rank} must contain exactly one manifest.")
+            manifest = SimulationManifest.create_manifest_from_path(manifests[0])
+            if manifest.execution.get("sample_digest") != sample_digest(manifest):
+                raise ValueError(f"Rank {rank} sample identity changed.")
+            expected_configuration = spec.create_simulation(
+                rank=rank
+            ).manifest.configuration
+            if canonical(manifest.configuration) != canonical(expected_configuration):
+                raise ValueError(f"Rank {rank} has an incompatible configuration.")
+        elif receipt["payloads"]:
+            raise ValueError(f"Empty rank {rank} supplied a payload.")
+        verified = _receipt(job, rank, assigned, payloads, manifest)
+        if canonical(receipt) != canonical(verified):
+            raise ValueError(f"Invalid receipt for rank {rank}.")
+        receipts.append(verified)
+    for name, directories in expected.items():
+        if set((workspace / name).iterdir()) != directories:
+            raise ValueError("Workspace contains unexpected contributions.")
+    return receipts
+
+
+def _publish(aggregate: Simulation, root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix=".publishing-") as temporary:
+        staged = aggregate._save(Path(temporary))
+        destination = root / staged.relative_to(temporary)
+        if destination.exists():
+            raise FileExistsError(destination)
+        reopened = Simulation.load(staged)
+        if canonical(attrs.asdict(reopened.manifest)) != canonical(
+            attrs.asdict(aggregate.manifest)
+        ):
+            raise ValueError("Saved aggregate metadata changed during publication.")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staged.rename(destination)
+    aggregate._after_persist(destination)
+    return destination
 
 
 def merge_production(work_directory: str | Path, /) -> Path:
-    work_directory = Path(work_directory)
-    spec = load_spec(work_directory)
-    production_directory = work_directory / PRODUCTION_DIRECTORY_NAME
-    _validate_production_ranks(production_directory, spec)
-
-    parameters = cast(dict[str, object], spec.manifest.configuration["parameters"])
-    theory_policy = parameters.get("compute_theory")
-    if theory_policy is not None and not isinstance(theory_policy, bool):
-        raise TypeError("The aggregation theory policy must be a boolean.")
-    aggregate = Simulation.aggregate(production_directory, compute_theory=theory_policy)
-    if aggregate.execution_state is not ExecutionState.COMPLETE:
-        raise RuntimeError("Aggregated simulation is not complete.")
-    aggregate.manifest.configuration.clear()
-    aggregate.manifest.configuration.update(deepcopy(spec.manifest.configuration))
-    final_state = aggregate.manifest.rng["final_state"]
-    bit_generator = aggregate.manifest.rng["bit_generator"]
-    aggregate.manifest.rng.clear()
-    aggregate.manifest.rng.update(
-        {
-            "policy": "numpy.random.SeedSequence",
-            "bit_generator": bit_generator,
-            "seed": json_value(spec.master_seed),
-            "state_policy": "deterministic_child_streams",
-            "spawn_policy": {"production": "spawn_key=(rank,)"},
-            "final_state": final_state,
+    workspace = Path(work_directory)
+    spec, job = _load_job(workspace)
+    try:
+        receipts = _validate_production_ranks(workspace, spec, job)
+        parameters = spec.manifest.configuration["parameters"]
+        theory_policy = parameters.get("compute_theory")
+        if theory_policy is not None and not isinstance(theory_policy, bool):
+            raise TypeError("The aggregation theory policy must be a boolean.")
+        aggregate = Simulation.aggregate(
+            workspace / PRODUCTION_DIRECTORY_NAME, compute_theory=theory_policy
+        )
+        (sequence,) = aggregate.manifest.rng["sequences"]
+        if (
+            aggregate.execution_state is not ExecutionState.COMPLETE
+            or canonical(aggregate.manifest.configuration)
+            != canonical(spec.manifest.configuration)
+            or digest(_plan(aggregate.manifest)) != job["plan"]
+            or sequence["environment"] != job["environment"]
+        ):
+            raise ValueError("Aggregate differs from the prepared job.")
+        draws = sequence["draws"]
+        probes = digest(aggregate.manifest.rng["probes"])
+        start = 0
+        for receipt in receipts:
+            if receipt["count"] and receipt["probes"] != probes:
+                raise ValueError("Aggregate probe values differ from the workers.")
+            end = start + receipt["count"]
+            if digest(draws[start:end]) != receipt["inputs"]:
+                raise ValueError("Aggregate evidence differs from the workers.")
+            start = end
+        if start != len(draws):
+            raise ValueError("Unexpected aggregate membership.")
+        aggregate.manifest.execution["distributed"] = {
+            "scheduler": job["scheduler"],
+            "job_id": job["job_id"],
+            "attempt": job["attempt"],
+            "tasks": spec.tasks,
+            "total_realizs": spec.total_realizs,
+            "receipts": receipts,
         }
-    )
-    aggregate.manifest.execution["distributed"] = {
-        "scheduler": "slurm",
-        "job_id": os.environ.get("SLURM_JOB_ID"),
-        "tasks": spec.tasks,
-        "realizs_per_task": spec.realizs_per_task,
-        "total_realizs": spec.total_realizs,
-        "workspace_policy": "remove_on_success_retain_on_failure",
-    }
-    destination = aggregate.save(spec.directory)
-    if spec.plot:
-        if isinstance(aggregate, TimeDelayStatisticsSimulation):
-            spectral_directory = spec.plot_arguments.get("spectral_statistics_directory")
-            if spectral_directory is not None and not isinstance(spectral_directory, str):
-                raise TypeError(
-                    "Spectral statistics directory must be a nonempty string."
-                )
-            aggregate.plot(destination, spectral_statistics_directory=spectral_directory)
-        else:
-            aggregate.plot(destination)
-
-    if not (work_directory / WORKSPACE_MARKER).is_file():
-        raise ValueError(f"Refusing to remove unmarked workspace `{work_directory}`.")
-    shutil.rmtree(work_directory)
-
+        destination = _publish(aggregate, Path(spec.directory))
+        if spec.plot:
+            aggregate.plot(destination, **spec.plot_arguments)
+        verify_payloads(aggregate.manifest, destination)
+        if _load_job(workspace)[1] != job:
+            raise ValueError("Workspace changed before cleanup.")
+    except Exception as error:
+        with (workspace / "merge-errors.log").open("a", encoding="utf-8") as log:
+            print(type(error).__name__, str(error), file=log)
+        raise
+    shutil.rmtree(workspace)
     return destination
-
-
-def _validate_production_ranks(production_directory: Path, spec: ScientificSpec) -> None:
-    for rank in range(spec.tasks):
-        rank_directory = production_directory / f"job_{rank}_outputs"
-        if not (rank_directory / COMPLETE_MARKER).is_file():
-            raise ValueError(f"Production rank {rank} did not complete.")
-        manifests = tuple(rank_directory.rglob(MANIFEST_FILE_NAME))
-        if len(manifests) != 1:
-            raise ValueError(f"Production rank {rank} must contain exactly one manifest.")
-        manifest = SimulationManifest.create_manifest_from_path(manifests[0])
-        if manifest.configuration != spec.configuration_for_rank(rank):
-            raise ValueError(f"Production rank {rank} has an incompatible configuration.")
-        if manifest.rng["seed"] != json_value(spec.child_seed(rank)):
-            raise ValueError(f"Production rank {rank} has an incompatible seed.")
-        if manifest.dtype != spec.manifest.dtype:
-            raise ValueError(f"Production rank {rank} has incompatible dtypes.")
-
-    expected = {f"job_{rank}_outputs" for rank in range(spec.tasks)}
-    if {path.name for path in production_directory.iterdir()} != expected:
-        raise ValueError("Production directory contains unexpected contributions.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m slurm.runtime")
     subparsers = parser.add_subparsers(dest="command", required=True)
-
-    prepare = subparsers.add_parser("prepare")
-    _ = prepare.add_argument("--work-dir", type=Path, required=True)
-    _ = prepare.add_argument("--spec-json", required=True)
-
-    for command in ("worker", "merge"):
+    for command in ("prepare", "worker", "merge"):
         subparser = subparsers.add_parser(command)
-        _ = subparser.add_argument("--work-dir", type=Path, required=True)
-
+        subparser.add_argument("--work-dir", type=Path, required=True)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    arguments = build_parser().parse_args(argv, namespace=RuntimeArguments())
+    arguments = build_parser().parse_args(argv)
     if arguments.command == "prepare":
         destination = prepare_workspace(
             arguments.work_dir,
-            ScientificSpec.from_json(arguments.spec_json),
+            ScientificSpec.from_json(sys.stdin.read()),
         )
     elif arguments.command == "worker":
         destination = run_production_rank(arguments.work_dir)

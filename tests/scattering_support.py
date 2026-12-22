@@ -19,6 +19,7 @@ from rmtpy.scattering import (
 )
 from rmtpy.simulations import ScatteringCorrelationsSimulation
 from rmtpy.simulations.scattering_correlations import ScatteringCorrelationsData
+from tests.support import inject_stream
 
 
 def build_scattering_simulation(
@@ -85,7 +86,7 @@ def fake_scattering_samples(simulation: ScatteringCorrelationsSimulation, sample
         -ensemble.spectral_radius / 2, ensemble.spectral_radius / 2, ensemble.dimension
     )
     with (
-        patch.object(
+        inject_stream(
             type(ensemble),
             "eigsys_stream",
             return_value=iter(

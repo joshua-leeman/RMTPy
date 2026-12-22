@@ -42,6 +42,7 @@ from tests.support import (
     no_sampling,
     simulation_ensemble,
 )
+from tests.test_elastic_enhancement_factor import build as build_enhancement
 
 RUNNERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "spectral": simulations.run_spectral_statistics_simulation,
@@ -127,28 +128,46 @@ class PersistenceTests(unittest.TestCase):
                     assert_data_equal(self, original, loaded)
 
     def test_public_run_and_load_helpers_round_trip_every_family(self) -> None:
-        for family in FAMILIES:
+        fingerprints = []
+        for family in (*FAMILIES, "enhancement"):
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                configuration = build_simulation(family, coupling_multipliers=(0.5, 1.0))
+                if family == "enhancement":
+                    configuration = build_enhancement(degree=2, realizs=3, seed=123)
+                    run = simulations.run_elastic_enhancement_factor_simulation
+                    load = simulations.load_elastic_enhancement_factor_simulation
+                else:
+                    configuration = build_simulation(
+                        family, coupling_multipliers=(0.5, 1.0)
+                    )
+                    run = RUNNERS[family]
+                    load = LOADERS[family]
                 arguments = {
                     field.name: getattr(configuration, field.name)
                     for field in cast(AttrsFields, attrs.fields(type(configuration)))
                     if field.init
                 }
-                simulation = RUNNERS[family](**arguments, directory=root)
+                arguments["indices"] = (1, 7, 2**32 + 9)
+                simulation = run(**arguments, directory=root)
+                (sequence,) = simulation.manifest.rng["sequences"]
+                draws = sequence["draws"]
+                self.assertEqual(
+                    tuple(draw["index"] for draw in draws), arguments["indices"]
+                )
+                self.assertEqual(simulation.manifest.rng["failures"], [])
+                fingerprints.append(tuple(draw["fingerprint"] for draw in draws))
                 manifest_paths = tuple(Path(root).rglob("manifest.json"))
                 self.assertEqual(len(manifest_paths), 1)
                 directory = manifest_paths[0].parent
                 with no_sampling(), no_references():
-                    restored = LOADERS[family](directory=directory)
+                    restored = load(directory=directory)
                     generic = Simulation.load(directory)
                 for clone in (deepcopy(restored), pickle.loads(pickle.dumps(restored))):
                     for original, copied in zip(simulation, clone, strict=True):
                         assert_data_equal(self, original, copied)
                 self.assertEqual(restored.manifest, simulation.manifest)
                 self.assertEqual(
-                    simulation_ensemble(restored).rng_state,
-                    simulation_ensemble(simulation).rng_state,
+                    simulation_ensemble(restored).sequence,
+                    simulation_ensemble(simulation).sequence,
                 )
                 self.assertEqual(restored.execution_state, ExecutionState.COMPLETE)
                 self.assertIs(type(generic), type(simulation))
@@ -169,6 +188,9 @@ class PersistenceTests(unittest.TestCase):
                 self.assertFalse(tuple(directory.rglob("*.png")))
                 with self.assertRaises(FileExistsError):
                     _ = simulation.save(root)
+
+        self.assertEqual(len(fingerprints), 8)
+        self.assertEqual(len(set(fingerprints)), 1)
 
     def test_unequal_jobs_aggregate_and_round_trip_every_family(self) -> None:
         for family in FAMILIES:
@@ -193,8 +215,9 @@ class PersistenceTests(unittest.TestCase):
                     restored = cast(StatisticsSimulation, Simulation.load(saved))
                 self.assertEqual(combined.realizs, 4)
                 self.assertEqual(combined.execution_state, ExecutionState.COMPLETE)
-                self.assertEqual(combined.manifest.rng["policy"], "aggregate")
-                self.assertIsNone(simulation_ensemble(combined).seed)
+                sequences = combined.manifest.rng["sequences"]
+                self.assertEqual(len(sequences), 2)
+                self.assertEqual(simulation_ensemble(combined).seed, sequences[0]["seed"])
                 self.assertEqual(
                     manifest_section(combined.manifest.execution, "aggregation")[
                         "source_realizs"
@@ -202,8 +225,8 @@ class PersistenceTests(unittest.TestCase):
                     [1, 3],
                 )
                 self.assertEqual(
-                    combined.manifest.rng["seed"],
-                    {"type": "aggregate", "source_seeds": [101, 202]},
+                    {s["seed"]: [d["index"] for d in s["draws"]] for s in sequences},
+                    {101: [1], 202: [1, 2, 3]},
                 )
                 for first, second, pooled, loaded in zip(
                     sources[0], sources[1], combined, restored, strict=True
@@ -282,7 +305,7 @@ class PersistenceTests(unittest.TestCase):
                 elif kind == "state":
                     manifest_section(manifest, "execution")["execution_state"] = "unknown"
                 else:
-                    del manifest_section(manifest, "rng")["final_state"]
+                    del manifest_section(manifest, "rng")["sequences"]
                 _ = manifest_path.write_text(json.dumps(manifest))
                 with self.subTest(kind=kind), self.assertRaises(ValueError):
                     _ = Simulation.load(directory)
@@ -417,9 +440,7 @@ class PersistenceTests(unittest.TestCase):
                     )
                 else:
                     self.assertEqual(restored, seed)
-        ensemble = GOE(
-            num_majoranas=4, seed=np.random.SeedSequence(19), dtype="complex64"
-        )
+        ensemble = GOE(num_majoranas=4, seed=19, stream=17, dtype="complex64")
         simulation = SpectralStatisticsSimulation(ensemble=ensemble, realizs=2)
         simulation.execute()
         with tempfile.TemporaryDirectory() as root:
@@ -429,7 +450,7 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(
                 restored.manifest.dtype, {"real": "float32", "complex": "complex64"}
             )
-            self.assertEqual(restored.ensemble.rng_state, ensemble.rng_state)
+            self.assertEqual(restored.ensemble.sequence, ensemble.sequence)
             configuration = deepcopy(restored.manifest.configuration)
             detached = SimulationManifest(
                 configuration=configuration,

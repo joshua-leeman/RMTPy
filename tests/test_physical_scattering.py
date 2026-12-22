@@ -21,7 +21,12 @@ from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
     WeisskopfEstimateData,
 )
 from rmtpy.simulations.unfolding import TruncatedPolynomialCDFFactory
-from tests.support import assert_data_equal, no_references, no_sampling
+from tests.support import (
+    assert_data_equal,
+    assert_observed_draws,
+    no_references,
+    no_sampling,
+)
 from tests.test_elastic_enhancement_factor import build as build_enhancement
 
 
@@ -209,8 +214,11 @@ class PhysicalScatteringTests(unittest.TestCase):
                         self.assertEqual(stream.call_count, 1)
                         self.assertEqual(rotations.call_count, actual.realizs)
                         self.assertEqual(len(records), actual.realizs)
+                        observed = []
                         for realization, (levels, vectors) in enumerate(
-                            control.compound.ensemble.eigsys_stream(control.realizs)
+                            control.compound.ensemble.eigsys_stream(
+                                control.indices, observe=observed.append
+                            )
                         ):
                             np.testing.assert_array_equal(
                                 records[realization][0], control.energies
@@ -243,9 +251,7 @@ class PhysicalScatteringTests(unittest.TestCase):
                                     control._accumulate_scattering(
                                         matrices, control.results[multiplier]
                                     )
-                        self.assertEqual(
-                            actual.compound.rng_state, control.compound.rng_state
-                        )
+                        assert_observed_draws(self, actual, observed)
                         for measured, independent in zip(actual, control, strict=True):
                             independent.compute_statistics()
                             names = (
@@ -314,7 +320,9 @@ class PhysicalScatteringTests(unittest.TestCase):
                             for data in run
                         )
                     )
-                self.assertEqual(runs[0].compound.rng_state, runs[1].compound.rng_state)
+                self.assertEqual(
+                    runs[0].manifest.rng["sequences"], runs[1].manifest.rng["sequences"]
+                )
                 self.assertEqual(len(tuple(runs[0])), len(tuple(runs[1])))
                 for left, right in zip(*runs, strict=True):
                     assert_data_equal(self, left, right)
@@ -339,10 +347,13 @@ class PhysicalScatteringTests(unittest.TestCase):
                     ),
                 )
                 control = copy.deepcopy(actual)
+                observed = []
                 diagonals = [
                     np.diagonal(s, axis1=1, axis2=2).copy()
                     for s, _ in control.compound.scattering_matrix_stream(
-                        energies=control.energies, realizs=control.realizs
+                        energies=control.energies,
+                        indices=control.indices,
+                        observe=observed.append,
                     )
                 ]
                 actual.execute()
@@ -351,7 +362,7 @@ class PhysicalScatteringTests(unittest.TestCase):
                     np.mean(diagonals, axis=0),
                     atol=2e-6 if dtype == "complex64" else 2e-12,
                 )
-                self.assertEqual(actual.compound.rng_state, control.compound.rng_state)
+                assert_observed_draws(self, actual, observed)
 
     def test_save_load_and_unequal_job_aggregation(self):
         with tempfile.TemporaryDirectory() as root:

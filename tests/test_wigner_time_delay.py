@@ -35,6 +35,7 @@ from tests.support import (
     assert_line,
     build_compound,
     build_resonance_simulation,
+    inject_stream,
     no_sampling,
     resonance_reference_for,
 )
@@ -329,7 +330,7 @@ class DelayIntegrationTests(unittest.TestCase):
                 if reference is None:
                     reference = resonance_reference_for(sim.compound)
                 sim.use_weisskopf_reference(reference)
-                with patch.object(
+                with inject_stream(
                     CompoundEnsemble,
                     "resonances_stream",
                     return_value=iter(poles[start:stop]),
@@ -355,7 +356,7 @@ class DelayIntegrationTests(unittest.TestCase):
             )
             direct = build_resonance_simulation(compound=build_compound(), realizs=5)
             direct.use_weisskopf_reference(reference)
-            with patch.object(
+            with inject_stream(
                 CompoundEnsemble, "resonances_stream", return_value=iter(poles)
             ):
                 direct.execute()
@@ -410,11 +411,12 @@ class DelayIntegrationTests(unittest.TestCase):
         sim = build_resonance_simulation(compound=build_compound(max_degree=1), realizs=1)
         sim.use_weisskopf_reference(resonance_reference_for(sim.compound))
         poles = np.array([-0.15 - 0.4j, 0.3 - 0.07j])
-        with patch.object(
+        with inject_stream(
             CompoundEnsemble, "resonances_stream", return_value=iter((poles,))
         ) as stream:
             sim.execute()
-        stream.assert_called_once_with(realizs=1)
+        stream.assert_called_once()
+        self.assertEqual(tuple(stream.call_args.kwargs["indices"]), (1,))
         self.assertFalse(hasattr(sim.wgt_unfolded_buffers, "resonance_spectrum"))
         self.assertTrue(
             all(

@@ -290,13 +290,13 @@ class PlottingEditTests(PlotTestCase):
 
     def test_survival_asymptotes_follow_only_validated_symmetry_classes(self):
         for ensemble in (
-            GOE(num_majoranas=6),
-            GUE(num_majoranas=6),
-            GSE(num_majoranas=6),
-            Poisson(num_majoranas=6),
-            SYK(num_majoranas=14, q=4, is_even_parity=False),
-            SYK(num_majoranas=16, q=4),
-            SYK(num_majoranas=8, q=2),
+            GOE(seed=123, num_majoranas=6),
+            GUE(seed=123, num_majoranas=6),
+            GSE(seed=123, num_majoranas=6),
+            Poisson(seed=123, num_majoranas=6),
+            SYK(seed=123, num_majoranas=14, q=4, is_even_parity=False),
+            SYK(seed=123, num_majoranas=16, q=4),
+            SYK(seed=123, num_majoranas=8, q=2),
         ):
             context = CDOEstimateSimulation(
                 ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)

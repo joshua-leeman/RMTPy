@@ -701,17 +701,18 @@ Constructors are keyword-only. Their common parameters are:
 | `interaction_strength` | Positive energy scale $`J`$; default 1 |
 | `max_spectral_polynomial_degree` | Largest realization-density truncation; default 4; zero disables variate unfolding |
 | `dtype` | Numerical dtype; default `complex128`, with corresponding real and complex working types |
-| `seed` | Input accepted by `numpy.random.default_rng` |
+| `seed` | Unsigned 128-bit integer required for sampling |
+| `stream` | Unsigned 128-bit integer identifying a sequence within a seed, default 0 |
 
-`matrix_stream()`, `eigsys_stream()`, and `eigvals_stream()` yield one
-Hamiltonian, eigensystem, or spectrum per realization. Poisson's
-`eigvec_ensemble_flag` selects `"GOE"`, `"GUE"`, or `"GSE"`, defaulting to
-`"GUE"`. Its level and eigenvector draws share one generator. The GSE option
+`matrix_stream(indices)`, `eigsys_stream(indices)`, and `eigvals_stream(indices)`
+yield one Hamiltonian, eigensystem, or spectrum per distinct positive global
+index. Poisson's
+`eigvec_ensemble_flag` selects `"GOE"`, `"GUE"`, `"GSE"`, `"BdGC"` or `"BdGD"`, defaulting to
+`"GUE"`. Its levels and eigenvectors use separate random draws. The GSE option
 diagonalizes a GSE draw and assigns sorted uniform positions in adjacent
 doublets. The declared degeneracy is therefore two for this option, although
-its spectral reference remains Poisson. `eigvals_stream()` draws only levels;
-`eigsys_stream()` also consumes the random numbers needed for the eigenvectors,
-so the two streams need not return identical spectra from the same seed.
+its spectral reference remains Poisson. Requesting eigenvectors leaves the
+levels unchanged at every index.
 
 SYK accepts `q` in `{2, 4, 6, 8, 10}`, with `q < num_majoranas`, and selects
 its sector through `is_even_parity`, defaulting to `True`. Storage for the
@@ -839,7 +840,7 @@ ensemble = SYK(
     max_spectral_polynomial_degree=0,
     seed=2025,
 )
-levels = next(ensemble.eigvals_stream(realizs=1)).copy()
+levels = next(ensemble.eigvals_stream(indices=(1,))).copy()
 print(ensemble.dimension, ensemble.universality_class)  # 8, GOE
 print(np.diff(levels).shape)                            # (7,)
 
@@ -847,19 +848,19 @@ compound = SYKCompoundEnsemble(
     ensemble=ensemble,
     num_free_complex_fermions=2,
 )
-poles = next(compound.resonances_stream(realizs=1)).copy()
+poles = next(compound.resonances_stream(indices=(2,))).copy()
 centers, widths = poles.real, -2 * poles.imag
 
 delays, paired_levels = next(
-    compound.time_delays_stream(realizs=1, energies=np.array([0.0]))
+    compound.time_delays_stream(indices=(3,), energies=np.array([0.0]))
 )
 delays, paired_levels = delays.copy(), paired_levels.copy()
 print(compound.num_open_channels, poles.shape)  # 6, (8,)
 print(delays.shape)                            # (1, 6)
 ```
 
-Each stream call draws a fresh Hamiltonian. The pole calculation and the
-delay calculation therefore use different draws; `paired_levels` belongs
+The pole and delay calculations use different indices here. Repeating
+an index reuses the same Hamiltonian. The spectrum `paired_levels` belongs
 to the same draw as `delays` and can be used for realization-specific
 unfolding. Streams can reuse working arrays, so copy values that must
 survive the next iteration.
@@ -913,7 +914,7 @@ print(restored.raw_buffers.levels.histogram[:5])
 
 `execute()` fills the simulation in place and returns `None`. `save()`
 returns the exact run directory. Loading restores the finalized data and
-saved random-generator state. The equivalent function interface exports
+indexed draw records. The equivalent function interface exports
 `run_spectral_statistics_simulation`, `load_spectral_statistics_simulation`,
 and `plot_spectral_statistics_simulation`. Run helpers execute and save,
 return the completed simulation, and default to `plot=False`.
@@ -1480,8 +1481,8 @@ long index labels use a count and hash. Ericson comparison filenames end
 in `_ericson_real_plot.png` or `_ericson_imag_plot.png`. Elastic enhancement
 has its own simulation and archive.
 
-The manifest records the class, constructor configuration, seed policy,
-initial and final RNG states, dtypes, completion state, and timestamp.
+The manifest records the class, constructor configuration, sequences,
+draw indices and fingerprints, dtypes, completion state, and timestamp.
 Each compressed NPZ contains the data-class identity, parameters,
 accumulators, and computed statistics. Loading uses `allow_pickle=False`
 and restores saved curves and errors without resampling. Current loaders
@@ -1660,9 +1661,9 @@ separately scheduled job.
 Call the desired family's `aggregate(superfolder, compute_theory=None)`
 method on a directory whose immediate children are named
 `job_<integer>_outputs`. Each child must contain exactly one saved run of
-that family. Scientific settings and dtypes must match; seeds and realization
-counts may differ. The caller must ensure that worker samples are independent;
-aggregation does not detect repeated random trajectories.
+that family. Scientific settings and dtypes must match. Seeds, streams and
+realization counts may differ. Aggregation checks the numerical environment
+within each sequence and rejects overlapping index ranges for that sequence.
 
 ```python
 from rmtpy.simulations import SpectralStatisticsSimulation
@@ -1689,14 +1690,13 @@ width data must retain a compatible normalization reference.
 The top-level `slurm` package validates a scientific configuration locally
 and generates a batch script. Independent workers draw Hamiltonians, save
 their summaries, and a coordinator merges the results and plots once.
-This example generates and submits a four-task spectral job, with two draws
-per task:
+This four-task spectral job divides eight draws evenly across the workers.
 
 ```bash
 python -m slurm \
   --simulation spectral-statistics \
   --ensemble "{'name': 'SYK', 'q': 4, 'N': 16, 'seed': 123}" \
-  --realizs-per-task 2 \
+  --realizs 8 \
   --directory outputs/slurm_tutorial \
   --job-name syk_smoke \
   --output syk_smoke.slurm \
@@ -1762,16 +1762,13 @@ Supply family options through `--simulation-args`:
 The CLI supports these seven standalone families. CDO is a Python workflow. Local generation constructs
 the scientific objects and checks their constructor inputs. Validations that
 require lazily built matrices or numerical execution can still fail in a worker.
-If no seed is supplied, a generated master seed is recorded. Rank $`r`$
-receives a reproducible NumPy `SeedSequence` with `spawn_key=(r,)`.
+The ensemble requires an explicit master seed. The job specifies a total
+through `--realizs` or a list of global indices through `--indices`. Workers
+receive balanced slices of the sorted indices. Empty ranks return a receipt.
 
-```text
-total realizations = nodes × tasks per node × realizations per task
-```
-
-Each worker samples every requested coupling strength for its assigned draws;
-aggregation pools strengths separately. Workers compute required
-transmission/Weisskopf references and leave expensive correlation integrations
+Each worker samples every requested coupling strength for its assigned draws.
+Aggregation checks coverage and pools strengths separately. Resonance workers
+share the prepared Weisskopf reference. Workers leave expensive correlation integrations
 to the merge. The master `compute_theory` policy determines whether the merge
 finishes them or leaves the combined run ready for a separate theory job.
 For example, transmission arguments can include:
@@ -1807,8 +1804,8 @@ with channel count.
 Numba's first call includes compilation time, which should be separated from
 steady-state timing.
 
-Closed-system and pole eigensolvers call LAPACK directly; their returned
-status codes are currently discarded. The reaction-matrix streams form
+Closed-system and pole eigensolvers check LAPACK status and reject
+nonfinite results. The reaction-matrix streams form
 $`(E-E_n)^{-1}`$ without a real-axis regulator, so an exactly coincident
 probe and closed level can produce nonfinite values even when the physical
 scattering limit exists. Near-pole conditioning and eigensolver residuals
@@ -1825,8 +1822,8 @@ delay histograms additionally distinguish rejected values and normalize by
 all samples. A wider plot axis cannot recover samples omitted by the saved
 histogram support.
 
-Seeds reproduce the NumPy random trajectory within the same software stack
-and sampling order. NumPy, SciPy, Numba, and BLAS/LAPACK versions can affect
+For fixed scientific inputs, the seed, stream and global index determine
+the draw independently of worker allocation. NumPy, SciPy, Numba, and BLAS/LAPACK versions can affect
 bitwise results. Begin with a small dimension, modest realization count,
 and polynomial degree zero; inspect density fits, supports, and theory
 diagnostics before increasing the calculation.

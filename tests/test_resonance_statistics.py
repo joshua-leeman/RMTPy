@@ -1,5 +1,4 @@
 import unittest
-from copy import deepcopy
 from typing import override
 from unittest.mock import patch
 
@@ -17,10 +16,12 @@ from rmtpy.simulations.unfolding import (
 )
 from tests.support import (
     assert_coefficient_histograms,
+    assert_observed_draws,
     bounded_test_matrix,
     build_compound,
     build_resonance_simulation,
     histogram_counts,
+    inject_stream,
 )
 
 
@@ -58,7 +59,7 @@ class ResonanceSamplingTests(unittest.TestCase):
         resonance_centers = poles.real
         resonance_widths = -2 * poles.imag
         ensemble = simulation.compound.ensemble
-        with patch.object(
+        with inject_stream(
             CompoundEnsemble, "resonances_stream", return_value=iter((poles,))
         ):
             returned = simulation.execute()
@@ -138,13 +139,14 @@ class ResonanceSamplingTests(unittest.TestCase):
             compound=build_compound(max_degree=2, seed=314159), realizs=2
         )
         control = build_compound(max_degree=2, seed=314159)
-        initial_rng_state = deepcopy(simulation.compound.rng_state)
-        poles_samples = tuple(control.resonances_stream(realizs=2))
+        observed = []
+        poles_samples = tuple(
+            control.resonances_stream(indices=(1, 2), observe=observed.append)
+        )
         resonance_center_samples = tuple(poles.real for poles in poles_samples)
         simulation.execute()
-        self.assertEqual(simulation.compound.rng_state, control.rng_state)
-        self.assertEqual(simulation.manifest.rng["initial_state"], initial_rng_state)
-        self.assertEqual(simulation.manifest.rng["final_state"], control.rng_state)
+        self.assertEqual(simulation.compound.ensemble.sequence, control.ensemble.sequence)
+        assert_observed_draws(self, simulation, observed)
         coefficient_samples = tuple(
             control.resonance_density.compute_variate_coeffs(resonance_centers)
             for resonance_centers in resonance_center_samples

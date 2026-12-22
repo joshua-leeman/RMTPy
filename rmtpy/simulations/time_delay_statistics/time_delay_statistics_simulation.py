@@ -63,6 +63,7 @@ def run_time_delay_statistics_simulation(
     compound: CompoundEnsemble,
     energies: np.ndarray[tuple[int], np.dtype[np.floating]],
     realizs: int,
+    indices: tuple[int, ...] | None = None,
     coupling_multipliers: object = DEFAULT_COUPLING_MULTIPLIERS,
     raw_log_delay_range: tuple[float, float] = LOG_D_TIME_SUPPORT,
     unfolded_log_delay_range: tuple[float, float] = LOG_D_UNFOLDED_TIME_SUPPORT,
@@ -76,6 +77,7 @@ def run_time_delay_statistics_simulation(
         compound=compound,
         energies=energies,
         realizs=realizs,
+        indices=indices,
         coupling_multipliers=coupling_multipliers,
         raw_log_delay_range=raw_log_delay_range,
         unfolded_log_delay_range=unfolded_log_delay_range,
@@ -380,7 +382,8 @@ class TimeDelayStatisticsSimulation(CouplingSweepSimulation[TimeDelayStatisticsR
             eigenvalues,
         ) in self.compound.reaction_matrix_pair_stream(
             energies=self.energies,
-            realizs=self.realizs,
+            indices=self.indices,
+            observe=self._observe_draw,
         ):
             coefficients = density.compute_variate_coeffs(eigenvalues)
             cdfs = factory.build_interpolators_from_coeffs(coefficients)
@@ -478,4 +481,8 @@ class TimeDelayStatisticsSimulation(CouplingSweepSimulation[TimeDelayStatisticsR
             delays, eigenvectors = np.linalg.eigh(
                 workspace.wigner_smith(reaction, reaction_2, scale)
             )
+        if not np.isfinite(delays).all() or np.any(np.diff(delays, axis=-1) < 0):
+            raise np.linalg.LinAlgError("Invalid delay spectrum")
+        if eigenvectors is not None and not np.isfinite(eigenvectors).all():
+            raise np.linalg.LinAlgError("Invalid delay eigenvectors")
         self._accumulate_time_delays(delays, result, cdfs=cdfs, eigenvectors=eigenvectors)

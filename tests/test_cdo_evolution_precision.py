@@ -25,7 +25,7 @@ from rmtpy.simulations.cdo_estimate.cdo_estimate.cdo_estimate_data import (
 from rmtpy.simulations.cdo_estimate.density_statistics import plotted_loss
 from rmtpy.simulations.form_factors import FormFactorsData
 from tests.cdo_support import reference_for
-from tests.support import assert_data_equal, no_sampling
+from tests.support import assert_data_equal, inject_stream, no_sampling
 
 
 class CDOEvolutionPrecisionTests(unittest.TestCase):
@@ -72,7 +72,7 @@ class CDOEvolutionPrecisionTests(unittest.TestCase):
             reference = reference_for(ensemble)
             records = [
                 (e.copy(), v.copy())
-                for e, v in deepcopy(ensemble).eigsys_stream(realizs=2)
+                for e, v in deepcopy(ensemble).eigsys_stream(indices=(1, 2))
             ]
             originals = [(e.copy(), v.copy()) for e, v in records]
             for precision in ("complex64", "complex128"):
@@ -130,7 +130,7 @@ class CDOEvolutionPrecisionTests(unittest.TestCase):
                         return matmul(first, second, **kwargs)
 
                     with (
-                        patch.object(
+                        inject_stream(
                             ensemble_type, "eigsys_stream", return_value=iter(records)
                         ),
                         patch.object(
@@ -179,7 +179,7 @@ class CDOEvolutionPrecisionTests(unittest.TestCase):
             reference = reference_for(ensemble)
             records = [
                 (e.copy(), v.copy())
-                for e, v in deepcopy(ensemble).eigsys_stream(realizs=16)
+                for e, v in deepcopy(ensemble).eigsys_stream(indices=range(1, 17))
             ]
             simulations = []
             for precision in ("complex64", "complex128"):
@@ -190,7 +190,7 @@ class CDOEvolutionPrecisionTests(unittest.TestCase):
                     coherence_indices=((0, 1), (1, 0)),
                     evolution_dtype=precision,
                 )
-                with patch.object(
+                with inject_stream(
                     ensemble_type, "eigsys_stream", return_value=iter(records)
                 ):
                     simulation.execute()

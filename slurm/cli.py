@@ -18,7 +18,8 @@ class SlurmArguments(argparse.Namespace):
     ensemble: str = ""
     compound: str | None = None
     simulation_args: str = "{}"
-    realizs_per_task: int = 0
+    realizs: int | None = None
+    indices: list[int] | None = None
     directory: str = "outputs"
     job_name: str | None = None
     output: Path | None = None
@@ -64,7 +65,7 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
         "--ensemble",
         "-ens",
         required=True,
-        help="JSON or Python mapping, e.g. \"{'name':'SYK','q':4,'N':32}\".",
+        help="JSON or Python mapping, e.g. \"{'name':'SYK','q':4,'N':32,'seed':231,'stream':0}\".",
     )
     _ = parser.add_argument(
         "--compound",
@@ -80,12 +81,18 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
         default="{}",
         help="Family-specific mapping such as energies or width/channel indices.",
     )
-    _ = parser.add_argument(
-        "--realizs-per-task",
+    request = parser.add_mutually_exclusive_group(required=True)
+    _ = request.add_argument(
+        "--realizs",
         "-r",
         type=int,
-        required=True,
-        help="Monte Carlo realizations executed by every Slurm task.",
+        help="Total number of realizations, starting at global index one.",
+    )
+    _ = request.add_argument(
+        "--indices",
+        nargs="+",
+        type=int,
+        help="Distinct positive global realization indices.",
     )
     _ = parser.add_argument("--directory", "-dir", default="outputs")
     _ = parser.add_argument("--job-name")
@@ -216,7 +223,8 @@ def generate_from_arguments(
         ensemble=ensemble_mapping,
         compound=compound_mapping,
         simulation_arguments=simulation_arguments,
-        realizs_per_task=arguments.realizs_per_task,
+        realizs=arguments.realizs,
+        indices=arguments.indices,
         tasks=cluster.tasks,
         directory=arguments.directory,
         plot=not arguments.no_plot,

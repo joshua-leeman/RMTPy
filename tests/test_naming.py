@@ -23,6 +23,7 @@ class NamingTests(unittest.TestCase):
             for even_parity in (False, True):
                 with self.subTest(q=q, even_parity=even_parity):
                     ensemble = SYK(
+                        seed=123,
                         num_majoranas=12,
                         q=q,
                         is_even_parity=even_parity,
@@ -86,7 +87,7 @@ class NamingTests(unittest.TestCase):
 
     def test_alpha_normalizes_roundoff_without_changing_couplings(self) -> None:
         compound = CompoundEnsemble(
-            num_free_complex_fermions=1, ensemble=GUE(num_majoranas=8)
+            num_free_complex_fermions=1, ensemble=GUE(seed=123, num_majoranas=8)
         )
         original = compound.couplings.copy()
         self.assertEqual(compound.coupling_alpha, 0.0)
@@ -102,7 +103,7 @@ class NamingTests(unittest.TestCase):
 
     def test_zero_and_tiny_physical_couplings_remain_distinct(self) -> None:
         compound = CompoundEnsemble(
-            num_free_complex_fermions=1, ensemble=GUE(num_majoranas=8)
+            num_free_complex_fermions=1, ensemble=GUE(seed=123, num_majoranas=8)
         )
         zero = attrs.evolve(compound, couplings=np.zeros(compound.num_open_channels))
         tiny = attrs.evolve(compound, couplings=1e-200)
@@ -165,6 +166,7 @@ class NamingTests(unittest.TestCase):
     def test_float_parameters_use_the_shared_rule_without_rounding_data(self) -> None:
         strength, width = 1.23456789, 0.23456789
         ensemble = GUE(
+            seed=123,
             num_majoranas=8,
             interaction_strength=strength,
             max_spectral_polynomial_degree=2,

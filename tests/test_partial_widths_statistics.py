@@ -1,7 +1,6 @@
 import unittest
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
 
 import numpy as np
 
@@ -17,6 +16,7 @@ from rmtpy.simulations.partial_widths_statistics.total_width_histogram import (
 from tests.support import (
     build_compound,
     histogram_counts,
+    inject_stream,
 )
 
 type SelectedWidthHistogram = PartialWidthHistogram | TotalWidthHistogram
@@ -42,7 +42,7 @@ class WidthRoutingTests(unittest.TestCase):
             np.array([[2.0, 4.0], [6.0, 8.0]]),
             np.array([[4.0, 8.0], [12.0, 16.0]]),
         )
-        with patch.object(
+        with inject_stream(
             CompoundEnsemble, "partial_widths_stream", return_value=iter(samples)
         ):
             returned = simulation.execute()
@@ -81,7 +81,7 @@ class WidthRoutingTests(unittest.TestCase):
                 )
                 sample = np.full((2, 2), invalid_width)
                 with (
-                    patch.object(
+                    inject_stream(
                         CompoundEnsemble,
                         "partial_widths_stream",
                         return_value=iter((sample,)),

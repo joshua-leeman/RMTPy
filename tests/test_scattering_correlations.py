@@ -315,7 +315,7 @@ class ScatteringSimulationTests(unittest.TestCase):
             attrs.evolve(
                 build_scattering_simulation(), theory_epsilon_over_gamma_w=[0, 0.5]
             )
-        ensemble = GOE(num_majoranas=4)
+        ensemble = GOE(seed=123, num_majoranas=4)
         small = attrs.evolve(
             build_scattering_simulation(),
             compound=CompoundEnsemble(ensemble=ensemble, num_open_channels=2),

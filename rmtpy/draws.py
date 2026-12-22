@@ -1,6 +1,5 @@
-import math
 import struct
-from dataclasses import KW_ONLY, asdict, dataclass
+from dataclasses import KW_ONLY, asdict, dataclass, replace
 from functools import cached_property
 from hashlib import sha256
 
@@ -35,6 +34,25 @@ class Generation:
     @cached_property
     def digest(self) -> bytes:
         return sha256(self.canonical).digest()
+
+
+@dataclass(frozen=True)
+class SYKGeneration(Generation):
+    q: int
+    is_even_parity: bool
+    interaction_strength: float
+
+    @cached_property
+    def model(self):
+        from .ensembles import SYK
+
+        return SYK(
+            num_majoranas=self.num_majoranas,
+            q=self.q,
+            is_even_parity=self.is_even_parity,
+            interaction_strength=self.interaction_strength,
+            dtype=self.precision,
+        )
 
 
 def unsigned(value: int, *, bits: int, name: str) -> int:
@@ -74,17 +92,40 @@ class Sequence:
             raise ValueError("Bind the sequence with plan before drawing")
         index = draw_index(index)
         component = unsigned(component, bits=32, name="component")
-        allowed = (1,) if self.generation.law == "GUE" else (3, 4)
+        allowed = {"Poisson": (3, 4), "SYK": (2,)}.get(self.generation.law, (1,))
         if component not in allowed:
             raise ValueError("Incompatible draw component")
-        packed = (
-            struct.pack("<I", self.generation.format_version)
-            + self.master_seed.to_bytes(16, "little")
-            + self.stream.to_bytes(16, "little")
-            + self.generation.digest
-            + struct.pack("<QI", index, component)
+        return component_key(
+            self.master_seed, self.stream, self.generation.digest, index, component
         )
-        return struct.unpack("<20I", packed)
+
+
+def component_key(
+    seed: int, stream: int, digest: bytes, index: int, component: int
+) -> tuple[int, ...]:
+    seed = unsigned(seed, bits=128, name="seed")
+    stream = unsigned(stream, bits=128, name="stream")
+    index = unsigned(index, bits=64, name="index")
+    component = unsigned(component, bits=32, name="component")
+    if component not in range(1, 6) or (component == 5) != (index == 0):
+        raise ValueError("Only fixed preparation uses index zero")
+    if not isinstance(digest, bytes) or len(digest) != 32:
+        raise ValueError("Expected a SHA-256 digest")
+    packed = (
+        struct.pack("<I", 1)
+        + seed.to_bytes(16, "little")
+        + stream.to_bytes(16, "little")
+        + digest
+        + struct.pack("<QI", index, component)
+    )
+    return struct.unpack("<20I", packed)
+
+
+class DrawError(RuntimeError):
+    def __init__(self, index: int, reason: str):
+        self.index = index
+        self.reason = reason
+        super().__init__(index, reason)
 
 
 @dataclass(frozen=True)
@@ -96,27 +137,41 @@ class Draw:
     matrix: np.ndarray | None = None
     levels: np.ndarray | None = None
     frame_key: tuple[int, ...] | None = None
+    frame_fingerprint: str | None = None
+    coefficient_fingerprint: str | None = None
 
 
 def component_digest(key: tuple[int, ...]) -> str:
     return sha256(struct.pack("<20I", *key)).hexdigest()
 
 
-def level_fingerprint(levels: np.ndarray) -> str:
-    digest = sha256(b"levels\0<f8\0" + struct.pack("<Q", len(levels)))
-    digest.update(levels.astype("<f8", copy=False))
+def vector_fingerprint(name: bytes, values: np.ndarray) -> str:
+    dtype = values.dtype.newbyteorder("<")
+    digest = sha256(
+        name + b"\0" + dtype.str.encode() + b"\0" + struct.pack("<Q", len(values))
+    )
+    digest.update(values.astype(dtype, copy=False))
     return digest.hexdigest()
 
 
+def level_fingerprint(levels: np.ndarray) -> str:
+    return vector_fingerprint(b"levels", levels)
+
+
 def matrix_fingerprint(matrix: np.ndarray) -> str:
-    digest = sha256(b"lower\0<c16\0" + struct.pack("<Q", len(matrix)))
+    dtype = matrix.dtype.newbyteorder("<")
+    digest = sha256(
+        b"lower\0" + dtype.str.encode() + b"\0" + struct.pack("<Q", len(matrix))
+    )
     for column in range(len(matrix)):
         lower = matrix[column:, column]
-        if lower[0].imag != 0 or not np.array_equal(
-            lower[1:], matrix[column, column + 1 :].conj()
+        if (
+            not np.isfinite(lower).all()
+            or lower[0].imag != 0
+            or not np.array_equal(lower[1:], matrix[column, column + 1 :].conj())
         ):
-            raise ValueError("GUE matrix is not Hermitian")
-        digest.update(lower.astype("<c16", copy=False))
+            raise ValueError("Expected a finite Hermitian matrix")
+        digest.update(lower.astype(dtype, copy=False))
     return digest.hexdigest()
 
 
@@ -125,32 +180,81 @@ def _generator(words: tuple[int, ...]) -> np.random.Generator:
     return np.random.Generator(np.random.PCG64DXSM(seed))
 
 
-def draw(sequence: Sequence, *, index: int) -> Draw:
+def draw(
+    sequence: Sequence, *, index: int, frame: bool = False, out: np.ndarray | None = None
+) -> Draw:
+    from .ensembles import MATRIX_BUILDERS
+    from .plans import normal_scale
+
     generation = sequence.generation
     if generation is None:
-        raise ValueError("Bind the sequence with plan before drawing")
+        raise ValueError("Bind the sequence before drawing")
     index = draw_index(index)
     dimension, radius = generation.dimension, generation.radius
+    precision = np.dtype(generation.precision)
+    law = generation.law
+    if law == "Poisson":
+        key = sequence.key(index, 3)
+        frame_key = sequence.key(index, 4)
+        count = dimension // generation.multiplicity
+        uniform = _generator(key).random(count, precision.type)
+        energies = (uniform - 0.5) * (2 * radius)
+        energies.sort()
+        if not np.isfinite(energies).all():
+            raise ValueError("Nonfinite Poisson levels")
+        levels = np.repeat(energies, generation.multiplicity)
+        evidence = Draw(
+            sequence,
+            index,
+            key,
+            level_fingerprint(levels),
+            levels=levels,
+            frame_key=frame_key,
+        )
+        if not frame:
+            if out is not None:
+                raise ValueError("Levels alone require no matrix")
+            return evidence
+        law = generation.frame
+        matrix_key = frame_key
+    else:
+        if frame:
+            raise ValueError("Only Poisson has an independent frame")
+        matrix_key = sequence.key(index, 2 if law == "SYK" else 1)
 
-    if generation.law == "GUE":
-        from .ensembles.gue import build_gue_matrix
+    real = law == "GOE" or (
+        isinstance(generation, SYKGeneration) and generation.model.dyson_index == 1
+    )
+    dtype = precision if real else np.dtype(precision.char.upper())
+    shape = (dimension, dimension)
+    if out is None:
+        out = np.empty(shape, dtype, order="F")
+    if (
+        out.shape != shape
+        or out.dtype != dtype
+        or not out.flags.f_contiguous
+        or not out.flags.writeable
+        or not out.flags.owndata
+    ):
+        raise ValueError("Require owned, writable native column-major matrix storage")
 
-        key = sequence.key(index, 1)
-        sigma = radius / 2 / math.sqrt(2 * dimension)
-        matrix = np.empty((dimension, dimension), dtype=np.complex128, order="F")
-        build_gue_matrix(matrix, np.float64, sigma, _generator(key))
-        return Draw(sequence, index, key, matrix_fingerprint(matrix), matrix=matrix)
-
-    key = sequence.key(index, 3)
-    uniform = _generator(key).random(dimension // 2)
-    pairs = (uniform - 0.5) * (2 * radius)
-    pairs.sort()
-    levels = np.repeat(pairs, 2)
+    rng = _generator(matrix_key)
+    coefficients = None
+    if isinstance(generation, SYKGeneration):
+        coefficients = generation.model.fill_matrix(out, rng)
+    else:
+        sigma = normal_scale(law, radius, dimension)
+        MATRIX_BUILDERS[law](out, precision.type, sigma, rng)
+    fingerprint = matrix_fingerprint(out)
+    if frame:
+        return replace(evidence, matrix=out, frame_fingerprint=fingerprint)
     return Draw(
         sequence,
         index,
-        key,
-        level_fingerprint(levels),
-        levels=levels,
-        frame_key=sequence.key(index, 4),
+        matrix_key,
+        fingerprint,
+        matrix=out,
+        coefficient_fingerprint=vector_fingerprint(b"coefficients", coefficients)
+        if coefficients is not None
+        else None,
     )

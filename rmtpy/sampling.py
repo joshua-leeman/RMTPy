@@ -36,11 +36,26 @@ class Assignment:
     attempt: str
 
 
-def _requested(indices) -> tuple[int, ...]:
+def ordered_indices(indices) -> tuple[int, ...]:
     ordered = tuple(sorted(draw_index(index) for index in indices))
     if not ordered or len(set(ordered)) != len(ordered):
         raise ValueError("Request a nonempty set of distinct draw indices")
     return ordered
+
+
+def _slice(indices: tuple[int, ...], tasks: int, rank: int) -> tuple[int, ...]:
+    length, remainder = divmod(len(indices), tasks)
+    start = rank * length + min(rank, remainder)
+    stop = start + length + (rank < remainder)
+    return indices[start:stop]
+
+
+def partition(indices, *, tasks: int, rank: int) -> tuple[int, ...]:
+    tasks = unsigned(tasks, bits=32, name="tasks")
+    rank = unsigned(rank, bits=32, name="rank")
+    if rank >= tasks:
+        raise ValueError("A rank must be smaller than the positive task count")
+    return _slice(ordered_indices(indices), tasks, rank)
 
 
 def _assignments(
@@ -49,15 +64,12 @@ def _assignments(
     workers = unsigned(workers, bits=32, name="workers")
     if not workers:
         raise ValueError("At least one worker is required")
-    indices = _requested(indices)
+    indices = ordered_indices(indices)
     attempt = attempt or uuid4().hex
-    length, remainder = divmod(len(indices), workers)
-    tasks = []
-    for worker in range(workers):
-        start = worker * length + min(worker, remainder)
-        stop = start + length + (worker < remainder)
-        tasks.append(Assignment(worker, indices[start:stop], attempt))
-    return tuple(tasks)
+    return tuple(
+        Assignment(worker, _slice(indices, workers, worker), attempt)
+        for worker in range(workers)
+    )
 
 
 def _checksum(receipt: Receipt) -> str:

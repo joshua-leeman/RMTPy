@@ -161,12 +161,15 @@ class PlotNotationTests(PlotTestCase):
         baseline = build_simulation("resonance", max_degree=0)
         assert isinstance(baseline, ResonanceStatisticsSimulation)
         for ensemble, label in (
-            (GOE(num_majoranas=8, max_spectral_polynomial_degree=0), "SC"),
-            (GUE(num_majoranas=8, max_spectral_polynomial_degree=0), "SC"),
-            (GSE(num_majoranas=8, max_spectral_polynomial_degree=0), "SC"),
-            (Poisson(num_majoranas=8, max_spectral_polynomial_degree=0), "unif"),
-            (SYK(num_majoranas=8, q=2, max_spectral_polynomial_degree=0), "QH"),
-            (SYK(num_majoranas=8, q=4, max_spectral_polynomial_degree=0), "QH"),
+            (GOE(seed=123, num_majoranas=8, max_spectral_polynomial_degree=0), "SC"),
+            (GUE(seed=123, num_majoranas=8, max_spectral_polynomial_degree=0), "SC"),
+            (GSE(seed=123, num_majoranas=8, max_spectral_polynomial_degree=0), "SC"),
+            (
+                Poisson(seed=123, num_majoranas=8, max_spectral_polynomial_degree=0),
+                "unif",
+            ),
+            (SYK(seed=123, num_majoranas=8, q=2, max_spectral_polynomial_degree=0), "QH"),
+            (SYK(seed=123, num_majoranas=8, q=4, max_spectral_polynomial_degree=0), "QH"),
         ):
             spectral = SpectralStatisticsSimulation(ensemble=ensemble, realizs=17)
             compound: CompoundEnsemble

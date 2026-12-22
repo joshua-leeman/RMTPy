@@ -18,6 +18,7 @@ def _persist_theory(simulation: Simulation, directory: Path) -> None:
             data.save(directory=staged)
             paths.append(data.to_path)
         paths.extend(simulation._save_auxiliary(staged))
+        simulation._bind_payloads(staged, paths)
         simulation._write_manifest(path=staged / MANIFEST_FILE_NAME)
         paths.append(Path(MANIFEST_FILE_NAME))
         for relative in dict.fromkeys(paths):

@@ -120,11 +120,13 @@ class ChannelSelectionTests(unittest.TestCase):
                     ensemble=ensemble, num_open_channels=3, couplings=[0.4, 0.7, 1.0]
                 )
                 control = attrs.evolve(ensemble)
-                values, vectors = next(control.eigsys_stream(1, use_complex_dtype=True))
+                values, vectors = next(
+                    control.eigsys_stream((1,), use_complex_dtype=True)
+                )
                 projected = vectors[:3].conj().T * direct.couplings
                 expected = np.abs(projected) ** 2
                 np.testing.assert_allclose(
-                    next(direct.partial_widths_stream(1)), expected, atol=1e-11
+                    next(direct.partial_widths_stream((1,))), expected, atol=1e-11
                 )
                 self.assertEqual(values.size, direct.ensemble.dimension)
 
@@ -178,13 +180,13 @@ class ChannelSelectionTests(unittest.TestCase):
                     conjugated, expected_columns.conj().T, atol=tolerance
                 )
                 hamiltonian = attrs.evolve(ensemble).generate_matrix(
-                    use_complex_dtype=True
+                    index=1, use_complex_dtype=True
                 )
                 expected_effective = (
                     hamiltonian - 0.5j * expected_columns @ expected_columns.conj().T
                 )
                 np.testing.assert_allclose(
-                    compound.generate_effective_hamiltonian(),
+                    compound.generate_effective_hamiltonian(index=1),
                     expected_effective,
                     atol=tolerance,
                 )
@@ -203,7 +205,7 @@ class ChannelSelectionTests(unittest.TestCase):
                 )
                 fresh = attrs.evolve(compound, ensemble=attrs.evolve(ensemble))
                 scattering, _ = next(
-                    fresh.scattering_matrix_stream(1, energies=np.array([energy]))
+                    fresh.scattering_matrix_stream((1,), energies=np.array([energy]))
                 )
                 scattering_tolerance = 3e-5 if dtype == "complex64" else tolerance
                 np.testing.assert_allclose(
@@ -214,7 +216,7 @@ class ChannelSelectionTests(unittest.TestCase):
                 )
 
     def test_direct_count_symplectic_channels_are_independent_fock_states(self) -> None:
-        ensemble = SYK(num_majoranas=12, q=4)
+        ensemble = SYK(seed=123, num_majoranas=12, q=4)
         for count, strengths in ((3, [1, 1, 1]), (4, [1, 2, 1, 1])):
             with self.subTest(count=count):
                 compound = SYKCompoundEnsemble(
@@ -287,7 +289,7 @@ class ChannelSelectionTests(unittest.TestCase):
                 self.assertEqual(evolved.num_open_channels, compound.num_open_channels)
 
     def test_syk_modes_with_equal_counts_have_distinct_states_and_labels(self) -> None:
-        ensemble = SYK(num_majoranas=6, q=4)
+        ensemble = SYK(seed=123, num_majoranas=6, q=4)
         exact = SYKCompoundEnsemble(
             symmetry_preserving_contacts=False,
             ensemble=ensemble,
@@ -343,7 +345,7 @@ class ChannelSelectionTests(unittest.TestCase):
             ({"num_open_channels": 3}, r"\Lambda=3"),
         ):
             compound = CompoundEnsemble(
-                ensemble=GUE(num_majoranas=8, max_spectral_polynomial_degree=0),
+                ensemble=GUE(seed=123, num_majoranas=8, max_spectral_polynomial_degree=0),
                 **selector,
             )
             simulation = TransmissionCoefficientsSimulation(
@@ -376,7 +378,7 @@ class ChannelSelectionTests(unittest.TestCase):
                 simulation="time-delay-statistics",
                 ensemble=ensemble,
                 simulation_arguments={"energies": [0.13]},
-                realizs_per_task=1,
+                realizs=1,
                 tasks=1,
             )
             with self.subTest(name=name):

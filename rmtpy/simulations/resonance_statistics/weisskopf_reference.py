@@ -10,7 +10,7 @@ from scipy.interpolate import PchipInterpolator
 from ...compounds import CompoundEnsemble
 from ...serialization import json_value
 from ..base_data import Data
-from ..base_simulation import replace_nested_seeds
+from ..base_simulation import physical_inputs
 from ..raw_transmission_theory import RawTransmissionTheory
 from ..transmission_coefficients.transmission_coefficients_theory import (
     PreparedTransmission,
@@ -33,7 +33,7 @@ def reference_signature(
         normalization_method = "pchip"
     compound_source = cast(dict[str, object], json_value(compound))
     settings = {
-        "compound": replace_nested_seeds(compound_source),
+        "compound": physical_inputs(compound_source),
         "real_dtype": compound.ensemble.real_dtype.str,
         "normalization": "local_weisskopf_v2",
         "transmission_model": MODEL_IDENTIFIER,

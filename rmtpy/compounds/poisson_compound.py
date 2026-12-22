@@ -1,10 +1,11 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import cast, override
 
 import attrs
 import numpy as np
 import scipy.linalg
 
+from ..draws import Draw
 from ..ensembles.poisson_ensemble import PoissonEnsemble
 from .base_compound import ComplexHamiltonian, CompoundEnsemble, order_compound_fields
 
@@ -22,11 +23,13 @@ class PoissonCompoundEnsemble(CompoundEnsemble):
     )
 
     @override
-    def effective_hamiltonian_stream(self, realizs: int) -> Iterator[ComplexHamiltonian]:
+    def effective_hamiltonian_stream(
+        self, indices: Sequence[int], *, observe: Callable[[Draw], None] | None = None
+    ) -> Iterator[ComplexHamiltonian]:
         blas_gemm = self._pick_blas_gemm(use_complex_dtype=True)
 
         for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(
-            realizs, use_complex_dtype=True
+            indices, observe=observe, use_complex_dtype=True
         ):
             rotated_coupling_matrix, _ = self._rotate_coupling_matrix_by_eigvecs(
                 eigenvectors

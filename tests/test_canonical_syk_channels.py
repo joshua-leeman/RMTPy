@@ -75,7 +75,7 @@ class CanonicalSYKChannelTests(unittest.TestCase):
                 (w @ w.conj().T).toarray(), [[1e-24]], rtol=tolerance, atol=0
             )
             c.validate_canonical_channels()
-            _, vectors = next(e.eigsys_stream(1))
+            _, vectors = next(e.eigsys_stream((1,)))
             projected, _ = c._rotate_coupling_matrix_by_eigvecs(vectors)
             np.testing.assert_allclose(
                 np.sum(np.abs(projected) ** 2), 1e-24, rtol=tolerance, atol=0
@@ -113,7 +113,7 @@ class CanonicalSYKChannelTests(unittest.TestCase):
                 width = w.conj().T @ w
                 np.testing.assert_allclose(width, width.conj().T, atol=tolerance)
                 self.assertGreaterEqual(np.linalg.eigvalsh(width).min(), -tolerance)
-                levels, vectors = next(e.eigsys_stream(1))
+                levels, vectors = next(e.eigsys_stream((1,)))
                 before = vectors.copy()
                 v, vh = c._rotate_coupling_matrix_by_eigvecs(vectors)
                 np.testing.assert_allclose(vh, (w @ before).T, atol=tolerance)
@@ -192,7 +192,7 @@ class CanonicalSYKChannelTests(unittest.TestCase):
             ),
             ("complex64", "complex128"),
         ):
-            e = SYK(num_majoranas=nm, q=q, is_even_parity=even, dtype=dtype)
+            e = SYK(num_majoranas=nm, q=q, is_even_parity=even, dtype=dtype, seed=871)
             c = SYKCompoundEnsemble(
                 symmetry_preserving_contacts=False,
                 ensemble=e,
@@ -221,7 +221,7 @@ class CanonicalSYKChannelTests(unittest.TestCase):
                 v.conj().T @ m_sim @ v, np.diag(a.contraction(m)), atol=2e-14
             )
             energies = e.spectral_radius * np.array([0.0, 0.63, 1.2])
-            state = copy.deepcopy(e.rng.bit_generator.state)
+            state = copy.deepcopy(e.sequence)
             reduced = predict_transmission(compound=c, energies=energies)
             control = predict_transmission(
                 compound=c, energies=energies, reduce_sectors=False
@@ -238,7 +238,7 @@ class CanonicalSYKChannelTests(unittest.TestCase):
                 atol=1e-8,
                 rtol=1e-6,
             )
-            self.assertEqual(state, e.rng.bit_generator.state)
+            self.assertEqual(state, e.sequence)
 
     def test_provenance_rejects_legacy_openings(self):
         c = SYKCompoundEnsemble(

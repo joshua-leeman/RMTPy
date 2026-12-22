@@ -1,5 +1,4 @@
 import unittest
-from copy import deepcopy
 from typing import override
 from unittest.mock import patch
 
@@ -22,6 +21,7 @@ from rmtpy.simulations.unfolding import (
 )
 from tests.support import (
     assert_coefficient_histograms,
+    assert_observed_draws,
     bounded_test_matrix,
     build_ensemble,
     histogram_counts,
@@ -67,7 +67,7 @@ class SpectralSamplingTests(unittest.TestCase):
         )
         simulation = SpectralStatisticsSimulation(ensemble=ensemble, realizs=2)
         control = attrs.evolve(ensemble)
-        eigenvalue_samples = tuple(control.eigvals_stream(simulation.realizs))
+        eigenvalue_samples = tuple(control.eigvals_stream(simulation.indices))
         simulation.execute()
 
         expected_spacings = tuple(
@@ -100,11 +100,13 @@ class SpectralSamplingTests(unittest.TestCase):
             ensemble=build_ensemble(max_degree=2, seed=314159), realizs=2
         )
         control = build_ensemble(max_degree=2, seed=314159)
-        initial_rng_state = deepcopy(simulation.ensemble.rng_state)
+        observed = []
         cdf_factory = TruncatedPolynomialCDFFactory(
             density=control.spectral_density, degrees=(1, 2)
         )
-        eigenvalue_samples = tuple(control.eigvals_stream(realizs=2))
+        eigenvalue_samples = tuple(
+            control.eigvals_stream(indices=(1, 2), observe=observed.append)
+        )
         coefficient_samples = tuple(
             control.spectral_density.compute_variate_coeffs(eigenvalues)
             for eigenvalues in eigenvalue_samples
@@ -112,9 +114,8 @@ class SpectralSamplingTests(unittest.TestCase):
         returned = simulation.execute()
         self.assertIsNone(returned)
         self.assertEqual(simulation.execution_state, ExecutionState.COMPLETE)
-        self.assertEqual(simulation.ensemble.rng_state, control.rng_state)
-        self.assertEqual(simulation.manifest.rng["initial_state"], initial_rng_state)
-        self.assertEqual(simulation.manifest.rng["final_state"], control.rng_state)
+        self.assertEqual(simulation.ensemble.sequence, control.sequence)
+        assert_observed_draws(self, simulation, observed)
         assert_coefficient_histograms(
             self, simulation.coefficient_buffers, coefficient_samples
         )

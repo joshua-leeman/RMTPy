@@ -62,7 +62,7 @@ class DeterministicTheoryTests(unittest.TestCase):
 
     def test_single_energy_matches_grid_and_theory_never_samples_or_advances_rng(self):
         compound = build_scattering_simulation().compound
-        state = copy.deepcopy(compound.ensemble.rng_state)
+        state = copy.deepcopy(compound.ensemble.sequence)
         with no_sampling():
             inputs = predict_scattering_inputs(
                 compound=compound,
@@ -103,7 +103,7 @@ class DeterministicTheoryTests(unittest.TestCase):
                     np.testing.assert_array_equal(actual[index].value, direct_grid.value)
                 finally:
                     model.clear_cache()
-        self.assertEqual(state, compound.ensemble.rng_state)
+        self.assertEqual(state, compound.ensemble.sequence)
         for invalid in ([], [np.nan], [np.inf]):
             with self.assertRaises(ValueError):
                 self_consistent_transmission(

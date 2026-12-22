@@ -103,6 +103,6 @@ class SpectralFormFactorsOverlay:
             raise ValueError("Ensemble configuration is missing `seed`.")
 
         comparable_parameters = dict(cast(dict[str, object], parameters))
-        del comparable_parameters["seed"]
+        del comparable_parameters["seed"], comparable_parameters["stream"]
 
         return {**configuration, "parameters": comparable_parameters}

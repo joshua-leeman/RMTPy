@@ -82,7 +82,7 @@ class SpectralReference:
 def _physical_configuration(ensemble: ManyBodyEnsemble) -> dict[str, object]:
     configuration = cast(dict[str, object], json_value(ensemble))
     parameters = dict(cast(dict[str, object], configuration["parameters"]))
-    for name in ("seed", "dtype", "max_spectral_polynomial_degree"):
+    for name in ("seed", "stream", "dtype", "max_spectral_polynomial_degree"):
         _ = parameters.pop(name, None)
     if isinstance(ensemble, PoissonEnsemble):
         _ = parameters.pop("eigvec_ensemble_flag", None)

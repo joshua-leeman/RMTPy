@@ -127,7 +127,7 @@ class PlotTests(PlotTestCase):
                 with mock_references():
                     simulation.execute()
                 directory = simulation.save(root)
-                before = deepcopy(simulation_ensemble(simulation).rng_state)
+                before = deepcopy(simulation_ensemble(simulation).sequence)
                 configuration = deepcopy(simulation.manifest.configuration)
                 plotted: dict[str, Plot[Data]] = {}
 
@@ -202,7 +202,7 @@ class PlotTests(PlotTestCase):
                     PLOTTERS[family](directory=directory)
                 self.assertEqual(set(plotted), {data.file_name for data in simulation})
                 self.assertEqual(simulation.manifest.configuration, configuration)
-                self.assertEqual(simulation_ensemble(simulation).rng_state, before)
+                self.assertEqual(simulation_ensemble(simulation).sequence, before)
                 for plot in plotted.values():
                     self.assertIsNot(plot.ensemble, simulation_ensemble(simulation))
 

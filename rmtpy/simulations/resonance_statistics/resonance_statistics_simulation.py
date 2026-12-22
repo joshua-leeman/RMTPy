@@ -92,6 +92,7 @@ def run_resonance_statistics_simulation(
     *,
     compound: CompoundEnsemble,
     realizs: int,
+    indices: tuple[int, ...] | None = None,
     directory: str | Path = DEFAULT_OUTPUT_ROOT,
     plot: bool = False,
     gaussian_window_width_fraction: float = 0.2,
@@ -113,6 +114,7 @@ def run_resonance_statistics_simulation(
     simulation = ResonanceStatisticsSimulation(
         compound=compound,
         realizs=realizs,
+        indices=indices,
         gaussian_window_width_fraction=gaussian_window_width_fraction,
         width_histogram_support=width_histogram_support,
         width_histogram_num_bins=width_histogram_num_bins,
@@ -581,7 +583,9 @@ class ResonanceStatisticsSimulation(Simulation):
             self.raw_transmission_theory.normalization_digest,
         )
 
-        for complex_energies in self.compound.resonances_stream(realizs=self.realizs):
+        for complex_energies in self.compound.resonances_stream(
+            indices=self.indices, observe=self._observe_draw
+        ):
             resonance_centers = complex_energies.real
             resonance_widths = nonnegative_widths(
                 -2 * complex_energies.imag, scale=ensemble.spectral_radius

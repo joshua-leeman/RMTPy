@@ -41,17 +41,20 @@ class SimulationWorkflowTests(unittest.TestCase):
                 with self.subTest(family=family, source=source):
                     simulation = build_simulation(family, source=source)
                     ensemble = simulation_ensemble(simulation)
-                    initial_state = deepcopy(ensemble.rng_state)
+                    sequence = deepcopy(ensemble.sequence)
                     self.assertEqual(simulation.execution_state, ExecutionState.NEW)
                     simulation.execute()
                     self.assertEqual(simulation.execution_state, ExecutionState.COMPLETE)
+                    self.assertEqual(ensemble.sequence, sequence)
+                    (record,) = simulation.manifest.rng["sequences"]
+                    self.assertEqual(record["seed"], sequence.master_seed)
+                    self.assertEqual(record["stream"], sequence.stream)
                     self.assertEqual(
-                        simulation.manifest.rng["initial_state"], initial_state
+                        [draw["index"] for draw in record["draws"]], [1, 2, 3]
                     )
                     self.assertEqual(
-                        simulation.manifest.rng["final_state"], ensemble.rng_state
+                        len({draw["fingerprint"] for draw in record["draws"]}), 3
                     )
-                    self.assertNotEqual(initial_state, ensemble.rng_state)
                     self.assertTrue(all(data.realizs == 3 for data in simulation))
                     if isinstance(
                         simulation,

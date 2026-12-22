@@ -255,10 +255,10 @@ class PlotLimitTests(PlotTestCase):
 
     def test_density_presets_and_caller_limits_survive_configuration(self) -> None:
         for ensemble, upper in (
-            (GOE(num_majoranas=6), 3.25),
-            (Poisson(num_majoranas=6), 3.25),
-            (SYK(num_majoranas=8, q=2), 3.25),
-            (SYK(num_majoranas=8, q=4), 3.25),
+            (GOE(seed=123, num_majoranas=6), 3.25),
+            (Poisson(seed=123, num_majoranas=6), 3.25),
+            (SYK(seed=123, num_majoranas=8, q=2), 3.25),
+            (SYK(seed=123, num_majoranas=8, q=4), 3.25),
         ):
             simulation = SpectralStatisticsSimulation(ensemble=ensemble, realizs=1)
             data = simulation.raw_buffers.levels

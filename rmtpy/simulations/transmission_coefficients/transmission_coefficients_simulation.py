@@ -71,6 +71,7 @@ def run_transmission_coefficients_simulation(
     channel_indices: int | Iterable[int],
     correlation_indices: Iterable[ChannelIndices],
     realizs: int,
+    indices: tuple[int, ...] | None = None,
     coupling_multipliers: object = DEFAULT_COUPLING_MULTIPLIERS,
     compute_theory: bool = True,
     theory_inner_order: int = 64,
@@ -97,6 +98,7 @@ def run_transmission_coefficients_simulation(
         theory_atol=theory_atol,
         theory_rtol=theory_rtol,
         realizs=realizs,
+        indices=indices,
         coupling_multipliers=coupling_multipliers,
     )
     simulation.execute()
@@ -419,7 +421,9 @@ class TransmissionCoefficientsSimulation(
         )
         workspace = ScatteringWorkspace(shape, ensemble.complex_dtype)
         accumulation_seconds = 0.0
-        for eigenvalues, eigenvectors in ensemble.eigsys_stream(realizs=self.realizs):
+        for eigenvalues, eigenvectors in ensemble.eigsys_stream(
+            indices=self.indices, observe=self._observe_draw
+        ):
             coupling, conjugated = self.compound._rotate_coupling_matrix_by_eigvecs(
                 eigenvectors
             )

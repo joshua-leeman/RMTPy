@@ -32,7 +32,7 @@ from rmtpy.simulations.cdo_estimate.mean_state_plots import (
     VonNeumannEntropyPlot,
 )
 from tests.cdo_support import prepared_data, reference_for
-from tests.support import no_sampling
+from tests.support import assert_observed_draws, no_sampling
 
 
 def synthetic_state(samples):
@@ -221,7 +221,7 @@ class SinglePassStatisticsTests(unittest.TestCase):
 
 
 class SinglePassExecutionAndPlotTests(unittest.TestCase):
-    def test_one_sampler_call_and_live_rng_endpoint_for_supported_ensembles(self):
+    def test_one_sampler_call_and_indexed_continuation_for_supported_ensembles(self):
         cases = (
             GOE(num_majoranas=6, dtype="float32"),
             GOE(num_majoranas=6, dtype="float64"),
@@ -234,13 +234,16 @@ class SinglePassExecutionAndPlotTests(unittest.TestCase):
         for base in cases:
             with self.subTest(ensemble=type(base).__name__, dtype=base.dtype):
                 ensemble = attrs.evolve(base, seed=308, max_spectral_polynomial_degree=1)
-                next(ensemble.eigsys_stream(1))
+                next(ensemble.eigsys_stream((1,)))
                 control = attrs.evolve(ensemble)
-                object.__setattr__(control, "rng", deepcopy(ensemble.rng))
-                list(control.eigsys_stream(5))
+                observed = []
+                list(control.eigsys_stream(range(2, 7), observe=observed.append))
                 reference = reference_for(ensemble)
                 simulation = CDOEstimateSimulation(
-                    ensemble=ensemble, realizs=5, spectral_reference=reference
+                    ensemble=ensemble,
+                    realizs=5,
+                    indices=range(2, 7),
+                    spectral_reference=reference,
                 )
                 original = type(ensemble).eigsys_stream
                 with patch.object(
@@ -249,7 +252,7 @@ class SinglePassExecutionAndPlotTests(unittest.TestCase):
                     simulation.execute()
                 self.assertEqual(sampler.call_count, 1)
                 self.assertIs(sampler.call_args.args[0], ensemble)
-                self.assertEqual(ensemble.rng_state, control.rng_state)
+                assert_observed_draws(self, simulation, observed)
                 self.assertTrue(
                     all(
                         d.realizs == 5 and d.batch_degrees_of_freedom == 1
@@ -271,11 +274,11 @@ class SinglePassExecutionAndPlotTests(unittest.TestCase):
 
     def test_two_panel_observables_and_unchanged_data(self):
         data = synthetic_state(samples_for(8))
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(seed=123, num_majoranas=6, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=8, spectral_reference=reference_for(ensemble)
         ).manifest
-        rng_state = deepcopy(ensemble.rng_state)
+        sequence = deepcopy(ensemble.sequence)
         nonuniform = data.populations.copy()
         for populations in (
             np.broadcast_to(np.array([1, 0, 0, 0])[:, None], (4, 5)),
@@ -367,11 +370,11 @@ class SinglePassExecutionAndPlotTests(unittest.TestCase):
             np.testing.assert_array_equal(data.von_neumann_entropy, entropy)
             np.testing.assert_array_equal(data.populations, populations)
             self.assertEqual(data.realizs, 8)
-        self.assertEqual(ensemble.rng_state, rng_state)
+        self.assertEqual(ensemble.sequence, sequence)
 
     def test_deviation_limits_masks_and_overrides(self):
         data = synthetic_state(samples_for(8))
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(seed=123, num_majoranas=6, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=8, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -459,7 +462,7 @@ class SinglePassExecutionAndPlotTests(unittest.TestCase):
 
     def test_reference_bands_exclude_black_baseline(self):
         data = synthetic_state(samples_for(19))
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(seed=123, num_majoranas=6, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=19, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -502,7 +505,7 @@ class SinglePassExecutionAndPlotTests(unittest.TestCase):
 
     def test_trace_limits_use_visible_values_headroom_and_zero_fallback(self):
         data = synthetic_state(samples_for(8))
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(seed=123, num_majoranas=6, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=8, spectral_reference=reference_for(ensemble)
         ).manifest

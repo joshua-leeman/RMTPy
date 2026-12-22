@@ -114,7 +114,7 @@ class AbsorbingScatteringTests(unittest.TestCase):
                 )
             reaction, _ = next(
                 simulation.compound.reaction_matrix_stream(
-                    1, energies=simulation.energies
+                    (1,), energies=simulation.energies
                 )
             )
             scattering = ScatteringWorkspace(
@@ -495,7 +495,9 @@ class FluctuationIntegrationTests(unittest.TestCase):
             data.connected_correlation,
             control.results[1.0].data.connected_correlation,
         )
-        self.assertEqual(simulation.compound.rng_state, control.compound.rng_state)
+        self.assertEqual(
+            simulation.manifest.rng["sequences"], control.manifest.rng["sequences"]
+        )
         self.assertEqual(
             control.results[1.0].data.theory_cross_section_correlation.shape,
             (2, 0, 5),

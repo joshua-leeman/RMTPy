@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import cached_property
+from hashlib import sha256
 from typing import override
 
 import attrs
@@ -21,6 +22,22 @@ class FermionicCompoundEnsemble(CompoundEnsemble):
     @cached_property
     def conjugated_coupling_matrix(self) -> csc_array:
         raise NotImplementedError()
+
+    @property
+    @override
+    def physical_contacts(self) -> dict:
+        columns = self.conjugated_coupling_matrix.conj().T.tocsc(copy=True)
+        columns.sort_indices()
+        return {
+            "representation": "ordered-sparse-columns",
+            "unit": "sqrt(E)",
+            "shape": list(columns.shape),
+            "column_starts": sha256(columns.indptr.astype("<i8")).hexdigest(),
+            "basis_rows": sha256(columns.indices.astype("<i8")).hexdigest(),
+            "amplitudes": sha256(columns.data).hexdigest(),
+            "dtype": columns.data.dtype.str,
+            "model": self.channel_model,
+        }
 
     @cached_property
     def decomposed_width_matrix(self) -> WidthMatrixDecomposed:

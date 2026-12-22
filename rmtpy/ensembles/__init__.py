@@ -1,13 +1,21 @@
 from .base_ensemble import RandomMatrixEnsemble
-from .bdgc import BogoliubovDeGennesCEnsemble
-from .bdgd import BogoliubovDeGennesDEnsemble
-from .goe import GaussianOrthogonalEnsemble
-from .gse import GaussianSymplecticEnsemble
-from .gue import GaussianUnitaryEnsemble
+from .bdgc import BogoliubovDeGennesCEnsemble, build_bdgc_matrix
+from .bdgd import BogoliubovDeGennesDEnsemble, build_bdgd_matrix
+from .goe import GaussianOrthogonalEnsemble, build_goe_matrix
+from .gse import GaussianSymplecticEnsemble, build_gse_matrix
+from .gue import GaussianUnitaryEnsemble, build_gue_matrix
 from .many_body_ensemble import ManyBodyEnsemble
 from .poisson_ensemble import PoissonEnsemble
 from .syk_model import SachdevYeKitaevEnsemble
 from .wigner_dyson_ensemble import WignerDysonEnsemble
+
+MATRIX_BUILDERS = {
+    "GOE": build_goe_matrix,
+    "GUE": build_gue_matrix,
+    "GSE": build_gse_matrix,
+    "BdGC": build_bdgc_matrix,
+    "BdGD": build_bdgd_matrix,
+}
 
 RME = RandomMatrixEnsemble
 BdGC = BogoliubovDeGennesCEnsemble

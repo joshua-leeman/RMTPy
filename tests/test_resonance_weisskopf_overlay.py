@@ -436,16 +436,16 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
                 "theory_epsilon_over_d": [-0.4, 0.0, 0.4],
                 "theory_inner_order": 16,
             },
-            realizs_per_task=2,
+            realizs=4,
             tasks=2,
             directory=self.root / "slurm-results",
             plot=False,
         )
-        workspace = prepare_workspace(self.root / "work", spec)
         workers = []
         with patch.object(
             WeisskopfReference, "compute", wraps=WeisskopfReference.compute
         ) as compute:
+            workspace = prepare_workspace(self.root / "work", spec)
             for rank in range(2):
                 with (
                     patch.dict(os.environ, SLURM_PROCID=str(rank), SLURM_NTASKS="2"),

@@ -72,7 +72,7 @@ class GaussianFiniteOpeningTests(unittest.TestCase):
                 energies = e.spectral_radius * np.array(
                     [-2.0, -1.0, -0.8, 0.0, 0.8, 1.0, 1.05, 1.2, 2.0, 64.0]
                 )
-                state = copy.deepcopy(e.rng_state)
+                state = copy.deepcopy(e.sequence)
                 a = predict_transmission(compound=c, energies=energies)
                 b = predict_transmission(
                     compound=c, energies=energies, reduce_sectors=False
@@ -102,7 +102,7 @@ class GaussianFiniteOpeningTests(unittest.TestCase):
                 )
                 self.assertTrue(np.all(a.diagnostics[:, 0] < 1e-9))
                 np.testing.assert_array_equal(a.diagnostics[:, 1], 0)
-                self.assertEqual(state, e.rng_state)
+                self.assertEqual(state, e.sequence)
 
     def test_uniform_large_setup_has_only_two_or_three_unknowns(self):
         for family, nm in product((GOE, GUE, GSE, BdGC, BdGD), (24, 26, 28)):

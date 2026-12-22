@@ -1,5 +1,5 @@
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from functools import cached_property, partial
 from typing import ClassVar, cast, override
 
@@ -38,15 +38,12 @@ NUM_MAJORANAS_LIMIT_BY_Q: dict[int, int] = {2: 32, 4: 32, 6: 26, 8: 24, 10: 22}
 @numba.njit(boundscheck=False, cache=True, fastmath=True)
 def build_syk_matrix_with_imaginary_prefactor(
     matrix: ComplexHermitianMatrix,
-    real_dtype: type[np.floating],
-    std_dev: float,
+    coefficients: np.ndarray,
     monomials_idxs: QMonomialsIndices,
     monomials_data: QMonomialsDataComplex,
-    rng: np.random.Generator,
 ) -> None:
     num_monomials = monomials_data.shape[0]
     num_nonzeros = monomials_data.shape[1]
-    coefficients = std_dev * rng.standard_normal(num_monomials, real_dtype)
 
     matrix.fill(0.0)
     for i in range(num_monomials):
@@ -58,15 +55,12 @@ def build_syk_matrix_with_imaginary_prefactor(
 @numba.njit(boundscheck=False, cache=True, fastmath=True)
 def build_syk_matrix_without_imaginary_prefactor(
     matrix: RealSymmetricMatrix | ComplexHermitianMatrix,
-    real_dtype: type[np.floating],
-    std_dev: float,
+    coefficients: np.ndarray,
     monomials_idxs: QMonomialsIndices,
     monomials_data: QMonomialsDataReal | QMonomialsDataComplex,
-    rng: np.random.Generator,
 ) -> None:
     num_monomials = monomials_data.shape[0]
     num_nonzeros = monomials_data.shape[1]
-    coefficients = std_dev * rng.standard_normal(num_monomials, real_dtype)
 
     matrix.fill(0.0)
     for i in range(num_monomials):
@@ -194,21 +188,9 @@ class SachdevYeKitaevEnsemble(ManyBodyEnsemble):
         parity = "even" if self.is_even_parity else "odd"
         return f"{super().token_name}_{self.q}_{parity}"
 
-    @override
-    def matrix_stream(
-        self,
-        realizs: int,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
-        matrix = self._allocate_empty_memory_for_matrix(use_complex_dtype)
-        for _ in range(realizs):
-            self._build_matrix(
-                matrix,
-                self.real_dtype.type,
-                self.std_dev,
-                self._decomposed_q_monomials[0],
-                self._decomposed_q_monomials[1],
-                self.rng,
-            )
-            yield matrix
+    def fill_matrix(self, matrix: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        indices, entries = self._decomposed_q_monomials
+        variates = rng.standard_normal(len(entries), self.real_dtype.type)
+        coefficients = np.multiply(variates, self.std_dev, dtype=np.float64)
+        self._build_matrix(matrix, coefficients, indices, entries)
+        return coefficients

@@ -19,7 +19,7 @@ from ...scattering import (
 )
 from ...validators import is_finite_number
 from ..base_data import Data
-from ..base_simulation import DEFAULT_OUTPUT_ROOT
+from ..base_simulation import DEFAULT_OUTPUT_ROOT, Simulation
 from ..correlation_statistics import validate_correlation_compound
 from ..coupling_sweep import (
     DEFAULT_COUPLING_MULTIPLIERS,
@@ -77,6 +77,7 @@ def run_scattering_correlations_simulation(
     correlation_indices: Iterable[ChannelIndices],
     epsilon_over_gamma_w: RealSeries,
     realizs: int,
+    indices: tuple[int, ...] | None = None,
     coupling_multipliers: object = DEFAULT_COUPLING_MULTIPLIERS,
     center_energy: float | None = None,
     absorption: float | None = 0.0,
@@ -100,6 +101,7 @@ def run_scattering_correlations_simulation(
         correlation_indices=correlation_indices,
         epsilon_over_gamma_w=epsilon_over_gamma_w,
         realizs=realizs,
+        indices=indices,
         coupling_multipliers=coupling_multipliers,
         center_energy=center_energy,
         absorption=absorption,
@@ -375,6 +377,11 @@ class ScatteringCorrelationsSimulation(
         object.__setattr__(self, "energy_routes", routes)
 
     @override
+    def _merge_auxiliary(self, source: Simulation) -> None:
+        if not self.energy_routes:
+            self._rebuild_energy_routes()
+
+    @override
     def _load_auxiliary(self, directory: Path) -> None:
         self._rebuild_energy_routes()
 
@@ -397,7 +404,9 @@ class ScatteringCorrelationsSimulation(
         local_shape = (2 * len(self.epsilon_over_gamma_w) - 1, *shape[1:])
         scattering_workspace = ScatteringWorkspace(local_shape, ensemble.complex_dtype)
         accumulation_seconds = 0.0
-        for eigenvalues, eigenvectors in ensemble.eigsys_stream(realizs=self.realizs):
+        for eigenvalues, eigenvectors in ensemble.eigsys_stream(
+            indices=self.indices, observe=self._observe_draw
+        ):
             coupling, conjugated = self.compound._rotate_coupling_matrix_by_eigvecs(
                 eigenvectors
             )

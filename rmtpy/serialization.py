@@ -290,7 +290,7 @@ def numpy_savez_value(
     if value is None:
         return np.array(np.nan, dtype=np.float64)
 
-    if isinstance(value, bool | str):
+    if isinstance(value, bool | str | np.integer):
         return np.array(value)
 
     if isinstance(value, int):

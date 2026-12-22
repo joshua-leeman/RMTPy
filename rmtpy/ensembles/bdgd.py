@@ -1,6 +1,3 @@
-import math
-from collections.abc import Iterator
-from functools import cached_property
 from typing import ClassVar, override
 
 import attrs
@@ -37,10 +34,6 @@ def build_bdgd_matrix(
 class BogoliubovDeGennesDEnsemble(WignerDysonEnsemble):
     initialism: ClassVar[str] = BDGD_INITIALISM
 
-    @cached_property
-    def std_dev(self) -> float:
-        return self.spectral_radius / 2 / math.sqrt(self.dimension)
-
     @property
     @override
     def dyson_index(self) -> int:
@@ -55,15 +48,3 @@ class BogoliubovDeGennesDEnsemble(WignerDysonEnsemble):
     @override
     def token_name(self) -> str:
         return BDGD_TOKEN_NAME
-
-    @override
-    def matrix_stream(
-        self,
-        realizs: int,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> Iterator[ComplexHermitianMatrix]:
-        matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
-        for _ in range(realizs):
-            build_bdgd_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
-            yield matrix

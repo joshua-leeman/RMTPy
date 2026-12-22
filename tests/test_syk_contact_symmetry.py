@@ -75,7 +75,7 @@ class DenseApertureControl:
 class SYKContactSymmetryTests(unittest.TestCase):
     def test_default_and_canonical_option_are_strict_and_reproducible(self):
         e = SYK(q=4, num_majoranas=8, seed=851)
-        state = copy.deepcopy(e.rng.bit_generator.state)
+        state = copy.deepcopy(e.sequence)
         default = SYKCompoundEnsemble(ensemble=e, num_free_complex_fermions=0)
         canonical = SYKCompoundEnsemble(
             ensemble=e, num_free_complex_fermions=0, symmetry_preserving_contacts=False
@@ -86,7 +86,7 @@ class SYKContactSymmetryTests(unittest.TestCase):
         self.assertTrue(default.opening_preserves_antiunitary())
         self.assertFalse(canonical.opening_preserves_antiunitary())
         self.assertNotEqual(default.source_path, canonical.source_path)
-        self.assertEqual(state, e.rng.bit_generator.state)
+        self.assertEqual(state, e.sequence)
         for value in (0, 1, "False", np.bool_(True), None):
             with self.assertRaises(TypeError):
                 SYKCompoundEnsemble(
@@ -163,11 +163,11 @@ class SYKContactSymmetryTests(unittest.TestCase):
                 ensemble=e, num_open_channels=4, couplings=[0.5, 0.5, 0.9, 0.9]
             )
             h = next(
-                SYK(q=4, num_majoranas=nm, seed=1602, dtype=dtype).matrix_stream(1)
+                SYK(q=4, num_majoranas=nm, seed=1602, dtype=dtype).matrix_stream((1,))
             ).copy()
             w = c.conjugated_coupling_matrix.conj().T.toarray()
             energies = e.spectral_radius * np.array([-0.13, 0.0, 0.27])
-            actual, _ = next(c.scattering_matrix_stream(1, energies=energies))
+            actual, _ = next(c.scattering_matrix_stream((1,), energies=energies))
             tolerance = 3e-5 if dtype == "complex64" else 1e-11
             j = np.kron(np.eye(2), [[0, -1], [1, 0]]) if nm == 12 else np.eye(4)
             for energy, s in zip(energies, actual, strict=True):

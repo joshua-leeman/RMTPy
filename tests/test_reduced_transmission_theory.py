@@ -36,7 +36,7 @@ from rmtpy.simulations.transmission_coefficients.transmission_prediction import 
 class GaussianOpticalTests(unittest.TestCase):
     def test_formula_phases_edges_and_no_nonlinear_or_matrix_setup(self):
         for family in (GOE, GUE, GSE, BdGC, BdGD):
-            ensemble = family(num_majoranas=10)
+            ensemble = family(num_majoranas=10, seed=123)
             radius = ensemble.spectral_radius
             amplitudes = np.array([0.0, 1e-100, 0.3, 1.0, 4.0, 1e100])
             compound = CompoundEnsemble(
@@ -46,7 +46,7 @@ class GaussianOpticalTests(unittest.TestCase):
                 symmetry_preserving_contacts=False,
             )
             x = np.array([-4.0, -1.0, -0.99, -0.4, 0.0, 0.4, 0.99, 1.0, 4.0])
-            state = copy.deepcopy(ensemble.rng.bit_generator.state)
+            state = copy.deepcopy(ensemble.sequence)
             with (
                 patch(
                     "rmtpy.simulations.transmission_coefficients.transmission_covariance.ApertureAlgebra",
@@ -97,7 +97,7 @@ class GaussianOpticalTests(unittest.TestCase):
             self.assertTrue(np.isfinite(result.mean_scattering_amplitudes).all())
             self.assertEqual(result.backend, "semicircle-optical")
             self.assertEqual(result.model_identifier, MODEL_IDENTIFIER)
-            self.assertEqual(state, ensemble.rng.bit_generator.state)
+            self.assertEqual(state, ensemble.sequence)
             np.testing.assert_allclose(
                 semicircle_weisskopf(energies=radius * x, compound=compound),
                 expected.sum(axis=0) / (2 * np.pi),

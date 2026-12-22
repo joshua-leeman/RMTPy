@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from functools import cached_property, partial
 from typing import ClassVar, cast, override
 
@@ -18,10 +18,9 @@ from .base_ensemble import RandomMatrixEnsemble
 from .many_body_ensemble import (
     ComplexHermitianMatrix,
     ManyBodyEnsemble,
-    OrthogonalMatrix,
+    Observer,
     RealEigenvalues,
     RealSymmetricMatrix,
-    UnitaryMatrix,
 )
 from .wigner_dyson_ensemble import (
     WIGNER_DYSON_ENSEMBLE_INITIALISMS_BY_NAME,
@@ -81,7 +80,6 @@ class PoissonEnsemble(ManyBodyEnsemble):
         flag = self.eigvec_ensemble_flag
         ensemble_dict["type"] = WIGNER_DYSON_ENSEMBLE_NAMES_BY_INITIALISM[flag]
         ensemble_parameters = cast(dict[str, object], ensemble_dict["parameters"])
-        ensemble_parameters["seed"] = self.rng
         del ensemble_parameters["eigvec_ensemble_flag"]
         return RMT_CONVERTER.structure(ensemble_dict, WignerDysonEnsemble)
 
@@ -109,26 +107,29 @@ class PoissonEnsemble(ManyBodyEnsemble):
     def dyson_index(self) -> int:
         return POISSON_DYSON_INDEX
 
-    def generate_eigenvalues(self) -> RealEigenvalues:
-        degeneracy = self.eigvec_ensemble.eigval_degeneracy
-        eigenvalues = self.rng.random(self.dimension // degeneracy, self.real_dtype.type)
-        eigenvalues -= 0.5
-        eigenvalues *= self.std_dev
-        return np.repeat(np.sort(eigenvalues), degeneracy)
+    def generate_eigenvalues(
+        self, *, index: int, observe: Observer | None = None
+    ) -> RealEigenvalues:
+        return next(self.eigvals_stream((index,), observe=observe))
 
     @override
     def matrix_stream(
         self,
-        realizs: int,
+        indices: Iterable[int],
         *,
         use_complex_dtype: bool = False,
+        observe: Observer | None = None,
     ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
         blas_her = self._pick_blas_her(use_complex_dtype=use_complex_dtype)
         symmetrizer = self._pick_symmetrizer(use_complex_dtype=use_complex_dtype)
-        matrix = self.eigvec_ensemble._allocate_empty_memory_for_matrix(use_complex_dtype)
+        matrix = None
         for eigenvalues, eigenvectors in self.eigsys_stream(
-            realizs, use_complex_dtype=use_complex_dtype
+            indices, use_complex_dtype=use_complex_dtype, observe=observe
         ):
+            if matrix is None:
+                matrix = self.eigvec_ensemble._allocate_empty_memory_for_matrix(
+                    use_complex_dtype
+                )
             matrix.fill(0.0)
             for index in range(self.dimension):
                 blas_her(
@@ -140,28 +141,6 @@ class PoissonEnsemble(ManyBodyEnsemble):
             symmetrizer(matrix)
 
             yield matrix
-
-    @override
-    def eigsys_stream(
-        self,
-        realizs: int,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> Iterator[tuple[RealEigenvalues, OrthogonalMatrix | UnitaryMatrix]]:
-        for _, eigenvectors in self.eigvec_ensemble.eigsys_stream(
-            realizs, use_complex_dtype=use_complex_dtype
-        ):
-            yield self.generate_eigenvalues(), eigenvectors
-
-    @override
-    def eigvals_stream(
-        self,
-        realizs: int,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> Iterator[RealEigenvalues]:
-        for _ in range(realizs):
-            yield self.generate_eigenvalues()
 
     @override
     def porter_thomas_distribution(
@@ -188,10 +167,6 @@ class PoissonEnsemble(ManyBodyEnsemble):
     @override
     def _pick_lapack_geev(self, *, use_complex_dtype: bool = False):
         return self.eigvec_ensemble._pick_lapack_geev(use_complex_dtype=use_complex_dtype)
-
-    @override
-    def _pick_lapack_heev(self, *, use_complex_dtype: bool = False):
-        return self.eigvec_ensemble._pick_lapack_heev(use_complex_dtype=use_complex_dtype)
 
     def _pick_symmetrizer(
         self,

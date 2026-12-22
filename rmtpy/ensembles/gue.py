@@ -1,6 +1,4 @@
 import math
-from collections.abc import Iterator
-from functools import cached_property
 from typing import ClassVar, override
 
 import attrs
@@ -36,23 +34,7 @@ def build_gue_matrix(
 class GaussianUnitaryEnsemble(WignerDysonEnsemble):
     initialism: ClassVar[str] = GUE_INITIALISM
 
-    @cached_property
-    def std_dev(self) -> float:
-        return self.spectral_radius / 2 / math.sqrt(2 * self.dimension)
-
     @property
     @override
     def dyson_index(self) -> int:
         return GUE_DYSON_INDEX
-
-    @override
-    def matrix_stream(
-        self,
-        realizs: int,
-        *,
-        use_complex_dtype: bool = False,
-    ) -> Iterator[ComplexHermitianMatrix]:
-        matrix = self._allocate_empty_complex_hermitian_memory_for_matrix()
-        for _ in range(realizs):
-            build_gue_matrix(matrix, self.real_dtype.type, self.std_dev, self.rng)
-            yield matrix

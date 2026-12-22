@@ -456,7 +456,7 @@ class EnhancementPlotTests(PlotTestCase):
         with self.assertRaisesRegex(ValueError, "wider saved theory support"):
             self.render(simulation, plot_references=references, xlim=(1e-20, 1e20))
 
-    def test_auxiliary_round_trip_and_legacy_replot_do_not_evaluate_theory(self):
+    def test_auxiliary_integrity_and_pending_replot_do_not_evaluate_theory(self):
         simulation = build(degree=0, realizs=4)
         with mock_references():
             simulation.execute()
@@ -464,6 +464,9 @@ class EnhancementPlotTests(PlotTestCase):
             destination = simulation.save(root)
             archive = destination / PLOT_REFERENCE_PATH
             original = archive.read_bytes()
+            pending = attrs.evolve(simulation, compute_theory=False)
+            pending.execute()
+            pending_directory = pending.save(Path(root) / "pending")
             with (
                 no_sampling(),
                 no_references(),
@@ -491,11 +494,15 @@ class EnhancementPlotTests(PlotTestCase):
                 )
                 self.assertEqual(archive.read_bytes(), original)
                 archive.unlink()
-                legacy = load_elastic_enhancement_factor_simulation(directory=destination)
-                self.assertIsNone(legacy.plot_references)
-                legacy.plot(destination)
-                self.assertFalse(archive.exists())
-                copied = legacy.save(Path(root) / "legacy_copy")
+                with self.assertRaisesRegex(ValueError, "payload"):
+                    load_elastic_enhancement_factor_simulation(directory=destination)
+                restored = load_elastic_enhancement_factor_simulation(
+                    directory=pending_directory
+                )
+                self.assertIsNone(restored.plot_references)
+                restored.plot(pending_directory)
+                self.assertFalse((pending_directory / PLOT_REFERENCE_PATH).exists())
+                copied = restored.save(Path(root) / "pending_copy")
                 self.assertFalse((copied / PLOT_REFERENCE_PATH).exists())
 
     def test_custom_ericson_grid_is_extended_without_changing_input_statistics(self):

@@ -63,6 +63,7 @@ def run_spectral_statistics_simulation(
     *,
     ensemble: ManyBodyEnsemble,
     realizs: int,
+    indices: tuple[int, ...] | None = None,
     directory: str | Path = DEFAULT_OUTPUT_ROOT,
     plot: bool = False,
     gaussian_window_width_fraction: float = 0.2,
@@ -71,6 +72,7 @@ def run_spectral_statistics_simulation(
     simulation = SpectralStatisticsSimulation(
         ensemble=ensemble,
         realizs=realizs,
+        indices=indices,
         gaussian_window_width_fraction=gaussian_window_width_fraction,
     )
     simulation.execute()
@@ -265,7 +267,9 @@ class SpectralStatisticsSimulation(Simulation):
         density = self.ensemble.spectral_density
         cdf_factory = self._cdf_factory
 
-        for eigenvalues in self.ensemble.eigvals_stream(realizs=self.realizs):
+        for eigenvalues in self.ensemble.eigvals_stream(
+            indices=self.indices, observe=self._observe_draw
+        ):
             self.raw_buffers.accumulate_eigenvalues(eigenvalues, degeneracy=degeneracy)
 
             variate_coefficients = density.compute_variate_coeffs(eigenvalues)

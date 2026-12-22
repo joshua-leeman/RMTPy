@@ -63,6 +63,7 @@ def run_cdo_estimate_simulation(
     *,
     ensemble: ManyBodyEnsemble,
     realizs: int,
+    indices: tuple[int, ...] | None = None,
     spectral_reference: SpectralReference | str | Path,
     initial_state_index: int = 0,
     coherence_indices: Sequence[tuple[int, int]] = (),
@@ -74,6 +75,7 @@ def run_cdo_estimate_simulation(
     simulation = CDOEstimateSimulation(
         ensemble=ensemble,
         realizs=realizs,
+        indices=indices,
         spectral_reference=spectral_reference,
         initial_state_index=initial_state_index,
         coherence_indices=coherence_indices,
@@ -282,7 +284,7 @@ class CDOEstimateSimulation(Simulation):
         workspace = None
         batches = self._create_batch_accumulators()
         for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(
-            realizs=self.realizs
+            indices=self.indices, observe=self._observe_draw
         ):
             evolution_vectors = self._prepare_evolution_vectors(eigenvectors)
             if workspace is None:

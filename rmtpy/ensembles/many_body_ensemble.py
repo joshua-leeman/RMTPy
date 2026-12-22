@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
 from functools import cached_property
 from typing import cast, override
 
@@ -7,9 +8,11 @@ import attrs
 import numpy as np
 import scipy.linalg
 
+from .. import draws, solves
 from ..conversion import RMT_CONVERTER, SourceDict
 from ..density import MAX_POLYNOMIAL_DEGREE, DensityModel
 from ..grids import Support
+from ..plans import generation_for
 from ..polynomials import FloatFunction, OrthonormalPolynomials
 from ..universal import (
     connected_bulk_sff,
@@ -21,6 +24,7 @@ from ..universal import (
 from ..validators import is_even_number
 from .base_ensemble import RandomMatrixEnsemble
 
+type Observer = Callable[[draws.Draw], None]
 type RealSymmetricMatrix = np.ndarray[tuple[int, int], np.dtype[np.floating]]
 type ComplexHermitianMatrix = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
 type RealEigenvalues = np.ndarray[tuple[int], np.dtype[np.floating]]
@@ -101,6 +105,7 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         return eigval_degeneracy(dyson_index=self.dyson_index)
 
     @property
+    @abstractmethod
     def dyson_index(self) -> int:
         raise NotImplementedError()
 
@@ -113,49 +118,105 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     def latex_name(self) -> str:
         return rf"{super().latex_name}({self.num_majoranas})"
 
-    @abstractmethod
+    @cached_property
+    def sequence(self) -> draws.Sequence:
+        if self.seed is None:
+            raise ValueError("An explicit master seed is required before sampling")
+        return draws.Sequence(
+            self.seed, stream=self.stream, generation=generation_for(self)
+        )
+
+    def _draw_stream(
+        self,
+        indices: Iterable[int],
+        *,
+        vectors: bool,
+        use_complex_dtype: bool,
+        observe: Observer | None,
+    ) -> Iterator[draws.Draw]:
+        request = tuple(draws.draw_index(index) for index in indices)
+        if len(set(request)) != len(request):
+            raise ValueError("Duplicate draw index")
+        sequence = self.sequence
+        frame = vectors and sequence.generation.law == "Poisson"
+        native = promoted = None
+        for index in request:
+            try:
+                item = draws.draw(sequence, index=index, frame=frame, out=native)
+            except (ValueError, FloatingPointError) as error:
+                raise draws.DrawError(index, str(error)) from error
+            native = item.matrix
+            if observe is not None:
+                observe(item)
+            if use_complex_dtype and native is not None and np.isrealobj(native):
+                if promoted is None:
+                    promoted = self._allocate_empty_complex_hermitian_memory_for_matrix()
+                promoted[:] = native
+                item = replace(item, matrix=promoted)
+            yield item
+
     def matrix_stream(
         self,
-        realizs: int,
+        indices: Iterable[int],
         *,
         use_complex_dtype: bool = False,
+        observe: Observer | None = None,
     ) -> Iterator[RealSymmetricMatrix | ComplexHermitianMatrix]:
-        raise NotImplementedError()
+        for item in self._draw_stream(
+            indices, vectors=False, use_complex_dtype=use_complex_dtype, observe=observe
+        ):
+            yield item.matrix
 
     def generate_matrix(
         self,
         *,
+        index: int,
         use_complex_dtype: bool = False,
+        observe: Observer | None = None,
     ) -> RealSymmetricMatrix | ComplexHermitianMatrix:
-        return next(self.matrix_stream(1, use_complex_dtype=use_complex_dtype))
+        return next(
+            self.matrix_stream(
+                (index,), use_complex_dtype=use_complex_dtype, observe=observe
+            )
+        )
+
+    def _solve(self, item: draws.Draw, *, vectors: bool) -> solves.Eigensystem:
+        try:
+            result = solves.eigensystem(item.matrix, vectors=vectors)
+        except (ValueError, np.linalg.LinAlgError) as error:
+            raise solves.SolveError(item.index, str(error), None) from error
+        if result.status != 0 or result.reason != "ok":
+            raise solves.SolveError(item.index, result.reason, result.status)
+        return result
 
     def eigsys_stream(
         self,
-        realizs: int,
+        indices: Iterable[int],
         *,
         use_complex_dtype: bool = False,
+        observe: Observer | None = None,
     ) -> Iterator[tuple[RealEigenvalues, OrthogonalMatrix | UnitaryMatrix]]:
-        lapack_heev = self._pick_lapack_heev(use_complex_dtype=use_complex_dtype)
-        for matrix in self.matrix_stream(realizs, use_complex_dtype=use_complex_dtype):
-            eigenvalues, eigenvectors, _ = cast(
-                tuple[RealEigenvalues, OrthogonalMatrix | UnitaryMatrix, object],
-                lapack_heev(matrix, compute_v=1, overwrite_a=True),
-            )
-            yield eigenvalues, eigenvectors
+        for item in self._draw_stream(
+            indices, vectors=True, use_complex_dtype=use_complex_dtype, observe=observe
+        ):
+            result = self._solve(item, vectors=True)
+            energies = item.levels if item.levels is not None else result.energies
+            yield energies, result.vectors
 
     def eigvals_stream(
         self,
-        realizs: int,
+        indices: Iterable[int],
         *,
         use_complex_dtype: bool = False,
+        observe: Observer | None = None,
     ) -> Iterator[RealEigenvalues]:
-        lapack_heev = self._pick_lapack_heev(use_complex_dtype=use_complex_dtype)
-        for matrix in self.matrix_stream(realizs, use_complex_dtype=use_complex_dtype):
-            eigenvalues, _, _ = cast(
-                tuple[RealEigenvalues, object, object],
-                lapack_heev(matrix, compute_v=0, overwrite_a=True),
-            )
-            yield eigenvalues
+        for item in self._draw_stream(
+            indices, vectors=False, use_complex_dtype=use_complex_dtype, observe=observe
+        ):
+            if item.levels is not None:
+                yield item.levels
+            else:
+                yield self._solve(item, vectors=False).energies
 
     def porter_thomas_distribution(
         self,
@@ -226,8 +287,3 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
     def _pick_lapack_geev(self, *, use_complex_dtype: bool = False):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
         return scipy.linalg.get_lapack_funcs("geev", dtype=matrix_dtype)
-
-    def _pick_lapack_heev(self, *, use_complex_dtype: bool = False):
-        matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
-        routine = "heev" if np.issubdtype(matrix_dtype, np.complexfloating) else "syev"
-        return scipy.linalg.get_lapack_funcs(routine, dtype=matrix_dtype)

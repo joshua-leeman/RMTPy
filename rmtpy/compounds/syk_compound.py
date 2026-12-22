@@ -47,6 +47,14 @@ class SYKCompoundEnsemble(FermionicCompoundEnsemble):
         metadata={"dir_name": "contacts"},
     )
 
+    @property
+    @override
+    def physical_contacts(self) -> dict:
+        return {
+            **super().physical_contacts,
+            "candidate_occupations": self.channel_occupation_masks.tolist(),
+        }
+
     @override
     def format_latex(self, *, coupling_sweep: bool = False) -> str:
         expression = super().format_latex(coupling_sweep=coupling_sweep)

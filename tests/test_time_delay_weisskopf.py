@@ -45,7 +45,7 @@ class WeisskopfReferenceTests(unittest.TestCase):
             realizs=2,
             coupling_multipliers=(0.5, 2.0),
         )
-        rng_state = deepcopy(compound.rng_state)
+        sequence = deepcopy(compound.ensemble.sequence)
 
         def predict(*, energies, compound, reference_model):
             self.assertEqual(reference_model, "ensemble")
@@ -79,7 +79,7 @@ class WeisskopfReferenceTests(unittest.TestCase):
             )
             np.testing.assert_allclose(references[multiplier], expected)
             self.assertFalse(references[multiplier].flags.writeable)
-        self.assertEqual(compound.rng_state, rng_state)
+        self.assertEqual(compound.ensemble.sequence, sequence)
 
     def test_unavailable_references_and_singleton_energy(self):
         compound = build_compound()

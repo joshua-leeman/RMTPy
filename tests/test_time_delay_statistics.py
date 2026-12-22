@@ -1,5 +1,4 @@
 import unittest
-from copy import deepcopy
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
@@ -21,6 +20,7 @@ from rmtpy.simulations.unfolding import (
 )
 from tests.support import (
     as_energy_argument,
+    assert_observed_draws,
     bounded_test_matrix,
     build_compound,
     fake_delay_stream,
@@ -80,14 +80,14 @@ class DelaySamplingTests(unittest.TestCase):
             realizs=2,
         )
         control = build_compound(max_degree=2, seed=314159)
-        initial_rng_state = deepcopy(simulation.compound.rng_state)
+        observed = []
         cdf_factory = TruncatedPolynomialCDFFactory(
             density=control.ensemble.spectral_density, degrees=(1, 2)
         )
         samples: list[np.ndarray] = []
         variate_cdfs_by_sample: list[tuple[PchipInterpolator, ...]] = []
         for time_delays, closed_eigenvalues in control.time_delays_stream(
-            energies=simulation.energies, realizs=2
+            energies=simulation.energies, indices=(1, 2), observe=observed.append
         ):
             samples.append(time_delays.copy())
             coefficients = control.ensemble.spectral_density.compute_variate_coeffs(
@@ -97,9 +97,8 @@ class DelaySamplingTests(unittest.TestCase):
                 cdf_factory.build_interpolators_from_coeffs(coefficients)
             )
         simulation.execute()
-        self.assertEqual(simulation.compound.rng_state, control.rng_state)
-        self.assertEqual(simulation.manifest.rng["initial_state"], initial_rng_state)
-        self.assertEqual(simulation.manifest.rng["final_state"], control.rng_state)
+        self.assertEqual(simulation.compound.ensemble.sequence, control.ensemble.sequence)
+        assert_observed_draws(self, simulation, observed)
         for energy_index, energy in enumerate(simulation.energies):
             raw_samples = tuple(sample[energy_index] for sample in samples)
             raw_histogram = simulation.results[1.0].raw_buffers.time_delays[energy_index]

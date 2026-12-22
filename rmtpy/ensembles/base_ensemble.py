@@ -1,6 +1,4 @@
 import inspect
-from collections.abc import Sequence
-from functools import cached_property
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -13,17 +11,8 @@ from ..conversion import (
     canonicalize_source_dict,
     to_key_of_registry,
 )
+from ..draws import unsigned
 from ..naming import to_latex, to_path
-
-type SeedLike = (
-    None
-    | bytes
-    | int
-    | np.random.SeedSequence
-    | np.random.BitGenerator
-    | np.random.Generator
-    | Sequence[int]
-)
 
 DEFAULT_DTYPE: np.dtype[np.complex128] = np.dtype("complex128")
 
@@ -85,8 +74,14 @@ class RandomMatrixEnsemble:
         default=DEFAULT_DTYPE,
         converter=np.dtype,
     )
-    seed: SeedLike = attrs.field(
+    seed: int | None = attrs.field(
         default=None,
+        converter=attrs.converters.optional(
+            lambda value: unsigned(value, bits=128, name="seed")
+        ),
+    )
+    stream: int = attrs.field(
+        default=0, converter=lambda value: unsigned(value, bits=128, name="stream")
     )
 
     @classmethod
@@ -103,10 +98,6 @@ class RandomMatrixEnsemble:
     ) -> EnsembleType:
         return RMT_CONVERTER.structure(src, cls)
 
-    @cached_property
-    def rng(self) -> np.random.Generator:
-        return np.random.default_rng(self.seed)
-
     @property
     def complex_dtype(self) -> np.dtype[np.complexfloating]:
         return np.dtype(self.dtype.char.upper())
@@ -114,10 +105,6 @@ class RandomMatrixEnsemble:
     @property
     def real_dtype(self) -> np.dtype[np.floating]:
         return np.dtype(self.dtype.char.lower())
-
-    @property
-    def rng_state(self) -> dict[str, object]:
-        return dict(self.rng.bit_generator.state)
 
     @property
     def latex_name(self) -> str:

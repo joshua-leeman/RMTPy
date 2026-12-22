@@ -116,7 +116,7 @@ class SavedScatteringAccuracyTests(unittest.TestCase):
 
         spec = ScientificSpec.create(
             simulation="scattering-correlations",
-            ensemble={"name": "GOE", "N": 8},
+            ensemble={"name": "GOE", "N": 8, "seed": 123},
             compound={"name": "compound", "num_free_complex_fermions": 1},
             simulation_arguments={
                 "correlation_indices": [[0, 1, 0, 1]],
@@ -125,7 +125,7 @@ class SavedScatteringAccuracyTests(unittest.TestCase):
                 "theory_max_inner_order": 128,
                 "theory_on_nonconvergence": "raise",
             },
-            realizs_per_task=1,
+            realizs=1,
             tasks=1,
         )
         child = ScientificSpec.from_json(spec.to_json()).create_simulation(rank=0)
@@ -143,7 +143,9 @@ class SavedScatteringAccuracyTests(unittest.TestCase):
             attrs.evolve(simulation, theory_on_nonconvergence="raise"),
         ]
         self.assertEqual(len({item.to_path for item in variants}), 1)
-        self.assertFalse(any(part.startswith("inner_") for part in simulation.to_path.parts))
+        self.assertFalse(
+            any(part.startswith("inner_") for part in simulation.to_path.parts)
+        )
         self.assertIn("contacts_basis_state", simulation.to_path.parts)
         configurations = [item.manifest.aggregation_configuration for item in variants]
         for index, configuration in enumerate(configurations):

@@ -163,7 +163,9 @@ class DeferredTheoryTests(PlotTestCase):
                 inline.execute()
                 deferred, directory = self.run_deferred(factory, root)
                 self.assertEqual(inline.to_path, deferred.to_path)
-                self.assertEqual(inline._rmg.rng_state, deferred._rmg.rng_state)
+                self.assertEqual(
+                    inline.manifest.rng["sequences"], deferred.manifest.rng["sequences"]
+                )
                 measured = self.measured_snapshot(deferred)
                 metadata = deepcopy(deferred.manifest)
                 with ExitStack() as stack:
@@ -377,7 +379,11 @@ class DeferredTheoryTests(PlotTestCase):
             with self.subTest(factory=factory), tempfile.TemporaryDirectory() as root:
                 sources = []
                 for index in range(2):
-                    run = factory()
+                    template = factory()
+                    first = index * template.realizs + 1
+                    run = attrs.evolve(
+                        template, indices=range(first, first + template.realizs)
+                    )
                     run.execute()
                     run.save(Path(root) / f"job_{index}_outputs")
                     sources.append(run)
@@ -400,7 +406,8 @@ class DeferredTheoryTests(PlotTestCase):
             with tempfile.TemporaryDirectory() as root:
                 for index, policy in enumerate(policies):
                     run = attrs.evolve(
-                        enhancement(degree=0, realizs=3), compute_theory=policy
+                        enhancement(degree=0, realizs=3, seed=42 + index),
+                        compute_theory=policy,
                     )
                     run.execute()
                     run.save(Path(root) / f"job_{index}_outputs")
@@ -466,7 +473,7 @@ class DeferredTheoryTests(PlotTestCase):
                             },
                             compound={"Nf": 1, "v": 0.7},
                             simulation_arguments=arguments,
-                            realizs_per_task=3,
+                            realizs=6,
                             tasks=2,
                             directory=Path(root) / "results",
                             plot=False,

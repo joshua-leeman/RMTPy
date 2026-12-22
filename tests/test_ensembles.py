@@ -2,6 +2,7 @@ import math
 import unittest
 from itertools import combinations
 from typing import cast
+from unittest.mock import patch
 
 import attrs
 import numpy as np
@@ -43,7 +44,9 @@ class EnsembleTests(unittest.TestCase):
                     num_components = 3 if ensemble_type is GOE else 4
                     samples = np.empty((20000, num_components))
                     rotated = np.empty_like(samples)
-                    for index, matrix in enumerate(ensemble.matrix_stream(len(samples))):
+                    for index, matrix in enumerate(
+                        ensemble.matrix_stream(range(1, len(samples) + 1))
+                    ):
                         block = matrix[:2, :2] / ensemble.std_dev
                         transformed = rotation @ block @ rotation.T
                         samples[index, :3] = block[(0, 1, 1), (0, 1, 0)].real
@@ -75,7 +78,9 @@ class EnsembleTests(unittest.TestCase):
                     rotation = np.diag([phase] * halfway + [phase.conjugate()] * halfway)
                     samples = np.empty((20000, 2 * len(rows)))
                     rotated = np.empty_like(samples)
-                    for index, matrix in enumerate(ensemble.matrix_stream(len(samples))):
+                    for index, matrix in enumerate(
+                        ensemble.matrix_stream(range(1, len(samples) + 1))
+                    ):
                         block = matrix[:halfway, halfway:] / ensemble.std_dev
                         entries = block[rows, columns]
                         samples[index] = np.concatenate((entries.real, entries.imag))
@@ -100,11 +105,11 @@ class EnsembleTests(unittest.TestCase):
                 with self.subTest(ensemble=ensemble_type.__name__, dtype=dtype):
                     ensemble = create_ensemble(ensemble_type, dtype=dtype, seed=73)
                     streamed = create_ensemble(ensemble_type, dtype=dtype, seed=73)
-                    matrices = streamed.matrix_stream(3)
+                    matrices = streamed.matrix_stream((1, 2, 3))
                     tolerance = 2e-05 if dtype == "complex64" else 1e-11
                     previous = None
-                    for _ in range(3):
-                        matrix = ensemble.generate_matrix()
+                    for draw_index in range(1, 4):
+                        matrix = ensemble.generate_matrix(index=draw_index)
                         from_stream = next(matrices).copy()
                         self.assertEqual(matrix.shape, (8, 8))
                         expected_dtype = (
@@ -122,8 +127,8 @@ class EnsembleTests(unittest.TestCase):
                         previous = from_stream
                     control = create_ensemble(ensemble_type, dtype=dtype, seed=19)
                     solver = create_ensemble(ensemble_type, dtype=dtype, seed=19)
-                    matrix = control.generate_matrix()
-                    eigenvalues, eigenvectors = next(solver.eigsys_stream(1))
+                    matrix = control.generate_matrix(index=1)
+                    eigenvalues, eigenvectors = next(solver.eigsys_stream((1,)))
                     np.testing.assert_allclose(
                         matrix @ eigenvectors, eigenvectors * eigenvalues, atol=tolerance
                     )
@@ -134,7 +139,7 @@ class EnsembleTests(unittest.TestCase):
     def test_symplectic_and_particle_hole_symmetries(self) -> None:
         for ensemble_type in (GSE, BdGC, BdGD):
             with self.subTest(ensemble=ensemble_type.__name__):
-                matrix = ensemble_type(num_majoranas=8, seed=18).generate_matrix()
+                matrix = ensemble_type(num_majoranas=8, seed=18).generate_matrix(index=1)
                 eigenvalues = np.linalg.eigvalsh(matrix)
                 if ensemble_type is GSE:
                     np.testing.assert_allclose(
@@ -167,8 +172,10 @@ class EnsembleTests(unittest.TestCase):
                         (ensemble.dimension, ensemble.dimension), dtype=np.complex128
                     )
                     variance = math.factorial(q - 1) / num_majoranas ** (q - 1)
-                    coefficients = np.sqrt(variance) * np.random.default_rng(
-                        91
+                    coefficients = np.sqrt(variance) * np.random.Generator(
+                        np.random.PCG64DXSM(
+                            np.random.SeedSequence(ensemble.sequence.key(1, 2))
+                        )
                     ).standard_normal(math.comb(num_majoranas, q))
                     prefactor = 1j if q % 4 == 2 else 1.0
                     for coefficient, selection in zip(
@@ -180,10 +187,12 @@ class EnsembleTests(unittest.TestCase):
                         expected += (
                             prefactor
                             * coefficient
-                            * product[basis.parity_block_slice].toarray()
+                            * product[basis.parity_block_slice]
+                            .toarray()
+                            .astype(np.complex128)
                         )
-                    matrix = ensemble.generate_matrix()
-                    np.testing.assert_allclose(matrix, expected, atol=1e-11)
+                    matrix = ensemble.generate_matrix(index=1)
+                    np.testing.assert_allclose(matrix, expected, atol=1e-11, rtol=0)
                     np.testing.assert_allclose(matrix, matrix.conj().T, atol=1e-11)
                     expected_beta = (
                         0
@@ -205,7 +214,7 @@ class EnsembleTests(unittest.TestCase):
                     degeneracy = 2 if flag == "GSE" else 1
                     self.assertEqual(ensemble.eigval_degeneracy, degeneracy)
                     self.assertEqual(ensemble.dyson_index, 0)
-                    for eigenvalues in ensemble.eigvals_stream(3):
+                    for eigenvalues in ensemble.eigvals_stream((1, 2, 3)):
                         self.assertEqual(eigenvalues.shape, (ensemble.dimension,))
                         self.assertEqual(eigenvalues.dtype, ensemble.real_dtype)
                         self.assertTrue(np.all(np.diff(eigenvalues) >= 0))
@@ -220,7 +229,7 @@ class EnsembleTests(unittest.TestCase):
                                 eigenvalues[::2], eigenvalues[1::2]
                             )
 
-    def test_poisson_preserves_drawn_spectra_and_basis_rng(self) -> None:
+    def test_poisson_preserves_drawn_spectra_and_independent_frame(self) -> None:
         for flag in ("GOE", "GUE", "GSE"):
             for dtype in ("complex64", "complex128"):
                 for use_complex_dtype in (False, True):
@@ -235,17 +244,19 @@ class EnsembleTests(unittest.TestCase):
                         )
                         streamed = attrs.evolve(ensemble)
                         control = attrs.evolve(ensemble)
-                        self.assertIs(ensemble.rng, ensemble.eigvec_ensemble.rng)
+                        self.assertNotEqual(
+                            ensemble.sequence.key(1, 3), ensemble.sequence.key(1, 4)
+                        )
                         matrices = streamed.matrix_stream(
-                            3, use_complex_dtype=use_complex_dtype
+                            (1, 2, 3), use_complex_dtype=use_complex_dtype
                         )
                         eigensystems = control.eigsys_stream(
-                            3, use_complex_dtype=use_complex_dtype
+                            (1, 2, 3), use_complex_dtype=use_complex_dtype
                         )
                         tolerance = 2e-05 if dtype == "complex64" else 1e-11
-                        for _ in range(3):
+                        for draw_index in range(1, 4):
                             matrix = ensemble.generate_matrix(
-                                use_complex_dtype=use_complex_dtype
+                                index=draw_index, use_complex_dtype=use_complex_dtype
                             )
                             eigenvalues, eigenvectors = next(eigensystems)
                             expected_dtype = (
@@ -286,7 +297,7 @@ class EnsembleTests(unittest.TestCase):
                     zeros = np.zeros_like(identity)
                     symplectic_form = np.block([[zeros, identity], [-identity, zeros]])
                     tolerance = 2e-05 if dtype == "complex64" else 1e-11
-                    matrix = ensemble.generate_matrix()
+                    matrix = ensemble.generate_matrix(index=1)
                     eigenvalues = np.linalg.eigvalsh(matrix)
                     np.testing.assert_allclose(matrix, matrix.conj().T, atol=tolerance)
                     np.testing.assert_allclose(
@@ -310,22 +321,33 @@ class EnsembleTests(unittest.TestCase):
                             seed=12,
                         )
                         self.assertEqual(
-                            len(list(ensemble.eigvals_stream(realizs))), realizs
+                            len(list(ensemble.eigvals_stream(range(1, realizs + 1)))),
+                            realizs,
                         )
                         self.assertEqual(
-                            len(list(ensemble.eigsys_stream(realizs))), realizs
+                            len(list(ensemble.eigsys_stream(range(1, realizs + 1)))),
+                            realizs,
                         )
                         self.assertEqual(
-                            len(list(ensemble.matrix_stream(realizs))), realizs
+                            len(list(ensemble.matrix_stream(range(1, realizs + 1)))),
+                            realizs,
                         )
 
     def test_physical_scale_and_invalid_ensemble_parameters(self) -> None:
         for ensemble_type in (GOE, GUE, GSE, BdGC, BdGD, Poisson, SYK):
             first = create_ensemble(ensemble_type, seed=9)
             scaled = create_ensemble(ensemble_type, interaction_strength=2.0, seed=9)
-            np.testing.assert_allclose(
-                scaled.generate_matrix(), 2 * first.generate_matrix(), atol=1e-11
-            )
+            self.assertNotEqual(first.sequence.generation, scaled.sequence.generation)
+
+            def fixed_variates(key):
+                return np.random.default_rng(102 + key[-1])
+
+            with patch("rmtpy.draws._generator", side_effect=fixed_variates):
+                np.testing.assert_allclose(
+                    scaled.generate_matrix(index=1),
+                    2 * first.generate_matrix(index=1),
+                    atol=1e-11,
+                )
         for num_majoranas, q in ((5, 2), (4, 4), (8, 3), (8, 12), (28, 6)):
             with (
                 self.subTest(num_majoranas=num_majoranas, q=q),

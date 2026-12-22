@@ -138,7 +138,9 @@ class SweepTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 baseline = CompoundEnsemble(
                     num_free_complex_fermions=1,
-                    ensemble=GUE(num_majoranas=8, max_spectral_polynomial_degree=1),
+                    ensemble=GUE(
+                        seed=123, num_majoranas=8, max_spectral_polynomial_degree=1
+                    ),
                 )
                 simulation = attrs.evolve(build(kind), compound=baseline)
                 self.assertNotIn("alpha_", str(simulation.to_path))
@@ -186,7 +188,7 @@ class SweepTests(unittest.TestCase):
             isolated.results[10.0].raw_buffers.time_delays[0].output_subdirectory,
         )
         baseline = CompoundEnsemble(
-            num_free_complex_fermions=1, ensemble=GUE(num_majoranas=8)
+            num_free_complex_fermions=1, ensemble=GUE(seed=123, num_majoranas=8)
         )
         with self.assertRaisesRegex(ValueError, "indistinguishable normalized alpha"):
             _ = attrs.evolve(
@@ -256,7 +258,8 @@ class SweepTests(unittest.TestCase):
                         control = attrs.evolve(control, compound=scaled)
                         control.execute()
                         self.assertEqual(
-                            sweep.compound.rng_state, control.compound.rng_state
+                            sweep.manifest.rng["sequences"],
+                            control.manifest.rng["sequences"],
                         )
                         for actual, expected in zip(
                             tuple(result), tuple(control), strict=True
@@ -294,7 +297,9 @@ class SweepTests(unittest.TestCase):
         first, second = build("delay"), build("delay", factors=(10, 1, 0.1))
         first.execute()
         second.execute()
-        self.assertEqual(first.compound.rng_state, second.compound.rng_state)
+        self.assertEqual(
+            first.manifest.rng["sequences"], second.manifest.rng["sequences"]
+        )
         for factor in first.results:
             for left, right in zip(
                 tuple(first.results[factor]),
@@ -305,7 +310,9 @@ class SweepTests(unittest.TestCase):
                 assert isinstance(right, TimeDelayHistogram)
                 np.testing.assert_array_equal(left.counts, right.counts)
         c = compound()
-        k, k2, _ = next(c.reaction_matrix_pair_stream(1, energies=np.array([0.0, 0.2])))
+        k, k2, _ = next(
+            c.reaction_matrix_pair_stream((1,), energies=np.array([0.0, 0.2]))
+        )
         k_before, k2_before = k.copy(), k2.copy()
         workspace = ScatteringWorkspace(k.shape, k.dtype, delay=True)
         for factor in (0.01, 100, 1):
@@ -340,14 +347,14 @@ class SweepTests(unittest.TestCase):
         for factory in factories:
             base = factory()
             k, k2, _ = next(
-                base.reaction_matrix_pair_stream(1, energies=np.array([0.12]))
+                base.reaction_matrix_pair_stream((1,), energies=np.array([0.12]))
             )
             workspace = ScatteringWorkspace(k.shape, k.dtype, delay=True)
             for factor in (0.01, 10, 100):
                 control = factory()
                 control = attrs.evolve(control, couplings=factor * control.couplings)
                 expected, _ = next(
-                    control.time_delays_stream(1, energies=np.array([0.12]))
+                    control.time_delays_stream((1,), energies=np.array([0.12]))
                 )
                 np.testing.assert_allclose(
                     workspace.delays(k, k2, factor**2), expected, atol=1e-10, rtol=2e-8

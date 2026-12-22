@@ -21,6 +21,7 @@ from ..conversion import (
     to_key_of_registry,
 )
 from ..density import DensityModel
+from ..draws import Draw, draw_index
 from ..ensembles import SachdevYeKitaevEnsemble
 from ..ensembles.many_body_ensemble import (
     ComplexHermitianMatrix,
@@ -31,6 +32,7 @@ from ..ensembles.many_body_ensemble import (
 )
 from ..ensembles.poisson_ensemble import PoissonEnsemble
 from ..naming import build_hashed_id, format_fixed_decimal, number_token, to_path
+from ..solves import SolveError
 from ..universal import time_delay_pdf
 from ._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
 
@@ -267,11 +269,21 @@ class CompoundEnsemble:
             )
 
     @property
+    def physical_contacts(self) -> dict:
+        return {
+            "representation": "ordered-coordinate-columns",
+            "unit": "sqrt(E)",
+            "dimension": self.ensemble.dimension,
+            "basis_rows": self._basis_contact_indices.tolist(),
+            "amplitudes": self.couplings.tolist(),
+            "dtype": self.couplings.dtype.str,
+            "model": self.channel_model,
+        }
+
+    @property
     def _contact_dyson_index(self) -> int:
         if isinstance(self.ensemble, PoissonEnsemble):
-            return {"GOE": 1, "GUE": 2, "GSE": 4}[
-                self.ensemble.eigvec_ensemble_flag.upper()
-            ]
+            return self.ensemble.eigvec_ensemble.dyson_index
         return self.ensemble.dyson_index
 
     @cached_property
@@ -350,10 +362,6 @@ class CompoundEnsemble:
         return rf"$\Lambda={self.num_open_channels}$"
 
     @property
-    def rng_state(self) -> dict[str, object]:
-        return dict(self.ensemble.rng.bit_generator.state)
-
-    @property
     def latex_name(self) -> str:
         return self.ensemble.latex_name
 
@@ -417,35 +425,59 @@ class CompoundEnsemble:
 
         return self.source_path / f"alpha_{number_token(self.coupling_alpha)}"
 
-    def generate_effective_hamiltonian(self) -> ComplexHamiltonian:
-        return next(self.effective_hamiltonian_stream(1))
+    def generate_effective_hamiltonian(self, *, index: int) -> ComplexHamiltonian:
+        return next(self.effective_hamiltonian_stream((index,)))
 
-    def effective_hamiltonian_stream(self, realizs: int) -> Iterator[ComplexHamiltonian]:
-        for hamiltonian in self.ensemble.matrix_stream(realizs, use_complex_dtype=True):
+    def effective_hamiltonian_stream(
+        self, indices: Sequence[int], *, observe: Callable[[Draw], None] | None = None
+    ) -> Iterator[ComplexHamiltonian]:
+        for hamiltonian in self.ensemble.matrix_stream(
+            indices, observe=observe, use_complex_dtype=True
+        ):
             self._add_width_matrix(cast(ComplexHermitianMatrix, hamiltonian))
             yield cast(ComplexHamiltonian, hamiltonian)
 
-    def resonances_stream(self, realizs: int) -> Iterator[ComplexEigenvalues]:
+    def resonances_stream(
+        self, indices: Sequence[int], *, observe: Callable[[Draw], None] | None = None
+    ) -> Iterator[ComplexEigenvalues]:
         lapack_geev = self._pick_lapack_geev(use_complex_dtype=True)
 
-        for effective_hamiltonian in self.effective_hamiltonian_stream(realizs):
-            resonances, _, _, _ = cast(
-                tuple[ComplexEigenvalues, object, object, object],
+        indices = tuple(draw_index(index) for index in indices)
+        matrices = self.effective_hamiltonian_stream(indices, observe=observe)
+        for index, effective_hamiltonian in zip(indices, matrices, strict=True):
+            resonances, _, _, status = cast(
+                tuple[ComplexEigenvalues, object, object, int],
                 lapack_geev(
                     effective_hamiltonian, compute_vl=0, compute_vr=0, overwrite_a=True
                 ),
             )
+            if type(status) is not int:
+                raise SolveError(index, "missing geev status", None)
+            if status != 0:
+                raise SolveError(index, "geev", status)
+            if resonances.shape != (self.ensemble.dimension,):
+                raise SolveError(index, "geev shape", status)
+            if resonances.dtype != self.ensemble.complex_dtype:
+                raise SolveError(index, "geev precision", status)
+            if not np.isfinite(resonances).all():
+                raise SolveError(index, "nonfinite resonances", status)
             yield resonances
 
-    def resonance_real_parts_stream(self, realizs: int) -> Iterator[RealEigenvalues]:
-        for resonances in self.resonances_stream(realizs=realizs):
+    def resonance_real_parts_stream(
+        self, indices: Sequence[int], *, observe: Callable[[Draw], None] | None = None
+    ) -> Iterator[RealEigenvalues]:
+        for resonances in self.resonances_stream(indices=indices, observe=observe):
             yield np.real(resonances)
 
     def partial_widths_stream(
         self,
-        realizs: int,
+        indices: Sequence[int],
+        *,
+        observe: Callable[[Draw], None] | None = None,
     ) -> Iterator[np.ndarray[tuple[int, int], np.dtype[np.floating]]]:
-        for _, eigenvectors in self.ensemble.eigsys_stream(realizs=realizs):
+        for _, eigenvectors in self.ensemble.eigsys_stream(
+            indices=indices, observe=observe
+        ):
             rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
                 self._rotate_coupling_matrix_by_eigvecs(eigenvectors)
             )
@@ -455,8 +487,9 @@ class CompoundEnsemble:
 
     def reaction_matrix_stream(
         self,
-        realizs: int,
+        indices: Sequence[int],
         *,
+        observe: Callable[[Draw], None] | None = None,
         energies: np.ndarray[tuple[int], np.dtype[np.floating | np.complexfloating]],
     ) -> Iterator[tuple[MatrixFloatFunction, RealEigenvalues]]:
         workspace = ReactionMatrixWorkspace(
@@ -466,7 +499,9 @@ class CompoundEnsemble:
             complex_energies=np.iscomplexobj(energies),
         )
 
-        for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(realizs=realizs):
+        for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(
+            indices=indices, observe=observe
+        ):
             rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
                 self._rotate_coupling_matrix_by_eigvecs(eigenvectors)
             )
@@ -483,8 +518,9 @@ class CompoundEnsemble:
 
     def reaction_matrix_pair_stream(
         self,
-        realizs: int,
+        indices: Sequence[int],
         *,
+        observe: Callable[[Draw], None] | None = None,
         energies: np.ndarray[tuple[int], np.dtype[np.floating]],
     ) -> Iterator[tuple[MatrixFloatFunction, MatrixFloatFunction, RealEigenvalues]]:
         resolvent = np.empty(
@@ -503,7 +539,9 @@ class CompoundEnsemble:
             order="C",
         )
 
-        for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(realizs=realizs):
+        for eigenvalues, eigenvectors in self.ensemble.eigsys_stream(
+            indices=indices, observe=observe
+        ):
             rotated_coupling_matrix, rotated_conjugated_coupling_matrix = (
                 self._rotate_coupling_matrix_by_eigvecs(eigenvectors)
             )
@@ -537,8 +575,9 @@ class CompoundEnsemble:
 
     def scattering_matrix_stream(
         self,
-        realizs: int,
+        indices: Sequence[int],
         *,
+        observe: Callable[[Draw], None] | None = None,
         energies: np.ndarray[tuple[int], np.dtype[np.floating | np.complexfloating]],
     ) -> Iterator[tuple[MatrixFloatFunction, RealEigenvalues]]:
         workspace = ScatteringWorkspace(
@@ -546,14 +585,15 @@ class CompoundEnsemble:
             self.ensemble.complex_dtype,
         )
         for reaction_matrix, eigenvalues in self.reaction_matrix_stream(
-            realizs, energies=energies
+            indices, energies=energies, observe=observe
         ):
             yield workspace.scattering(reaction_matrix), eigenvalues
 
     def wigner_smith_matrix_stream(
         self,
-        realizs: int,
+        indices: Sequence[int],
         *,
+        observe: Callable[[Draw], None] | None = None,
         energies: np.ndarray[tuple[int], np.dtype[np.floating]],
     ) -> Iterator[tuple[MatrixFloatFunction, RealEigenvalues]]:
         workspace = ScatteringWorkspace(
@@ -562,20 +602,24 @@ class CompoundEnsemble:
             delay=True,
         )
         for reaction, reaction_2, eigenvalues in self.reaction_matrix_pair_stream(
-            realizs, energies=energies
+            indices, energies=energies, observe=observe
         ):
             yield workspace.wigner_smith(reaction, reaction_2), eigenvalues
 
     def time_delays_stream(
         self,
-        realizs: int,
+        indices: Sequence[int],
         *,
+        observe: Callable[[Draw], None] | None = None,
         energies: np.ndarray[tuple[int], np.dtype[np.floating]],
     ) -> Iterator[tuple[TimeDelays, RealEigenvalues]]:
         for delay_matrix, eigenvalues in self.wigner_smith_matrix_stream(
-            realizs, energies=energies
+            indices, energies=energies, observe=observe
         ):
-            yield np.linalg.eigvalsh(delay_matrix), eigenvalues
+            delays = np.linalg.eigvalsh(delay_matrix)
+            if not np.isfinite(delays).all() or np.any(np.diff(delays, axis=-1) < 0):
+                raise np.linalg.LinAlgError("Invalid delay spectrum")
+            yield delays, eigenvalues
 
     def time_delay_pdf(
         self,

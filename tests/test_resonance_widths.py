@@ -137,9 +137,12 @@ class WeisskopfInterpolationTests(unittest.TestCase):
         reference = resonance_reference_for(simulation.compound)
         self.assertFalse(simulation.compute_theory)
 
-        def poles(*, realizs):
+        source = simulation.compound.resonances_stream
+
+        def poles(*, indices, observe):
             self.assertTrue(simulation.raw_transmission_theory.theory_computed)
-            yield np.array([-0.1 - 0.05j, 0.2 - 0.1j])
+            for _ in source(indices, observe=observe):
+                yield np.array([-0.1 - 0.05j, 0.2 - 0.1j])
 
         with (
             patch.object(
@@ -290,13 +293,13 @@ class WidthReferenceTests(unittest.TestCase):
         for flag, beta in (("GOE", 1), ("GUE", 2), ("GSE", 4)):
             compound = PoissonCompoundEnsemble(
                 num_free_complex_fermions=1,
-                ensemble=Poisson(num_majoranas=8, eigvec_ensemble_flag=flag),
+                ensemble=Poisson(seed=123, num_majoranas=8, eigvec_ensemble_flag=flag),
                 couplings=0.5,
             )
             self.assertEqual(width_reference_parameters(compound), (beta, 4, None))
         compound = PoissonCompoundEnsemble(
             num_free_complex_fermions=1,
-            ensemble=Poisson(num_majoranas=6, eigvec_ensemble_flag="GSE"),
+            ensemble=Poisson(seed=123, num_majoranas=6, eigvec_ensemble_flag="GSE"),
             couplings=0.5,
             symmetry_preserving_contacts=False,
         )
@@ -357,7 +360,7 @@ class ResonancePDFPlotTests(PlotTestCase):
     def test_incompatible_gse_reference_is_marked_unavailable(self):
         compound = PoissonCompoundEnsemble(
             num_free_complex_fermions=1,
-            ensemble=Poisson(num_majoranas=6, eigvec_ensemble_flag="GSE"),
+            ensemble=Poisson(seed=123, num_majoranas=6, eigvec_ensemble_flag="GSE"),
             couplings=0.5,
             symmetry_preserving_contacts=False,
         )

@@ -22,9 +22,11 @@ class CompoundTests(unittest.TestCase):
                     couplings=couplings,
                 )
                 control = source(num_majoranas=6, seed=18)
-                stream = compound.effective_hamiltonian_stream(2)
-                for _ in range(2):
-                    expected = control.generate_matrix(use_complex_dtype=True)
+                stream = compound.effective_hamiltonian_stream((1, 2))
+                for index in (1, 2):
+                    expected = control.generate_matrix(
+                        index=index, use_complex_dtype=True
+                    )
                     expected[np.arange(3), np.arange(3)] -= 0.5j * couplings**2
                     effective = next(stream).copy()
                     np.testing.assert_allclose(effective, expected, atol=1e-11)
@@ -36,7 +38,7 @@ class CompoundTests(unittest.TestCase):
                     self.assertTrue(np.all(np.linalg.eigvals(effective).imag <= 1e-11))
 
     def test_poisson_effective_hamiltonians_preserve_physical_decay(self) -> None:
-        for flag in ("GOE", "GUE", "GSE"):
+        for flag in ("GOE", "GUE", "GSE", "BdGC", "BdGD"):
             with self.subTest(flag=flag):
                 compound = PoissonCompoundEnsemble(
                     num_free_complex_fermions=1,
@@ -44,8 +46,11 @@ class CompoundTests(unittest.TestCase):
                     symmetry_preserving_contacts=False,
                 )
                 for matrix in (
-                    compound.generate_effective_hamiltonian(),
-                    *(value.copy() for value in compound.effective_hamiltonian_stream(2)),
+                    compound.generate_effective_hamiltonian(index=1),
+                    *(
+                        value.copy()
+                        for value in compound.effective_hamiltonian_stream((2, 3))
+                    ),
                 ):
                     width_matrix = 1j * (matrix - matrix.conj().T)
                     np.testing.assert_allclose(
@@ -94,11 +99,11 @@ class CompoundTests(unittest.TestCase):
                     dtype=dtype,
                     seed=11,
                 )
-                expected = control.generate_matrix(use_complex_dtype=True) - 0.5j * (
-                    conjugated.conj().T @ conjugated
-                )
+                expected = control.generate_matrix(
+                    index=1, use_complex_dtype=True
+                ) - 0.5j * (conjugated.conj().T @ conjugated)
                 np.testing.assert_allclose(
-                    compound.generate_effective_hamiltonian(),
+                    compound.generate_effective_hamiltonian(index=1),
                     expected,
                     atol=2e-6 if dtype == "complex64" else 1e-11,
                 )
@@ -143,7 +148,7 @@ class CompoundTests(unittest.TestCase):
                     )
 
                 hamiltonian = source(num_majoranas=6, seed=99).generate_matrix(
-                    use_complex_dtype=True
+                    index=1, use_complex_dtype=True
                 )
                 coupling = np.zeros((4, 3))
                 coupling[:3] = np.diag([0.5, 0.8, 1.1])
@@ -166,12 +171,12 @@ class CompoundTests(unittest.TestCase):
                         for energy in energies
                     ]
                 )
-                k, _ = next(compound().reaction_matrix_stream(1, energies=energies))
+                k, _ = next(compound().reaction_matrix_stream((1,), energies=energies))
                 pair_k, pair_k2, _ = next(
-                    compound().reaction_matrix_pair_stream(1, energies=energies)
+                    compound().reaction_matrix_pair_stream((1,), energies=energies)
                 )
                 scattering, _ = next(
-                    compound().scattering_matrix_stream(1, energies=energies)
+                    compound().scattering_matrix_stream((1,), energies=energies)
                 )
                 identity = np.eye(3)
                 expected_s = np.linalg.solve(
@@ -192,8 +197,10 @@ class CompoundTests(unittest.TestCase):
                         )
                     ]
                 )
-                q, _ = next(compound().wigner_smith_matrix_stream(1, energies=energies))
-                delays, _ = next(compound().time_delays_stream(1, energies=energies))
+                q, _ = next(
+                    compound().wigner_smith_matrix_stream((1,), energies=energies)
+                )
+                delays, _ = next(compound().time_delays_stream((1,), energies=energies))
                 np.testing.assert_allclose(q, q.conj().transpose(0, 2, 1), atol=1e-11)
                 self.assertTrue(np.all(delays > 0))
                 for quantity, measured, expected in (
@@ -218,9 +225,9 @@ class CompoundTests(unittest.TestCase):
                     symmetry_preserving_contacts=False,
                 )
                 control = source(num_majoranas=6, seed=92)
-                eigenvalues, eigenvectors = next(control.eigsys_stream(1))
+                eigenvalues, eigenvectors = next(control.eigsys_stream((1,)))
                 expected = np.abs(eigenvectors[:3, :].conj().T * couplings) ** 2
-                widths = next(compound.partial_widths_stream(1))
+                widths = next(compound.partial_widths_stream((1,)))
                 np.testing.assert_allclose(widths.sum(axis=0), couplings**2, atol=1e-11)
                 self.assertTrue(np.all(widths >= 0))
                 self.assertEqual(len(eigenvalues), len(widths))

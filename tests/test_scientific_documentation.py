@@ -63,16 +63,16 @@ class FixedBasisGSEContactsTests(unittest.TestCase):
                 with self.subTest(nm=nm, dtype=dtype, poisson=poisson, count=count):
                     strengths = np.repeat(np.linspace(0.4, 1.1, count // 2), 2)
                     c = gse_compound(nm, dtype, poisson, count, couplings=strengths)
-                    state = copy.deepcopy(c.rng_state)
+                    state = copy.deepcopy(c.ensemble.sequence)
                     w = paired_coupling(dimension, strengths)
                     np.testing.assert_array_equal(coupling_matrix(c).toarray(), w)
-                    self.assertEqual(state, c.rng_state)
+                    self.assertEqual(state, c.ensemble.sequence)
                     np.testing.assert_allclose(
                         w.conj().T @ w, np.diag(strengths**2), atol=1e-14
                     )
                     self.assertTrue(c.opening_preserves_antiunitary())
                     control = copy.deepcopy(c)
-                    levels, vectors = next(control.ensemble.eigsys_stream(1))
+                    levels, vectors = next(control.ensemble.eigsys_stream((1,)))
                     h = (vectors * levels) @ vectors.conj().T
                     j = symplectic_form(dimension)
                     a = w @ w.conj().T
@@ -85,7 +85,7 @@ class FixedBasisGSEContactsTests(unittest.TestCase):
                         effective, j @ effective.T @ j.conj().T, atol=tolerance
                     )
                     expected_poles = np.linalg.eigvals(effective)
-                    actual_poles = next(copy.deepcopy(c).resonances_stream(1))
+                    actual_poles = next(copy.deepcopy(c).resonances_stream((1,)))
                     rows, columns = linear_sum_assignment(
                         abs(actual_poles[:, None] - expected_poles[None, :])
                     )
@@ -110,12 +110,12 @@ class FixedBasisGSEContactsTests(unittest.TestCase):
                     q = w.conj().T @ resolvent.conj().T @ resolvent @ w
                     sampled_s, _ = next(
                         copy.deepcopy(c).scattering_matrix_stream(
-                            1, energies=np.array([energy])
+                            (1,), energies=np.array([energy])
                         )
                     )
                     sampled_q, _ = next(
                         copy.deepcopy(c).wigner_smith_matrix_stream(
-                            1, energies=np.array([energy])
+                            (1,), energies=np.array([energy])
                         )
                     )
                     np.testing.assert_allclose(
@@ -180,7 +180,7 @@ class FixedBasisGSEContactsTests(unittest.TestCase):
         for dtype, poisson in product(("complex64", "complex128"), (False, True)):
             c = gse_compound(8, dtype, poisson, 4, couplings=[0.4, 0.4, 1.1, 1.1])
             energies = np.array([-0.7, 0.0, 0.7])
-            state = copy.deepcopy(c.rng_state)
+            state = copy.deepcopy(c.ensemble.sequence)
             reduced = predict_transmission(compound=c, energies=energies)
             full = predict_transmission(
                 compound=c, energies=energies, reduce_sectors=False
@@ -196,7 +196,7 @@ class FixedBasisGSEContactsTests(unittest.TestCase):
                 reduced.transmission_coefficients[1::2],
                 atol=1e-8,
             )
-            self.assertEqual(c.rng_state, state)
+            self.assertEqual(c.ensemble.sequence, state)
             simulation = TimeDelayStatisticsSimulation(
                 compound=c, energies=[0.123], realizs=2, coupling_multipliers=(1.0,)
             )
@@ -328,7 +328,7 @@ class WindowedReferenceControlsTests(unittest.TestCase):
     def test_support_validation_does_not_imply_local_stationarity(self):
         import attrs
 
-        e = GOE(num_majoranas=4, max_spectral_polynomial_degree=0)
+        e = GOE(seed=123, num_majoranas=4, max_spectral_polynomial_degree=0)
         center_energy = 0.5 * e.spectral_radius
         prototype = ScatteringCorrelationsSimulation(
             compound=CompoundEnsemble(ensemble=e, num_open_channels=2),

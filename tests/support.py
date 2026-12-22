@@ -257,6 +257,9 @@ def no_references() -> Iterator[None]:
 @contextmanager
 def no_sampling() -> Iterator[None]:
     with ExitStack() as stack:
+        stack.enter_context(
+            patch("rmtpy.draws.draw", side_effect=AssertionError("Unexpected draw."))
+        )
         for cls in (GOE, SYK):
             for method in (
                 "generate_matrix",
@@ -330,16 +333,42 @@ def histogram_counts(
     return counts
 
 
+def assert_observed_draws(test, simulation, observed):
+    (sequence,) = simulation.manifest.rng["sequences"]
+    test.assertEqual(simulation.manifest.rng["failures"], [])
+    test.assertEqual(
+        [
+            (row["index"], tuple(row["key"]), row["fingerprint"])
+            for row in sequence["draws"]
+        ],
+        [(draw.index, draw.key, draw.fingerprint) for draw in observed],
+    )
+
+
+def inject_stream(owner, method, *, return_value):
+    original = getattr(owner, method)
+
+    def substitute(source, *args, **kwargs):
+        samples = original(source, *args, **kwargs)
+        for _, replacement in zip(samples, return_value, strict=True):
+            yield replacement
+
+    return patch.object(owner, method, autospec=True, side_effect=substitute)
+
+
 @contextmanager
 def fake_scattering_stream(*, return_value):
     from rmtpy.compounds._scattering import ReactionMatrixWorkspace, ScatteringWorkspace
 
     current = []
 
-    def eigensystems(ensemble, realizs):
-        for matrices, _ in return_value:
+    original = ManyBodyEnsemble.eigsys_stream
+
+    def eigensystems(ensemble, *args, **kwargs):
+        draws = original(ensemble, *args, **kwargs)
+        for eigensystem, (matrices, _) in zip(draws, return_value, strict=True):
             current[:] = [matrices]
-            yield np.linspace(-0.5, 0.5, ensemble.dimension), np.eye(ensemble.dimension)
+            yield eigensystem
 
     with (
         patch.object(

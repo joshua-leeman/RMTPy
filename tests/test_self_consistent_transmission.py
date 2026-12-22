@@ -599,7 +599,8 @@ class ClosureTests(unittest.TestCase):
             _ = self_consistent_transmission(
                 energies=np.array([0.0, 1.0]),
                 compound=PoissonCompoundEnsemble(
-                    num_free_complex_fermions=1, ensemble=Poisson(num_majoranas=6)
+                    num_free_complex_fermions=1,
+                    ensemble=Poisson(num_majoranas=6),
                 ),
             )
 
@@ -665,7 +666,7 @@ class ClosureTests(unittest.TestCase):
             couplings=np.array([0.0, 0.6, 1.2, 1.8]),
         )
         energies = ensemble.spectral_radius * np.array([-1.2, -0.6, 0.0, 0.6, 1.2])
-        state = copy.deepcopy(ensemble.rng.bit_generator.state)
+        state = copy.deepcopy(ensemble.sequence)
         result = self_consistent_transmission(energies=energies, compound=compound)
         selected = self_consistent_transmission(
             energies=energies, compound=compound, channel_indices=(2,)
@@ -689,7 +690,7 @@ class ClosureTests(unittest.TestCase):
         )
         self.assertTrue(np.all(result.diagnostics[:, 0] < 1e-9))
         self.assertTrue(np.all(result.diagnostics[:, 1] <= 1e-9))
-        self.assertEqual(state, ensemble.rng.bit_generator.state)
+        self.assertEqual(state, ensemble.sequence)
         closed = CompoundEnsemble(
             num_free_complex_fermions=1, ensemble=ensemble, couplings=np.zeros(4)
         )
@@ -752,7 +753,7 @@ class SymplecticPoissonTests(unittest.TestCase):
             test = Poisson(
                 num_majoranas=8, eigvec_ensemble_flag="GSE", seed=19499, dtype=dtype
             )
-            levels, q = next(test.eigsys_stream(1))
+            levels, q = next(test.eigsys_stream((1,)))
             np.testing.assert_allclose(q.conj().T @ q, np.eye(d), atol=2e-6)
             np.testing.assert_array_equal(levels[::2], levels[1::2])
             for pair in range(h):
@@ -762,11 +763,11 @@ class SymplecticPoissonTests(unittest.TestCase):
                     projector, j @ projector.conj() @ j.T, atol=2e-6
                 )
         np.testing.assert_array_equal(
-            next(ensemble.eigsys_stream(1))[1],
-            next(clone.eigsys_stream(1))[1],
+            next(ensemble.eigsys_stream((1,)))[1],
+            next(clone.eigsys_stream((1,)))[1],
         )
         moment = np.zeros((d, d))
-        for _, q in ensemble.eigsys_stream(3000):
+        for _, q in ensemble.eigsys_stream(range(1, 3001)):
             a = (np.abs(q) ** 2).reshape(d, h, 2).sum(axis=2)
             moment += a @ a.T / 3000
         np.testing.assert_allclose(
@@ -778,15 +779,15 @@ class SymplecticPoissonTests(unittest.TestCase):
         def new() -> Poisson:
             return Poisson(num_majoranas=8, eigvec_ensemble_flag="GSE", seed=8392)
 
-        levels, q = next(new().eigsys_stream(1))
+        levels, q = next(new().eigsys_stream((1,)))
         expected = (q * levels) @ q.conj().T
-        np.testing.assert_allclose(new().generate_matrix(), expected, atol=1e-13)
-        np.testing.assert_allclose(next(new().matrix_stream(1)), expected, atol=1e-13)
+        np.testing.assert_allclose(new().generate_matrix(index=1), expected, atol=1e-13)
+        np.testing.assert_allclose(next(new().matrix_stream((1,))), expected, atol=1e-13)
         first = PoissonCompoundEnsemble(num_free_complex_fermions=1, ensemble=new())
         second = PoissonCompoundEnsemble(num_free_complex_fermions=1, ensemble=new())
         np.testing.assert_array_equal(
-            first.generate_effective_hamiltonian(),
-            next(second.effective_hamiltonian_stream(1)),
+            first.generate_effective_hamiltonian(index=1),
+            next(second.effective_hamiltonian_stream((1,))),
         )
 
     def test_poisson_covariance_all_basis_flags_by_sampling(self) -> None:
@@ -801,7 +802,7 @@ class SymplecticPoissonTests(unittest.TestCase):
             )
             x = np.array([0.1, 0.4, -0.3, 0.8])
             sampled = np.zeros(4)
-            for h in ensemble.matrix_stream(5000):
+            for h in ensemble.matrix_stream(range(1, 5001)):
                 sampled += (np.abs(h / ensemble.spectral_radius) ** 2) @ x / 5000
             closure = algebra.covariance(x.astype(complex)[:, None, None])[:, 0, 0]
             if flag == "GSE":

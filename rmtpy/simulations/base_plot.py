@@ -76,24 +76,6 @@ def _configure_matplotlib() -> None:
         )
 
 
-def _plot_configuration(value: object) -> object:
-    if not isinstance(value, dict):
-        return value
-    else:
-        value = cast(dict[object, object], value)
-
-    mapping = {key: _plot_configuration(item) for key, item in value.items()}
-    parameters = mapping.get("parameters")
-    if (
-        set(mapping) == {"type", "parameters"}
-        and isinstance(parameters, dict)
-        and ("seed" in parameters)
-    ):
-        parameters["seed"] = 0
-
-    return mapping
-
-
 @dataclasses.dataclass(kw_only=True, eq=False)
 class Plot[PlotData: Data = Data](ABC):
     data: PlotData
@@ -423,7 +405,7 @@ class Plot[PlotData: Data = Data](ABC):
         value = unwrap_json_value(value)
         if isinstance(value, cls):
             value = cast(object, RMT_CONVERTER.unstructure(value))
-        return RMT_CONVERTER.structure(_plot_configuration(value), cls)
+        return RMT_CONVERTER.structure(value, cls)
 
     def draw_spacing_references(
         self,

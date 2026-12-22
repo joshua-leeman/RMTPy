@@ -14,7 +14,6 @@ import attrs
 import numpy as np
 
 from rmtpy.conversion import AttrsFields
-from rmtpy.serialization import json_value
 from rmtpy.simulations import (
     Simulation,
     SpectralStatisticsSimulation,
@@ -48,6 +47,7 @@ from slurm.runtime import (
 from slurm.script import render_job_script, write_job_script
 from tests.scattering_support import mock_references
 from tests.support import json_mapping, manifest_section, no_sampling
+from tests.test_indexed_scheduler import generated_job
 
 SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
     "spectral-statistics": {"gaussian_window_width_fraction": 0.15},
@@ -78,7 +78,8 @@ def create_spec(
         "name": ensemble,
         "N": 8,
         "max_degree": max_degree,
-        "seed": [123, 456],
+        "seed": 123,
+        "stream": 456,
     }
     if ensemble == "SYK":
         source.update(q=4, parity=family != "transmission-coefficients")
@@ -92,7 +93,7 @@ def create_spec(
             "v": 0.5,
         },
         simulation_arguments=SIMULATION_ARGUMENTS[family],
-        realizs_per_task=2,
+        realizs=4,
         tasks=2,
         directory=directory,
         plot=plot,
@@ -264,7 +265,7 @@ class ScientificSpecificationTests(unittest.TestCase):
                         simulation_arguments={}
                         if family == "spectral-statistics"
                         else SIMULATION_ARGUMENTS["resonance-statistics"],
-                        realizs_per_task=2,
+                        realizs=4,
                         tasks=2,
                     )
                     restored = ScientificSpec.from_json(spec.to_json())
@@ -274,7 +275,8 @@ class ScientificSpecificationTests(unittest.TestCase):
                         {"real": "float32", "complex": "complex64"},
                     )
                     self.assertEqual(
-                        simulation.manifest.configuration, spec.configuration_for_rank(0)
+                        simulation.manifest.configuration,
+                        spec.create_simulation(rank=0).manifest.configuration,
                     )
 
     def test_literal_mappings_and_alias_collisions(self) -> None:
@@ -301,11 +303,11 @@ class ScientificSpecificationTests(unittest.TestCase):
                     simulation="spectral-statistics",
                     ensemble=ensemble,
                     simulation_arguments={},
-                    realizs_per_task=2,
+                    realizs=4,
                     tasks=2,
                 )
 
-    def test_manifest_round_trips_without_sampling_and_children_are_independent(
+    def test_manifest_round_trips_and_partitions_one_sequence_without_sampling(
         self,
     ) -> None:
         for family in SIMULATION_ARGUMENTS:
@@ -320,37 +322,38 @@ class ScientificSpecificationTests(unittest.TestCase):
                 initial = deepcopy(spec.manifest.rng)
                 for rank in (0, 1):
                     simulation = restored.create_simulation(rank=rank)
-                    seed = np.random.SeedSequence([123, 456], spawn_key=(rank,))
-                    expected_rng = np.random.default_rng(seed)
+                    self.assertEqual(simulation.manifest.rng, initial)
                     self.assertEqual(
-                        simulation.manifest.rng["initial_state"],
-                        json_value(expected_rng.bit_generator.state),
-                    )
-                    self.assertEqual(
-                        simulation.manifest.configuration,
-                        spec.configuration_for_rank(rank),
+                        simulation.manifest.configuration["parameters"]["indices"],
+                        [1 + 2 * rank, 2 + 2 * rank],
                     )
                     self.assertEqual(simulation.realizs, 2)
                     self.assertEqual(simulation.execution_state, ExecutionState.NEW)
                 self.assertEqual(spec.manifest.rng, initial)
-                self.assertNotEqual(
-                    json_value(spec.child_seed(0)), json_value(spec.child_seed(1))
-                )
+                self.assertNotEqual(spec.assigned_indices(0), spec.assigned_indices(1))
                 self.assertEqual(spec.create_simulation().realizs, 4)
             for rank in (-1, 2, True):
-                with self.subTest(rank=rank), self.assertRaises(ValueError):
-                    _ = spec.child_seed(rank)
+                with self.subTest(rank=rank), self.assertRaises((TypeError, ValueError)):
+                    _ = spec.assigned_indices(rank)
 
-    def test_missing_seed_is_recorded_and_degree_zero_is_supported(self) -> None:
+    def test_explicit_seed_is_required_and_degree_zero_is_supported(self) -> None:
         with no_sampling():
+            with self.assertRaises((TypeError, ValueError)):
+                ScientificSpec.create(
+                    simulation="spectral-statistics",
+                    ensemble={"name": "GSE", "N": 8, "max_degree": 0},
+                    simulation_arguments={},
+                    realizs=1,
+                    tasks=1,
+                )
             spec = ScientificSpec.create(
                 simulation="spectral-statistics",
-                ensemble={"name": "GSE", "N": 8, "max_degree": 0},
+                ensemble={"name": "GSE", "N": 8, "max_degree": 0, "seed": 0},
                 simulation_arguments={},
-                realizs_per_task=1,
+                realizs=1,
                 tasks=1,
             )
-            self.assertIsInstance(spec.master_seed, int)
+            self.assertEqual(spec.manifest.rng["sequences"][0]["seed"], 0)
             simulation = spec.create_simulation(rank=0)
             self.assertEqual(
                 len(cast(SpectralStatisticsSimulation, simulation).var_unfolded_buffers),
@@ -374,10 +377,16 @@ class ScientificSpecificationTests(unittest.TestCase):
                 ):
                     _ = ScientificSpec.create(
                         simulation=family,
-                        ensemble={"name": "SYK", "N": 8, "q": 4, "parity": True},
+                        ensemble={
+                            "name": "SYK",
+                            "N": 8,
+                            "q": 4,
+                            "parity": True,
+                            "seed": 123,
+                        },
                         compound=compound,
                         simulation_arguments=arguments,
-                        realizs_per_task=2,
+                        realizs=4,
                         tasks=2,
                         directory=directory,
                     )
@@ -385,9 +394,12 @@ class ScientificSpecificationTests(unittest.TestCase):
 
     def test_serialized_specification_rejects_inconsistent_records(self) -> None:
         spec = create_spec(Path("unused"))
+        repartitioned = attrs.evolve(spec, tasks=3)
+        self.assertEqual(repartitioned.manifest, spec.manifest)
+        self.assertEqual(repartitioned.total_realizs, spec.total_realizs)
         mutations: tuple[Callable[[dict[str, object]], object], ...] = (
             lambda value: value.update(tasks=True),
-            lambda value: value.update(tasks=3),
+            lambda value: value.update(tasks=0),
             lambda value: value.update(extra=1),
             lambda value: value.pop("plot"),
             lambda value: value.update(plot_arguments={"unexpected": 1}),
@@ -455,7 +467,7 @@ class SlurmScriptTests(unittest.TestCase):
                     "spectral-statistics",
                     "--ensemble",
                     "{'name':'GOE','N':8,'max_degree':0,'seed':123}",
-                    "--realizs-per-task",
+                    "--realizs",
                     "4",
                     "--nodes",
                     "16",
@@ -475,7 +487,7 @@ class SlurmScriptTests(unittest.TestCase):
                 destination = generate_from_arguments(arguments)
             script = destination.read_text()
             self.assertIn("#SBATCH --ntasks=256", script)
-            self.assertIn('"realizs":1024', script)
+            self.assertIn('"realizs":4', script)
             self.assertTrue(destination.stat().st_mode & 0o100)
             with self.assertRaises(FileExistsError):
                 _ = write_job_script(
@@ -486,6 +498,38 @@ class SlurmScriptTests(unittest.TestCase):
                 destination, "replacement\n", log_directory=directory / "logs", force=True
             )
             self.assertEqual(destination.read_text(), "replacement\n")
+
+    def test_cli_assigns_explicit_sparse_indices_without_changing_seed(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            arguments = build_parser().parse_args(
+                [
+                    "--simulation",
+                    "spectral-statistics",
+                    "--ensemble",
+                    "{'name':'GOE','N':8,'max_degree':0,'seed':123,'stream':9}",
+                    "--indices",
+                    "12",
+                    "6",
+                    "9",
+                    "--tasks-per-node",
+                    "2",
+                    "--output",
+                    str(directory / "explicit.slurm"),
+                    "--log-directory",
+                    str(directory / "logs"),
+                ],
+                namespace=SlurmArguments(),
+            )
+            with no_sampling():
+                script = generate_from_arguments(arguments).read_text()
+            spec = ScientificSpec.from_json(
+                next(line for line in script.splitlines() if line.startswith("{"))
+            )
+            self.assertEqual(spec.assigned_indices(0), (6, 9))
+            self.assertEqual(spec.assigned_indices(1), (12,))
+            (sequence,) = spec.manifest.rng["sequences"]
+            self.assertEqual((sequence["seed"], sequence["stream"]), (123, 9))
 
     def test_fresh_process_entrypoints_import_and_show_help(self) -> None:
         for module in ("slurm", "slurm.runtime"):
@@ -514,43 +558,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             spec = create_spec(
                 directory / "result's $directory; literal", ensemble="GSE", max_degree=0
             )
-            executables = directory / "bin"
-            executables.mkdir()
-            launcher = executables / "srun"
-            _ = launcher.write_text(
-                f"#!{sys.executable}\n"
-                + "import os, subprocess, sys\n"
-                + "for rank in range(int(os.environ['SLURM_NTASKS'])):\n"
-                + "    environment = dict(os.environ, SLURM_PROCID=str(rank))\n"
-                + "    subprocess.run(sys.argv[1:], env=environment, check=True)\n"
-            )
-            launcher.chmod(0o700)
-            script = write_job_script(
-                directory / "test.slurm",
-                render_job_script(spec, SlurmConfig(tasks_per_node=2)),
-                log_directory=directory / "logs",
-            )
-            environment = dict(
-                os.environ,
-                PATH=os.pathsep.join(
-                    (
-                        str(executables),
-                        str(Path(sys.executable).parent),
-                        os.environ.get("PATH", ""),
-                    )
-                ),
-                SLURM_SUBMIT_DIR=str(Path.cwd()),
-                SLURM_JOB_ID="offline-test",
-                SLURM_NTASKS="2",
-            )
-            completed = subprocess.run(
-                ["bash", str(script)],
-                env=environment,
-                text=True,
-                check=True,
-                capture_output=True,
-            )
-            destination = Path(completed.stdout.strip().splitlines()[-1])
+            destination = generated_job(spec, job_id="offline-test")
             restored = Simulation.load(destination)
             self.assertEqual(restored.realizs, 4)
             self.assertEqual(restored.manifest.configuration, spec.manifest.configuration)
@@ -558,7 +566,8 @@ class DistributedRuntimeTests(unittest.TestCase):
                 (Path(spec.directory) / ".rmtpy-slurm" / "offline-test").exists()
             )
 
-    def test_all_families_merge_the_expected_child_streams(self) -> None:
+    def test_families_merge_the_expected_sequence(self) -> None:
+        self.enterContext(patch.dict(os.environ, SLURM_JOB_ID="offline-test"))
         for family in SIMULATION_ARGUMENTS:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
                 directory = Path(root)
@@ -573,7 +582,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                     workspace / PRODUCTION_DIRECTORY_NAME,
                     compute_theory=cast(bool | None, policy),
                 )
-                with no_sampling(), patch.dict(os.environ, SLURM_JOB_ID="offline-test"):
+                with no_sampling():
                     destination = merge_production(workspace)
                     restored = Simulation.load(destination)
                 self.assertFalse(workspace.exists())
@@ -582,7 +591,11 @@ class DistributedRuntimeTests(unittest.TestCase):
                     restored.manifest.configuration, spec.manifest.configuration
                 )
                 self.assertEqual(restored.manifest.dtype, spec.manifest.dtype)
-                self.assertEqual(restored.manifest.rng["seed"], [123, 456])
+                (sequence,) = restored.manifest.rng["sequences"]
+                self.assertEqual((sequence["seed"], sequence["stream"]), (123, 456))
+                self.assertEqual(
+                    [draw["index"] for draw in sequence["draws"]], [1, 2, 3, 4]
+                )
                 self.assertEqual(restored.execution_state, ExecutionState.COMPLETE)
                 distributed = cast(
                     dict[str, object], restored.manifest.execution["distributed"]
@@ -651,7 +664,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                         )
                         parameters["gaussian_window_width_fraction"] = 0.3
                     elif damage == "seed":
-                        cast(dict[str, object], manifest["rng"])["seed"] = 7
+                        manifest["rng"]["sequences"][0]["seed"] = 7
                     elif damage == "dtype":
                         manifest["dtype"] = {"real": "float32", "complex": "complex64"}
                     else:
@@ -699,7 +712,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 with (
                     patch.object(
                         spec.manifest.simulation_class,
-                        stage,
+                        "_save" if stage == "save" else stage,
                         side_effect=RuntimeError(stage),
                     ),
                     self.assertRaises(RuntimeError),
@@ -753,7 +766,7 @@ class SweepConfigurationTests(unittest.TestCase):
                 simulation="transmission-coefficients",
                 ensemble=dict(name="GOE", N=8, seed=4, max_degree=0),
                 simulation_arguments=dict(channel_indices=[0]),
-                realizs_per_task=3,
+                realizs=6,
                 tasks=2,
             )
 
@@ -793,7 +806,7 @@ class SweepConfigurationTests(unittest.TestCase):
                 ensemble=dict(name="GUE", N=8, seed=4, max_degree=0),
                 compound=dict(Nf=1, v=0.8),
                 simulation_arguments=dict(coupling_multipliers=[10, 1, 0.1], **args),
-                realizs_per_task=3,
+                realizs=6,
                 tasks=2,
                 plot=False,
             )

@@ -45,7 +45,6 @@ def render_job_script(
     if config.conda_env is not None:
         environment_lines.append(f"conda activate {shlex.quote(config.conda_env)}")
     work_root = Path(spec.directory) / ".rmtpy-slurm"
-    spec_argument = shlex.quote(spec.to_json())
 
     worker_prefix = ["srun"]
     if config.cpu_bind is not None:
@@ -77,9 +76,9 @@ def render_job_script(
         f"work_root={shlex.quote(str(work_root))}",
         'work_dir="${work_root}/${SLURM_JOB_ID}"',
         "",
-        "python -m slurm.runtime prepare \\",
-        '  --work-dir "$work_dir" \\',
-        f"  --spec-json {spec_argument}",
+        "python -m slurm.runtime prepare --work-dir \"$work_dir\" <<'RMTPY_SPEC'",
+        spec.to_json(),
+        "RMTPY_SPEC",
         "",
         f"{worker_command} python -m slurm.runtime worker \\",
         '  --work-dir "$work_dir"',

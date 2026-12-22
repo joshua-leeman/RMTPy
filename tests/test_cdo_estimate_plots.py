@@ -107,7 +107,7 @@ class CDOPlotTests(PlotTestCase):
         return data
 
     def test_late_time_zoom_preserves_curves_bands_and_shared_time(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -234,7 +234,7 @@ class CDOPlotTests(PlotTestCase):
         np.testing.assert_array_equal(errors, original_errors)
 
     def test_zoom_interpolates_standard_midpoint_even_when_cropped(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -304,7 +304,9 @@ class CDOPlotTests(PlotTestCase):
 
     def test_zoom_preserves_bounds_without_usable_goe_gue_midpoint(self) -> None:
         for ensemble_type in (GOE, GSE):
-            ensemble = ensemble_type(num_majoranas=6, max_spectral_polynomial_degree=0)
+            ensemble = ensemble_type(
+                num_majoranas=6, seed=123, max_spectral_polynomial_degree=0
+            )
             context = CDOEstimateSimulation(
                 ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
             ).manifest
@@ -339,7 +341,7 @@ class CDOPlotTests(PlotTestCase):
                         )
 
     def test_inset_ticks_are_unsigned_integers_at_small_and_large_scales(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -388,7 +390,7 @@ class CDOPlotTests(PlotTestCase):
                             self.assertFalse(offset)
 
     def test_zoom_view_controls_and_explicit_limits(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -438,7 +440,7 @@ class CDOPlotTests(PlotTestCase):
             )
 
     def test_zoom_threshold_window_and_fallbacks(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -500,7 +502,7 @@ class CDOPlotTests(PlotTestCase):
                 self.assertEqual(plot.scaled_excess_inset_ax is not None, expected)
 
     def test_zoom_uses_only_rendered_uncertainty(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -535,7 +537,9 @@ class CDOPlotTests(PlotTestCase):
 
     def test_losses_modes_and_reference_selection(self) -> None:
         for ensemble_type in (GOE, GSE, GUE, Poisson):
-            ensemble = ensemble_type(num_majoranas=6, max_spectral_polynomial_degree=0)
+            ensemble = ensemble_type(
+                num_majoranas=6, seed=123, max_spectral_polynomial_degree=0
+            )
             context = CDOEstimateSimulation(
                 ensemble=ensemble,
                 realizs=3,
@@ -647,7 +651,7 @@ class CDOPlotTests(PlotTestCase):
         ):
             for ensemble_type in (GOE, GUE, GSE, Poisson):
                 ensemble = ensemble_type(
-                    num_majoranas=6, max_spectral_polynomial_degree=0
+                    num_majoranas=6, seed=123, max_spectral_polynomial_degree=0
                 )
                 context = CDOEstimateSimulation(
                     ensemble=ensemble,
@@ -802,7 +806,7 @@ class CDOPlotTests(PlotTestCase):
                             )
 
     def test_paired_limits_and_uncertainty_are_independent(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -868,7 +872,7 @@ class CDOPlotTests(PlotTestCase):
                 )
 
     def test_paired_zero_nonfinite_and_missing_references(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -942,7 +946,7 @@ class CDOPlotTests(PlotTestCase):
                         self.assertGreaterEqual(upper_tick, np.max(values + errors))
 
     def test_scaled_excess_zero_floor_headroom_and_missing_references(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -1040,7 +1044,7 @@ class CDOPlotTests(PlotTestCase):
             np.testing.assert_array_equal(plot.ax.get_ylim(), (-0.1, 0.3))
 
     def test_survival_plot_uses_own_data_errors_and_location(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -1099,7 +1103,7 @@ class CDOPlotTests(PlotTestCase):
     def test_public_plotting_reads_snapshots_and_writes_six_figures_per_variant(
         self,
     ) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=1)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=1)
         simulation = CDOEstimateSimulation(
             ensemble=ensemble,
             realizs=3,
@@ -1142,7 +1146,7 @@ class CDOPlotTests(PlotTestCase):
                 )
 
     def test_real_pngs_use_unified_data(self) -> None:
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest
@@ -1194,7 +1198,7 @@ class CDOPlotTests(PlotTestCase):
             fig.canvas.draw()
             np.testing.assert_allclose(ax.get_ylim(), (lower, upper))
             plt.close(fig)
-        ensemble = GOE(num_majoranas=6, max_spectral_polynomial_degree=0)
+        ensemble = GOE(num_majoranas=6, seed=123, max_spectral_polynomial_degree=0)
         context = CDOEstimateSimulation(
             ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
         ).manifest

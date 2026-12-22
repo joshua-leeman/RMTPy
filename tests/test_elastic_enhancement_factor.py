@@ -26,7 +26,7 @@ from rmtpy.simulations.elastic_enhancement_factor import (
 from slurm.configuration import ScientificSpec
 from slurm.runtime import merge_production, prepare_workspace, run_production_rank
 from tests.scattering_support import mock_references
-from tests.support import assert_data_equal, no_sampling
+from tests.support import assert_data_equal, assert_observed_draws, no_sampling
 from tests.test_elastic_enhancement_factor_statistics import data_for
 
 MODULE = (
@@ -115,8 +115,11 @@ class EnhancementSimulationTests(unittest.TestCase):
                 self.assertEqual(reactions.call_count, actual.realizs)
                 np.testing.assert_array_equal(energies, np.zeros((actual.realizs, 1)))
                 dimension = ensemble.dimension
+                observed = []
                 for realization, (levels, vectors) in enumerate(
-                    expected.compound.ensemble.eigsys_stream(expected.realizs)
+                    expected.compound.ensemble.eigsys_stream(
+                        expected.indices, observe=observed.append
+                    )
                 ):
                     hamiltonian = (vectors * levels[None, :]) @ vectors.conj().T
                     for index, multiplier in enumerate(expected.coupling_multipliers):
@@ -144,10 +147,7 @@ class EnhancementSimulationTests(unittest.TestCase):
                         atol=1e-15,
                     )
                     self.assertEqual(data.realizs, actual.realizs)
-                self.assertEqual(
-                    actual.compound.ensemble.rng_state,
-                    expected.compound.ensemble.rng_state,
-                )
+                assert_observed_draws(self, actual, observed)
 
     def test_normalization_is_local_preserves_profiles_and_is_idempotent(self):
         for profile in (
@@ -352,14 +352,15 @@ class EnhancementSimulationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "share parity"):
             ElasticEnhancementFactorSimulation(
                 compound=SYKCompoundEnsemble(
-                    ensemble=SYK(num_majoranas=8, q=4), num_free_complex_fermions=1
+                    ensemble=SYK(seed=123, num_majoranas=8, q=4),
+                    num_free_complex_fermions=1,
                 ),
                 realizs=1,
             )
         canonical = ElasticEnhancementFactorSimulation(
             compound=SYKCompoundEnsemble(
                 num_free_complex_fermions=1,
-                ensemble=SYK(num_majoranas=12, q=4, is_even_parity=False),
+                ensemble=SYK(seed=123, num_majoranas=12, q=4, is_even_parity=False),
                 couplings=[0.5, 1, 1, 1, 1, 1],
                 symmetry_preserving_contacts=False,
             ),
@@ -440,7 +441,7 @@ class EnhancementSlurmTests(unittest.TestCase):
                 "theory_inner_order": 8,
                 **arguments,
             },
-            realizs_per_task=3,
+            realizs=6,
             tasks=2,
             directory=directory,
             plot=False,

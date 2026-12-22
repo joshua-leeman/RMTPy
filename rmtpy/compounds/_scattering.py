@@ -63,13 +63,17 @@ class ScatteringWorkspace:
         self._prepare(reaction, scale_squared, 1j)
         _ = np.multiply(reaction, -1j * scale_squared, out=self.adjoint)
         self.adjoint[:, self.diagonal, self.diagonal] += 1
-        return scipy.linalg.solve(
+        amplitudes = scipy.linalg.solve(
             self.denominator,
             self.adjoint,
             overwrite_a=True,
             overwrite_b=True,
             check_finite=False,
         )
+
+        if not np.isfinite(amplitudes).all():
+            raise np.linalg.LinAlgError("Nonfinite scattering amplitudes")
+        return amplitudes
 
     def wigner_smith(
         self,
@@ -98,6 +102,8 @@ class ScatteringWorkspace:
             overwrite_b=True,
             check_finite=False,
         )
+        if not np.isfinite(q).all():
+            raise np.linalg.LinAlgError("Nonfinite delay matrix")
         return q.swapaxes(-1, -2) + q.conj()
 
     def delays(
@@ -114,6 +120,8 @@ class ScatteringWorkspace:
         scale_squared: float,
         sign: complex,
     ) -> None:
+        if not np.isfinite(reaction).all():
+            raise np.linalg.LinAlgError("Nonfinite reaction matrix")
         if reaction.shape != self.denominator.shape:
             raise ValueError(
                 f"Reaction matrices must have shape {self.denominator.shape}."

@@ -34,6 +34,7 @@ def run_partial_widths_statistics_simulation(
     compound: CompoundEnsemble,
     width_indices: Iterable[Iterable[int]],
     realizs: int,
+    indices: tuple[int, ...] | None = None,
     directory: str | Path = DEFAULT_OUTPUT_ROOT,
     plot: bool = False,
 ) -> PartialWidthsStatisticsSimulation:
@@ -41,6 +42,7 @@ def run_partial_widths_statistics_simulation(
         compound=compound,
         width_indices=width_indices,
         realizs=realizs,
+        indices=indices,
     )
     simulation.execute()
     destination_directory = simulation.save(directory)
@@ -157,7 +159,9 @@ class PartialWidthsStatisticsSimulation(Simulation):
 
     @override
     def _execute(self) -> None:
-        for partial_widths in self.compound.partial_widths_stream(realizs=self.realizs):
+        for partial_widths in self.compound.partial_widths_stream(
+            indices=self.indices, observe=self._observe_draw
+        ):
             self._accumulate_partial_widths(partial_widths)
 
         self._finalize()

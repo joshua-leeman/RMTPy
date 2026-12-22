@@ -36,7 +36,10 @@ from tests.test_resonance_statistics import histogram2d_counts
 class RawComplexEnergyHistogramTests(unittest.TestCase):
     def test_local_spacing_uses_physical_energy_and_full_dimension(self) -> None:
         ensemble = GSE(
-            num_majoranas=6, interaction_strength=0.7, max_spectral_polynomial_degree=0
+            seed=123,
+            num_majoranas=6,
+            interaction_strength=0.7,
+            max_spectral_polynomial_degree=0,
         )
         self.assertEqual(ensemble.eigval_degeneracy, 2)
         simulation = build_resonance_simulation(

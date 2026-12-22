@@ -14,8 +14,8 @@ from ...serialization import json_value, unwrap_json_value
 from ..base_simulation import (
     MANIFEST_FILE_NAME,
     SimulationManifest,
+    physical_inputs,
     read_utc_time,
-    replace_nested_seeds,
 )
 from ..enums import ExecutionState
 from ..raw_transmission_theory import RawTransmissionTheory
@@ -52,7 +52,7 @@ def _compound_settings(compound: CompoundEnsemble) -> object:
     configuration = cast(dict[str, object], json_value(compound))
     parameters = cast(dict[str, object], configuration["parameters"])
     del parameters["couplings"]
-    return replace_nested_seeds(configuration)
+    return physical_inputs(configuration)
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)

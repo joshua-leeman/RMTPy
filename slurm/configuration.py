@@ -1,10 +1,8 @@
 import ast
 import json
 import re
-import secrets
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
-from functools import cached_property
 from pathlib import Path
 from typing import cast
 
@@ -14,8 +12,10 @@ import numpy as np
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.compounds.base_compound import COMPOUND_REGISTRY
 from rmtpy.conversion import AttrsFields, SourceDict, canonicalize_source_dict
+from rmtpy.draws import draw_index, unsigned
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, ManyBodyEnsemble, Poisson
 from rmtpy.ensembles.base_ensemble import ENSEMBLE_REGISTRY
+from rmtpy.sampling import ordered_indices, partition
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
     ElasticEnhancementFactorSimulation,
@@ -27,13 +27,10 @@ from rmtpy.simulations import (
     TimeDelayStatisticsSimulation,
     TransmissionCoefficientsSimulation,
 )
-from rmtpy.simulations.base_simulation import SimulationManifest, replace_nested_seeds
+from rmtpy.simulations.base_simulation import SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
 
 from .validation import reject_unknown_keys, validate_mapping, validate_positive_integer
-
-type MasterSeed = int | list[int]
-
 
 ENSEMBLE_TYPES: dict[str, type[ManyBodyEnsemble]] = {
     "goe": GOE,
@@ -216,26 +213,6 @@ def _rename_aliases(
         mapping[canonical_name] = mapping.pop(alias)
 
 
-def _normalize_master_seed(seed: object) -> MasterSeed:
-    if isinstance(seed, bool):
-        raise TypeError("Distributed simulation seed cannot be boolean.")
-    if isinstance(seed, int):
-        normalized: MasterSeed = seed
-    elif isinstance(seed, Sequence) and not isinstance(seed, str | bytes):
-        normalized_items = list(seed)
-        if not normalized_items or any(
-            isinstance(item, bool) or not isinstance(item, int)
-            for item in normalized_items
-        ):
-            raise TypeError("Distributed simulation seed sequence must contain integers.")
-        normalized = cast(list[int], normalized_items)
-    else:
-        raise TypeError("Distributed simulation seed must be an integer or integer list.")
-
-    _ = np.random.SeedSequence(normalized)
-    return normalized
-
-
 def _build_ensemble(
     mapping: Mapping[str, object],
     /,
@@ -254,10 +231,8 @@ def _build_ensemble(
             "parity": "is_even_parity",
         },
     )
-    seed = arguments.get("seed")
-    master_seed = _normalize_master_seed(secrets.randbits(128) if seed is None else seed)
-    arguments["seed"] = master_seed
-
+    if arguments.get("seed") is None:
+        raise ValueError("Distributed sampling requires an explicit seed.")
     try:
         ensemble_cls = ENSEMBLE_TYPES[normalize_name(ensemble_name)]
     except KeyError as exc:
@@ -351,7 +326,6 @@ class ScientificSpec:
         validator=attrs.validators.instance_of(SimulationManifest),
         repr=False,
     )
-    realizs_per_task: int
     tasks: int
     directory: str = attrs.field(
         default="outputs",
@@ -361,8 +335,8 @@ class ScientificSpec:
     plot_arguments: dict[str, object] = attrs.field(factory=dict, converter=deepcopy)
 
     def __attrs_post_init__(self) -> None:
-        validate_positive_integer(self.realizs_per_task, label="realizs_per_task")
         validate_positive_integer(self.tasks, label="tasks")
+        unsigned(self.tasks, bits=32, name="tasks")
         if any(character in self.directory for character in ("\n", "\r", "\0")):
             raise ValueError("Output paths may not contain newlines or NUL characters.")
         if set(self.manifest.configuration) != {"module", "type", "parameters"}:
@@ -390,7 +364,9 @@ class ScientificSpec:
             )
         validate_positive_integer(parameters["realizs"], label="realizs")
         if parameters["realizs"] != self.total_realizs:
-            raise ValueError("Manifest realization count must match the task layout.")
+            raise ValueError("Manifest realization count must match the index set.")
+        if self.indices != ordered_indices(self.indices):
+            raise ValueError("Manifest indices must be in increasing order.")
 
         self._validate_ensemble_configuration(parameters, simulation_type)
 
@@ -425,8 +401,27 @@ class ScientificSpec:
         ensemble_parameters = validate_mapping(
             ensemble["parameters"], label="Ensemble parameters"
         )
-        if ensemble_parameters["seed"] != self.master_seed:
-            raise ValueError("Ensemble and manifest master seeds must match.")
+        sequences = self.manifest.rng.get("sequences")
+        if not isinstance(sequences, list) or len(sequences) != 1:
+            raise ValueError("A job requires a single indexed sequence.")
+        sequence = validate_mapping(sequences[0], label="Sequence")
+        for name in ("seed", "stream"):
+            value = unsigned(ensemble_parameters[name], bits=128, name=name)
+            if unsigned(sequence[name], bits=128, name=name) != value:
+                raise ValueError(f"Ensemble and manifest {name} must match.")
+        expected_keys = {"measurement", "sequences", "failures"}
+        if simulation_type is not SpectralStatisticsSimulation:
+            expected_keys.add("contacts")
+        if set(self.manifest.rng) != expected_keys or set(sequence) != {
+            "seed",
+            "stream",
+            "generation",
+            "environment",
+            "draws",
+        }:
+            raise ValueError("Unexpected simulation identity fields.")
+        if sequence["draws"] != [] or self.manifest.rng["failures"] != []:
+            raise ValueError("A job requires an unused sequence.")
         dtype = unwrap_json_value(ensemble_parameters["dtype"])
         if not isinstance(dtype, np.dtype):
             raise TypeError("Ensemble dtype must be an encoded NumPy dtype.")
@@ -445,7 +440,8 @@ class ScientificSpec:
         ensemble: Mapping[str, object],
         compound: Mapping[str, object] | None = None,
         simulation_arguments: Mapping[str, object],
-        realizs_per_task: int,
+        realizs: int | None = None,
+        indices: Sequence[int] | None = None,
         tasks: int,
         directory: str | Path = "outputs",
         plot: bool = True,
@@ -462,7 +458,14 @@ class ScientificSpec:
         missing = required - set(arguments)
         if missing:
             raise ValueError(f"Missing simulation arguments: `{tuple(sorted(missing))}`.")
-        validate_positive_integer(realizs_per_task, label="realizs_per_task")
+        if (realizs is None) == (indices is None):
+            raise ValueError("Specify either the total realizs or explicit indices.")
+        if indices is None:
+            validate_positive_integer(realizs, label="realizs")
+            realizs = draw_index(realizs)
+        else:
+            indices = ordered_indices(indices)
+            realizs = len(indices)
         validate_positive_integer(tasks, label="tasks")
         if not isinstance(cast(object, directory), str | Path):
             raise TypeError("`directory` must be a string or Path.")
@@ -482,12 +485,11 @@ class ScientificSpec:
                 compound or {}, ensemble=ensemble_instance
             )
         instance = cast(Callable[..., Simulation], simulation_type)(
-            realizs=realizs_per_task * tasks, **arguments
+            realizs=realizs, indices=indices, **arguments
         )
 
         return cls(
             manifest=instance.manifest,
-            realizs_per_task=realizs_per_task,
             tasks=tasks,
             directory=str(directory),
             plot=plot,
@@ -515,48 +517,31 @@ class ScientificSpec:
         decoded = cast(object, json.loads(value))
         return cls.from_dict(validate_mapping(decoded, label="Scientific specification"))
 
-    @cached_property
-    def master_seed(self) -> MasterSeed:
-        return _normalize_master_seed(self.manifest.rng.get("seed"))
+    @property
+    def indices(self) -> tuple[int, ...]:
+        parameters = self.manifest.configuration["parameters"]
+        return tuple(parameters["indices"])
 
     @property
     def total_realizs(self) -> int:
-        return self.realizs_per_task * self.tasks
+        return len(self.indices)
 
-    def child_seed(self, rank: int, /) -> np.random.SeedSequence:
-        if (
-            isinstance(rank, bool)
-            or not isinstance(cast(object, rank), int)
-            or not 0 <= rank < self.tasks
-        ):
-            raise ValueError(f"Rank must be an integer in `[0, {self.tasks})`.")
-        return np.random.SeedSequence(self.master_seed, spawn_key=(rank,))
-
-    def configuration_for_rank(self, rank: int, /) -> SourceDict:
-        configuration = deepcopy(self.manifest.configuration)
-        parameters = cast(dict[str, object], configuration["parameters"])
-        parameters["realizs"] = self.realizs_per_task
-        if "compute_theory" in parameters:
-            parameters["compute_theory"] = False
-        configuration["parameters"] = cast(
-            dict[str, object],
-            replace_nested_seeds(
-                parameters, replacement=json_value(self.child_seed(rank))
-            ),
-        )
-
-        return configuration
+    def assigned_indices(self, rank: int, /) -> tuple[int, ...]:
+        return partition(self.indices, tasks=self.tasks, rank=rank)
 
     def create_simulation(self, *, rank: int | None = None) -> Simulation:
         if rank is None:
             return self.manifest.create_simulation()
 
-        manifest = SimulationManifest(
-            configuration=self.configuration_for_rank(rank),
-            rng=self.manifest.rng,
-            dtype=self.manifest.dtype,
+        assigned = self.assigned_indices(rank)
+        if not assigned:
+            raise ValueError("An empty rank has no simulation.")
+        parameters = self.manifest.configuration["parameters"]
+        return self.manifest.create_simulation(
+            realizs=len(assigned),
+            indices=assigned,
+            compute_theory=False if "compute_theory" in parameters else None,
         )
-        return manifest.create_simulation()
 
     def to_dict(self) -> dict[str, object]:
         return cast(dict[str, object], attrs.asdict(self))

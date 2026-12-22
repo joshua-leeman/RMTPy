@@ -40,6 +40,7 @@ from tests.cdo_support import (
 )
 from tests.support import (
     assert_data_equal,
+    assert_observed_draws,
     build_ensemble,
     json_mapping,
     manifest_section,
@@ -256,9 +257,12 @@ class CDOSamplingTests(unittest.TestCase):
                 num_majoranas=6, max_spectral_polynomial_degree=2, seed=692
             )
             control = attrs.evolve(ensemble)
+            observed = []
             samples = [
                 (levels.copy(), vectors.copy())
-                for levels, vectors in control.eigsys_stream(realizs=2)
+                for levels, vectors in control.eigsys_stream(
+                    indices=(1, 2), observe=observed.append
+                )
             ]
             simulation = CDOEstimateSimulation(
                 ensemble=ensemble,
@@ -323,7 +327,7 @@ class CDOSamplingTests(unittest.TestCase):
                     data.populations[1],
                     atol=2e-15,
                 )
-            self.assertEqual(ensemble.rng_state, control.rng_state)
+            assert_observed_draws(self, simulation, observed)
 
     def test_workspace_is_bounded_and_blas_inputs_keep_native_dtype(self) -> None:
         rng = np.random.default_rng(531)
@@ -404,10 +408,11 @@ class CDOPersistenceTests(unittest.TestCase):
         ensemble = attrs.evolve(build_ensemble(), seed=912)
         reference = reference_for(ensemble)
         with tempfile.TemporaryDirectory() as root:
-            for job, count in enumerate((2, 3)):
+            for job, indices in enumerate(((1, 2), (3, 4, 5))):
                 simulation = CDOEstimateSimulation(
                     ensemble=ensemble,
-                    realizs=count,
+                    realizs=len(indices),
+                    indices=indices,
                     spectral_reference=reference,
                     initial_state_index=1,
                     coherence_indices=((0, 1), (1, 0)),
@@ -465,7 +470,9 @@ class CDOPersistenceTests(unittest.TestCase):
 class CDOReferenceTests(unittest.TestCase):
     def test_identity_evolution_is_normalized_for_every_spectral_source(self) -> None:
         for ensemble_type in (GOE, GUE, GSE, Poisson):
-            ensemble = ensemble_type(num_majoranas=6, max_spectral_polynomial_degree=0)
+            ensemble = ensemble_type(
+                seed=123, num_majoranas=6, max_spectral_polynomial_degree=0
+            )
             data = FormFactorsData(
                 dimension=ensemble.dimension,
                 degeneracy=ensemble.eigval_degeneracy,
@@ -676,7 +683,7 @@ class CDOReferenceTests(unittest.TestCase):
 
     def test_matching_classes_and_poisson_basis_flags(self) -> None:
         for kind in (GOE, GUE, GSE, Poisson):
-            ensemble = kind(num_majoranas=4, max_spectral_polynomial_degree=0)
+            ensemble = kind(seed=123, num_majoranas=4, max_spectral_polynomial_degree=0)
             source = (
                 attrs.evolve(ensemble, eigvec_ensemble_flag="GUE")
                 if isinstance(ensemble, Poisson)
