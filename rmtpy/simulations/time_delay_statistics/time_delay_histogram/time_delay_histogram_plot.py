@@ -380,7 +380,13 @@ class TimeDelayHistogramPlot(CouplingPlot[TimeDelayHistogram]):
 
         ensemble = self.compound.ensemble
         energy = self.data.energy
-        energy_label = format_energy_label(energy, ensemble.spectral_radius)
+        radius = ensemble.spectral_radius
+        energy_label = format_energy_label(energy, radius)
+        if any(
+            other != energy and format_energy_label(other, radius) == energy_label
+            for other in self.store_manifest_arg("energies", list)
+        ):
+            energy_label = f"$E = {energy}$"
         legend_labels = (self.monte_carlo_label(),)
         legend_handles = (Patch(color=self.histogram_color, alpha=self.histogram_alpha),)
         if self.has_pdf_reference:

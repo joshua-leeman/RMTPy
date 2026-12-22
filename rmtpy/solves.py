@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from math import ulp
 from time import perf_counter
 
 import numpy as np
@@ -71,6 +72,16 @@ class Equation:
     status: int | None
     reciprocal_condition: float | None
     residual: float | None
+    precision: str
+
+
+@dataclass(frozen=True, slots=True)
+class Contraction:
+    name: str
+    scale: float | None
+    promoted: bool
+    refined_entries: int
+    reason: str
 
 
 @dataclass(slots=True)
@@ -86,6 +97,8 @@ class Probe:
     optical_residual: float | None = None
     open_residual: float | None = None
     cancellation: float | None = None
+    internal_scale: float | None = None
+    contractions: tuple[Contraction, ...] = ()
 
 
 class ResponseError(np.linalg.LinAlgError):
@@ -109,6 +122,7 @@ class Reactions:
     levels: np.ndarray
     projected: np.ndarray
     energies: np.ndarray
+    contractions: tuple[tuple[Contraction, ...], ...]
 
     def __getitem__(self, route: slice | np.ndarray) -> Reactions:
         return Reactions(
@@ -117,6 +131,7 @@ class Reactions:
             self.levels,
             self.projected,
             self.energies[route],
+            tuple(self.contractions[i] for i in np.arange(len(self.K))[route]),
         )
 
 
@@ -134,8 +149,9 @@ class ChannelWorkspace:
 
     def reciprocals(self, levels: np.ndarray, energies: np.ndarray) -> np.ndarray:
         shape = (self.shape[0], len(levels))
-        if self.resolvent.shape != shape or self.resolvent.dtype != energies.dtype:
-            self.resolvent = np.empty(shape, dtype=energies.dtype)
+        dtype = np.result_type(energies, levels)
+        if self.resolvent.shape != shape or self.resolvent.dtype != dtype:
+            self.resolvent = np.empty(shape, dtype=dtype)
         tile = self.resolvent[: len(energies)]
         np.subtract(energies[:, None], levels, out=tile)
         np.reciprocal(tile, out=tile)
@@ -154,18 +170,137 @@ def _numeric(array, rank):
     return values
 
 
+def _coordinates(values, dtype):
+    native = dtype if np.iscomplexobj(values) else np.empty((), dtype).real.dtype
+    wide = np.complex128 if np.iscomplexobj(values) else np.float64
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for precision in (native, wide):
+            coordinates = values.astype(precision)
+            if coordinates.dtype == values.dtype or np.array_equal(
+                coordinates.astype(values.dtype), values
+            ):
+                return coordinates
+    raise ValueError("Unrepresentable energy or absorption in double precision")
+
+
 def _probes(energies, dtype, delay):
     values = _numeric(energies, 1)
     if type(delay) is not bool or (delay and np.iscomplexobj(values)):
         raise ValueError("Require real energies for lossless delays")
     if np.any(values.imag < 0):
         raise ValueError("Require nonnegative absorption")
-    native = values.astype(
-        dtype if np.iscomplexobj(values) else np.empty((), dtype).real.dtype
+    return _coordinates(values, dtype)
+
+
+_UNITS_PER_ONE = ulp(0.0).as_integer_ratio()[1]
+
+
+def _subnormal_units(value):
+    numerator, denominator = float(value).as_integer_ratio()
+    return numerator * (_UNITS_PER_ONE // denominator)
+
+
+def _refined_entry(levels, A, z, a, b, power, *, tiny):
+    unit = _UNITS_PER_ONE
+    guard = len(levels) << 32
+    if tiny:
+        guard *= unit**3
+    energy = _subnormal_units(z.real)
+    absorption = _subnormal_units(z.imag)
+    real = imag = 0
+    for level, left, right in zip(levels, A[:, a], A[:, b], strict=True):
+        if not left or not right:
+            continue
+        gap = energy - _subnormal_units(level)
+        p, q = _subnormal_units(left.real), _subnormal_units(left.imag)
+        x, y = _subnormal_units(right.real), _subnormal_units(right.imag)
+        u, v = p * x + q * y, p * y - q * x
+        if power == 1:
+            u, v = u * gap + v * absorption, v * gap - u * absorption
+        else:
+            u, v = u * unit, v * unit
+        denominator = 2 * (gap * gap + absorption * absorption)
+        real += (guard * u) // denominator
+        imag += (guard * v) // denominator
+    value = complex(real / (guard * unit), imag / (guard * unit))
+    if not value and max(abs(real), abs(imag)) > len(levels):
+        raise FloatingPointError("Reaction entry underflow")
+    return value
+
+
+def _check_contraction(matrix, scale, levels, A, z, power, probe):
+    name = "K" if power == 1 else "K2"
+    reason = ""
+    promoted = False
+    refined = 0
+    single = matrix.dtype == np.complex64
+    limit = 32 if single else 1024
+    suspect = (scale / limit > abs(matrix)) | ~np.isfinite(matrix) | ~np.isfinite(scale)
+    tiny = scale < np.finfo(matrix.dtype).tiny
+    if tiny.any():
+        support = A != 0
+        tiny &= support.T @ support
+        suspect |= tiny
+    if suspect.any():
+        if np.any(z == levels):
+            reason = "closed pole"
+        else:
+            if single:
+                promoted = True
+                columns = A.astype(complex)
+                weighted = columns / (z - levels.astype(float))[:, None]
+                left = columns if power == 1 else weighted
+                candidate = left.conj().T @ weighted / 2
+                matrix[:] = candidate
+                scale = abs(left).T @ abs(weighted) / 2
+                suspect = (
+                    (scale / 1024 > abs(candidate))
+                    | ~np.isfinite(matrix)
+                    | ~np.isfinite(scale)
+                    | tiny
+                )
+            for a, b in zip(*np.nonzero(suspect), strict=True):
+                refined += 1
+                try:
+                    value = _refined_entry(levels, A, z, a, b, power, tiny=tiny[a, b])
+                    matrix[a, b] = value
+                    if not np.isfinite(matrix[a, b]):
+                        raise OverflowError
+                    if value and not matrix[a, b]:
+                        raise FloatingPointError
+                except (OverflowError, FloatingPointError) as error:
+                    cause = (
+                        "overflow" if isinstance(error, OverflowError) else "underflow"
+                    )
+                    reason = f"Unrepresentable {name}[{a},{b}] after refinement ({cause})"
+                    matrix[a, b] = np.nan
+    peak = float(scale.max())
+    probe.contractions += (
+        Contraction(name, peak if np.isfinite(peak) else None, promoted, refined, reason),
     )
-    if not np.isfinite(native).all() or np.any((values.imag > 0) & (native.imag == 0)):
-        raise ValueError("Unrepresentable energy or absorption")
-    return native
+    if reason and not probe.reason:
+        probe.reason = reason
+
+
+def _contract(levels, A, energies, R, power, workspace):
+    K = np.einsum("ad,nd,db->nab", A.conj().T, R, A, optimize=True) / 2
+    K = K.astype(workspace.dtype, copy=False)
+    magnitudes = abs(A)
+    scales = (
+        np.einsum("ad,nd,db->nab", magnitudes.T, abs(R), magnitudes, optimize=True) / 2
+    )
+    if power == 2:
+        largest_gap = np.maximum(
+            abs(energies - levels.min()), abs(energies - levels.max())
+        )
+        subnormal_square = largest_gap > 1 / np.sqrt(np.finfo(R.dtype).tiny)
+        for i in np.flatnonzero(subnormal_square):
+            weighted = A / (energies[i] - levels)[:, None]
+            K[i] = weighted.conj().T @ weighted / 2
+            scales[i] = abs(weighted).T @ abs(weighted) / 2
+    for i, probe in enumerate(workspace.diagnostics):
+        _check_contraction(K[i], scales[i], levels, A, energies[i], power, probe)
+    return K
 
 
 def reactions(
@@ -178,36 +313,23 @@ def reactions(
     energies = _probes(energies, workspace.dtype, derivative)
     if len(energies) > workspace.shape[0]:
         raise ValueError("Probe count exceeds tile capacity")
-    levels = levels.astype(workspace.identity.real.dtype)
-    A = projected.astype(workspace.dtype)
-    if not np.isfinite(levels).all() or not np.isfinite(A).all():
-        raise ValueError("Unrepresentable levels or projected contacts")
-    adjoint = A.conj().T
-    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+    levels = _coordinates(levels, workspace.dtype)
+    A = projected.astype(np.result_type(projected, workspace.dtype))
+    if A.dtype.char not in "FD" or not np.isfinite(A).all():
+        raise ValueError("Unrepresentable projected contacts")
+    workspace.diagnostics = [
+        Probe(i, complex(z), "closed", []) for i, z in enumerate(energies)
+    ]
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
         R = workspace.reciprocals(levels, energies)
-        K = np.einsum("ad,nd,db->nab", adjoint, R, A, optimize=True) / 2
+        K = _contract(levels, A, energies, R, 1, workspace)
         K2 = None
         if derivative:
-            largest_gap = np.maximum(
-                abs(energies - levels.min()), abs(energies - levels.max())
-            )
-            subnormal_square = largest_gap > 1 / np.sqrt(np.finfo(R.dtype).tiny)
             np.square(R, out=R)
-            K2 = np.einsum("ad,nd,db->nab", adjoint, R, A, optimize=True) / 2
-            for i in np.flatnonzero(subnormal_square):
-                weighted = A / (energies[i] - levels)[:, None]
-                K2[i] = weighted.conj().T @ weighted / 2
-    workspace.diagnostics = []
-    for i, z in enumerate(energies):
-        probe = Probe(i, complex(z), "closed", [])
-        if not np.isfinite(K[i]).all() or (
-            K2 is not None and not np.isfinite(K2[i]).all()
-        ):
-            probe.reason = (
-                "closed pole" if np.any(z == levels) else "nonfinite contraction"
-            )
-        workspace.diagnostics.append(probe)
-    return Reactions(K, K2, levels, A, energies)
+            K2 = _contract(levels, A, energies, R, 2, workspace)
+    return Reactions(
+        K, K2, levels, A, energies, tuple(p.contractions for p in workspace.diagnostics)
+    )
 
 
 def _strength(multiplier):
@@ -239,7 +361,14 @@ def _solve(factor, rhs, probe, name):
     )
     if type(info) is not int or info:
         probe.equations.append(
-            Equation(name, n, info if type(info) is int else None, None, None)
+            Equation(
+                name,
+                n,
+                info if type(info) is int else None,
+                None,
+                None,
+                factor.dtype.name,
+            )
         )
         raise np.linalg.LinAlgError(f"{name} solver status {info}")
     if (
@@ -248,13 +377,13 @@ def _solve(factor, rhs, probe, name):
         or not np.isfinite(solution).all()
         or not np.isfinite(lu).all()
     ):
-        probe.equations.append(Equation(name, n, info, None, None))
+        probe.equations.append(Equation(name, n, info, None, None, factor.dtype.name))
         raise np.linalg.LinAlgError(f"Invalid {name} solution")
     rcond, status = gecon(lu, scale)
     residual = _ratio(
         _norm(factor @ solution - rhs), scale * _norm(solution) + _norm(rhs)
     )
-    probe.equations.append(Equation(name, n, info, rcond, residual))
+    probe.equations.append(Equation(name, n, info, rcond, residual, factor.dtype.name))
     if type(status) is not int or status:
         raise np.linalg.LinAlgError(f"{name} condition status {status}")
     if not np.isfinite(rcond) or rcond <= n * eps:
@@ -281,12 +410,25 @@ def _open_matrices(B, X, z, probe):
 
 def _internal(H, B, z, probe, *, opening=None):
     factor = 0.5j * (B @ B.conj().T if opening is None else opening)
+    diagonal = np.diag_indices(len(H))
     if H.ndim == 2:
+        diagonal_shift = factor[diagonal]
         factor -= H
-        factor[np.diag_indices(len(H))] += z
+        factor[diagonal] = (z - H.diagonal()) + diagonal_shift
     else:
-        factor[np.diag_indices(len(H))] += z - H
+        factor[diagonal] += z - H
     X = _solve(factor, B, probe, "internal")
+    eps = np.finfo(B.dtype).eps
+    rcond = probe.equations[-1].reciprocal_condition
+    if rcond <= eps**0.25:
+        if B.dtype == np.complex64:
+            del factor, X
+            return _internal(H, B.astype(np.complex128), z.astype(np.complex128), probe)
+        probe.internal_scale = float((np.abs(B).T @ np.abs(X)).max())
+        if probe.internal_scale > eps**-0.125:
+            raise np.linalg.LinAlgError(
+                "Unresolved internal conditioning and cancellation"
+            )
     return _open_matrices(B, X, z, probe)
 
 
@@ -303,13 +445,15 @@ def open_response(
     dtype = np.result_type(H.dtype, W.dtype, np.complex64)
     if dtype.char not in "FD":
         raise ValueError("Require native single or double precision")
+    if H.dtype.kind in "iu":
+        H = _coordinates(H, dtype)
     if _norm(H - H.conj().T) > 8 * len(H) * np.finfo(dtype).eps * _norm(H):
         raise ValueError("Require a Hermitian Hamiltonian")
     energies = _probes(energies, dtype, delay)
     m = _strength(multiplier)
-    B = W.astype(dtype) * m
+    B = W.astype(np.result_type(dtype, energies.dtype)) * m
     opening = (
-        contacts.opening(prepared, dtype=dtype) * m * m
+        contacts.opening(prepared, dtype=B.dtype) * m * m
         if prepared is not None
         else B @ B.conj().T
     )
@@ -320,8 +464,9 @@ def open_response(
         probe = Probe(i, complex(z), "open", [])
         diagnostics.append(probe)
         try:
-            S[i], gram[i] = _internal(H, B, z, probe, opening=opening)
-        except np.linalg.LinAlgError as error:
+            with np.errstate(over="raise", invalid="raise"):
+                S[i], gram[i] = _internal(H, B, z, probe, opening=opening)
+        except (np.linalg.LinAlgError, FloatingPointError) as error:
             probe.reason = str(error)
             raise ResponseError(diagnostics) from error
     return OpenResponse(S, gram, tuple(diagnostics))
@@ -329,6 +474,7 @@ def open_response(
 
 def _recover(levels, B, z, probe):
     gaps = z - levels
+    B = B.astype(np.result_type(B, gaps), copy=False)
     widths = (np.abs(B) ** 2).sum(axis=1)
     near = np.abs(gaps) <= widths * np.finfo(B.dtype).eps ** (1 / 6)
     count = int(near.sum())
@@ -339,8 +485,15 @@ def _recover(levels, B, z, probe):
 
     probe.route = "bordered"
     identity = np.eye(channels, dtype=B.dtype)
-    distant = B[~near] / gaps[~near, None]
-    M = identity + 0.5j * B[~near].conj().T @ distant
+    columns = B[~near]
+    distant = columns / gaps[~near, None]
+    reaction = columns.conj().T @ distant / 2
+    _check_contraction(
+        reaction, abs(columns).T @ abs(distant) / 2, levels[~near], columns, z, 1, probe
+    )
+    if probe.reason:
+        raise np.linalg.LinAlgError(probe.reason)
+    M = identity + 1j * reaction
     scale = np.sqrt(widths[near])
     if np.any(scale == 0):
         raise np.linalg.LinAlgError("Singular open equation at a dark level")
@@ -414,15 +567,22 @@ def _response(reaction, K2, multiplier, workspace):
     for i, k in enumerate(K):
         z = reaction.energies[i] if physical else None
         probe = Probe(i, None if z is None else complex(z), "channel", [])
+        if physical:
+            probe.contractions = reaction.contractions[i]
         workspace.diagnostics.append(probe)
         try:
             with np.errstate(over="raise", invalid="raise", divide="raise"):
-                if physical and not np.isfinite(k).all():
-                    raise np.linalg.LinAlgError(
-                        "Closed pole"
-                        if np.any(z == reaction.levels)
-                        else "Nonfinite contraction"
+                if physical and (
+                    not np.isfinite(k).all()
+                    or (K2 is not None and not np.isfinite(K2[i]).all())
+                ):
+                    if np.any(z == reaction.levels):
+                        raise np.linalg.LinAlgError("Closed pole")
+                    cause = next(
+                        (c.reason for c in probe.contractions if c.reason),
+                        "Nonfinite contraction",
                     )
+                    raise np.linalg.LinAlgError(cause)
                 matrices[i] = _channel(
                     k, None if K2 is None else K2[i], m * m, workspace.identity, probe
                 )

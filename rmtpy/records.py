@@ -421,15 +421,20 @@ class WidthResult(Result):
         reason = self.details["reason"]
         if name == "counts" and reason != "ok":
             return np.full(self.values[name].shape, reason, dtype=object)
+        if "mean" in name or name == "scale_se":
+            if self.retained:
+                minimum = 1 if name.endswith("mean") else 2
+                reason = "insufficient_draws" if self.retained < minimum else "ok"
+        else:
+            if reason == "ok":
+                reason = self.details.get("theory", {}).get("reason", "ok")
+            if reason == "ok" and name.endswith("_se"):
+                reason = self.details["error_reason"]
+            if reason == "ok" and name.startswith("contrast_"):
+                reason = self.details["contrast"]["error_reason"]
         if reason == "ok":
-            reason = self.details.get("theory", {}).get("reason", "ok")
-        if reason == "ok" and name.endswith("_se"):
-            reason = self.details["error_reason"]
-        if reason == "ok" and name.startswith("contrast_"):
-            reason = self.details["contrast"]["error_reason"]
-        if reason == "ok":
-            reason = "insufficient_draws"
-        return np.where(np.isnan(self.payload[name]), reason, "ok")
+            reason = "unrepresentable"
+        return np.where(np.isnan(self.values[name]), reason, "ok")
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)

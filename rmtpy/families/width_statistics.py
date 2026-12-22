@@ -1,4 +1,6 @@
 from collections import Counter
+from fractions import Fraction
+from math import fsum
 
 import numpy as np
 import psutil
@@ -59,35 +61,107 @@ def _series(run, selection):
     )
 
 
-def _summary(samples):
-    mean = samples.mean() if samples.size else np.nan
-    spread = samples.std(ddof=1) if samples.size > 1 else np.nan
-    return (
-        np.array([mean]),
-        np.array([spread]),
-        np.array([spread / np.sqrt(samples.size) if samples.size else np.nan]),
-    )
+def _centered_norm(samples):
+    exponent = np.frexp(np.max(np.abs(samples), axis=0))[1]
+    with np.errstate(under="ignore"):
+        shifted = np.ldexp(samples, -exponent)
+        shifted -= shifted[0]
+        shifted -= shifted.mean(axis=0)
+        return np.sqrt(np.sum(shifted**2, axis=0)), exponent
+
+
+def _restore_scale(value, exponent):
+    value = np.asarray(value)
+    with np.errstate(under="ignore", over="ignore"):
+        restored = np.ldexp(value, exponent)
+    lost = ~np.isfinite(restored) | ((value != 0) & (restored == 0))
+    return np.where(lost, np.nan, restored)
+
+
+def _average(terms, n):
+    try:
+        total = fsum(terms)
+    except OverflowError:
+        total = sum(map(Fraction, terms))
+    average = float(total / n)
+    return np.nan if total and not average else average
+
+
+def _paired_deviations(x, y):
+    difference = x - y
+    if difference.min() < 0 < difference.max():
+        return difference
+    remainder = np.where(x >= y, (x - difference) - y, x - (difference + y))
+    return (difference - difference[0]) + (remainder - remainder[0])
+
+
+def _summary(samples, paired=None):
+    n = len(samples)
+    missing = np.array([np.nan])
+    if not n:
+        return missing, missing, missing
+    terms = samples if paired is None else np.concatenate((samples, -paired))
+    average = _average(terms, n)
+    if n == 1:
+        return np.array([average]), missing, missing
+    differences = samples if paired is None else _paired_deviations(samples, paired)
+    norm, exponent = _centered_norm(differences)
+    spread = norm / np.sqrt(n - 1)
+    errors = _restore_scale([spread, spread / np.sqrt(n)], exponent)
+    return np.array([average]), errors[:1], errors[1:]
 
 
 def _deleted_means(samples):
-    before = np.r_[0.0, np.cumsum(samples[:-1])]
-    after = np.r_[np.cumsum(samples[:0:-1])[::-1], 0.0]
-    return (before + after) / (len(samples) - 1)
+    n = len(samples)
+    shift = n.bit_length() if samples.max() > np.finfo(float).max / n else 0
+    with np.errstate(under="ignore"):
+        values = np.ldexp(samples, -shift) if shift else samples
+        before = np.r_[0.0, np.cumsum(values[:-1])]
+        after = np.r_[np.cumsum(values[:0:-1])[::-1], 0.0]
+        averages = (before + after) / (n - 1)
+    if shift:
+        averages = _restore_scale(averages, shift)
+        largest = np.argmax(samples)
+        averages[largest] = _average(np.delete(samples, largest), n - 1)
+    return averages
 
 
-def _deleted_density(samples, edges, scales):
-    boundaries = scales[:, None] * edges
+def _density(counts, n, edges):
+    with np.errstate(over="ignore", under="ignore"):
+        density = counts / n / np.diff(edges)
+    lost = ~np.isfinite(density) | ((counts != 0) & (density == 0))
+    return np.where(lost, np.nan, density)
+
+
+def _boundaries(edges, scales):
+    with np.errstate(over="ignore", under="ignore"):
+        boundaries = scales[..., None] * edges
+    return np.where(
+        (edges > 0) & (boundaries == 0), np.finfo(float).smallest_subnormal, boundaries
+    )
+
+
+def _deleted_counts(samples, edges, scales):
+    boundaries = _boundaries(edges, scales)
     lower = np.searchsorted(np.sort(samples), boundaries, side="left")
     lower -= samples[:, None] < boundaries
-    return np.diff(lower) / (len(samples) - 1) / np.diff(edges)
+    return np.diff(lower)
 
 
 def _jackknife(deletions, shape):
     if deletions is None:
         return np.full(shape, np.nan)
     n = len(deletions)
-    centered = deletions - deletions[0]
-    return np.sqrt((n - 1) / n * np.sum((centered - centered.mean(axis=0)) ** 2, axis=0))
+    norm, exponent = _centered_norm(deletions)
+    return _restore_scale(np.sqrt((n - 1) / n) * norm, exponent)
+
+
+def _density_error(deleted_counts, edges):
+    shape = (len(edges) - 1,)
+    if deleted_counts is None:
+        return np.full(shape, np.nan)
+    count_error = _jackknife(deleted_counts, shape)
+    return _density(count_error, len(deleted_counts) - 1, edges)
 
 
 def _distribution(samples, edges, scale):
@@ -95,10 +169,15 @@ def _distribution(samples, edges, scale):
     mean, spread, se = _summary(samples)
     estimated = scale == "mean"
     if estimated:
-        divisor = float(mean[0]) if n else None
+        divisor = float(mean[0]) if np.isfinite(mean[0]) else None
     else:
         divisor = 1.0 if scale == "raw" else scale
-    reason = "no_valid_draws" if not n else "zero_mean" if divisor == 0 else "ok"
+    if not n:
+        reason = "no_valid_draws"
+    elif divisor is None:
+        reason = "unrepresentable_mean"
+    else:
+        reason = "zero_mean" if divisor == 0 else "ok"
     bins = len(edges) - 1
     counts = np.zeros(bins, dtype=np.int64)
     density = np.full(bins, np.nan)
@@ -106,19 +185,25 @@ def _distribution(samples, edges, scale):
     scales = deleted = None
     error = reason
     if reason == "ok":
-        cumulative = np.searchsorted(np.sort(samples), edges * divisor, side="left")
+        cumulative = np.searchsorted(
+            np.sort(samples), _boundaries(edges, np.asarray(divisor)), side="left"
+        )
         below, above = int(cumulative[0]), int(n - cumulative[-1])
         counts = np.diff(cumulative)
-        density = counts / n / np.diff(edges)
+        density = _density(counts, n, edges)
         if n < 2:
             error = "insufficient_draws"
         else:
             scales = _deleted_means(samples) if estimated else np.full(n, divisor)
-            if np.any(scales <= 0):
-                error = "zero_deleted_mean"
+            if not np.all(np.isfinite(scales) & (scales > 0)):
+                error = (
+                    "zero_deleted_mean"
+                    if np.count_nonzero(samples) == 1
+                    else "unrepresentable_deleted_mean"
+                )
                 scales = None
             else:
-                deleted = _deleted_density(samples, edges, scales)
+                deleted = _deleted_counts(samples, edges, scales)
     mass = int(counts.sum())
     details = dict(
         divisor=divisor,
@@ -136,7 +221,7 @@ def _distribution(samples, edges, scale):
         mean_se=se,
         counts=counts,
         density=density,
-        density_se=_jackknife(deleted, (bins,)),
+        density_se=_density_error(deleted, edges),
         scale_se=se if estimated else np.zeros(1),
     )
     return details, values, scales, deleted
@@ -195,10 +280,15 @@ def estimate(run, *, statistic, uncertainty):
             primary["contrast_mean"],
             primary["contrast_mean_spread"],
             primary["contrast_mean_se"],
-        ) = _summary(samples - paired)
-        primary["contrast_density"] = primary["density"] - values["density"]
+        ) = _summary(samples, paired)
+        if details["reason"] == result["details"]["reason"] == "ok":
+            primary["contrast_density"] = _density(
+                primary["counts"] - values["counts"], len(samples), result["edges"]
+            )
+        else:
+            primary["contrast_density"] = np.full_like(primary["density"], np.nan)
         diff = None if deleted is None or other is None else deleted - other
-        primary["contrast_density_se"] = _jackknife(diff, primary["density"].shape)
+        primary["contrast_density_se"] = _density_error(diff, result["edges"])
     return WidthResult(**result, kind="estimate", method="widths")
 
 
@@ -224,7 +314,7 @@ def predict(run, *, model, reference):
             replicas = (
                 prediction[None, :] if fixed else widths.density(edges, scales, theory)
             )
-            residuals = deleted - replicas
+            residuals = _density(deleted, len(deleted) - 1, edges) - replicas
     prediction_error = _jackknife(replicas, prediction.shape)
     if fixed and theory["reason"] == "ok":
         prediction_error.fill(0)
@@ -311,7 +401,9 @@ def validate(result):
         if "counts" in values and (
             values["counts"].sum() != details["binned"]
             or not np.array_equal(
-                values["density"], values["counts"] / result.retained / np.diff(edges)
+                values["density"],
+                _density(values["counts"], result.retained, edges),
+                equal_nan=True,
             )
         ):
             raise ValueError("Inconsistent width mass")

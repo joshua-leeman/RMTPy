@@ -516,8 +516,9 @@ class CompoundEnsemble:
         for reaction in self.channel_stream(
             indices, energies=energies, observe=observe, workspace=workspace
         ):
-            if not np.isfinite(reaction.K).all():
-                raise np.linalg.LinAlgError("Undefined closed reaction")
+            for i, probe in enumerate(workspace.diagnostics):
+                if probe.reason:
+                    raise solves.ResponseError(workspace.diagnostics[: i + 1])
             yield reaction.K, reaction.levels
 
     def reaction_matrix_pair_stream(
@@ -535,12 +536,11 @@ class CompoundEnsemble:
             workspace=workspace,
             derivative=True,
         ):
-            if (
-                reaction.K2 is None
-                or not np.isfinite(reaction.K).all()
-                or not np.isfinite(reaction.K2).all()
-            ):
-                raise np.linalg.LinAlgError("Undefined closed reaction pair")
+            for i, probe in enumerate(workspace.diagnostics):
+                if probe.reason:
+                    raise solves.ResponseError(workspace.diagnostics[: i + 1])
+            if reaction.K2 is None:
+                raise np.linalg.LinAlgError("Missing second reaction matrix")
             yield reaction.K, reaction.K2, reaction.levels
 
     def scattering_matrix_stream(

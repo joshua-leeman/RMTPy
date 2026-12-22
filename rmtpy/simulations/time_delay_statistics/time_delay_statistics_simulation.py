@@ -98,7 +98,15 @@ def run_time_delay_statistics_simulation(
 def to_delay_energies(
     energies: float | Iterable[float],
 ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    energies_array = np.array(energies, dtype=np.float64, copy=True, order="C")
+    values = np.asarray(energies)
+    if np.iscomplexobj(values):
+        raise ValueError("Require real energies for lossless delays")
+    energies_array = np.array(values, dtype=np.float64, copy=True, order="C")
+    with np.errstate(invalid="ignore"):
+        if values.dtype.kind in "iuf" and not np.array_equal(
+            values, energies_array.astype(values.dtype), equal_nan=True
+        ):
+            raise ValueError("Unrepresentable delay energy in double precision")
     if energies_array.ndim == 0:
         energies_array = energies_array.reshape(1)
     if energies_array.ndim != 1:
