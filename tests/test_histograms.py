@@ -17,8 +17,8 @@ from rmtpy.simulations.partial_widths_statistics.partial_width_histogram import 
 from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
     ComplexEnergyHistogram,
 )
-from rmtpy.simulations.spectral_statistics.spectral_coefficients_histogram import (
-    SpectralCoefficientsHistogram,
+from rmtpy.simulations.resonance_statistics.resonance_coefficients_histogram import (
+    ResonanceCoefficientsHistogram,
 )
 
 
@@ -132,7 +132,7 @@ class HistogramTests(unittest.TestCase):
 
 class CoefficientTests(unittest.TestCase):
     def test_coefficient_means_include_tails_and_reset_after_contributions(self) -> None:
-        histogram = SpectralCoefficientsHistogram.create(degree=2, dimension=16)
+        histogram = ResonanceCoefficientsHistogram.create(degree=2, dimension=16)
         self.assertIsNone(histogram.average_coefficient)
         samples = np.array([-10.0, 0.123, 0.456, 20.0])
         histogram.add_histogram_contribution(samples)
@@ -152,9 +152,9 @@ class CoefficientTests(unittest.TestCase):
         )
 
     def test_unequal_contributions_merge_exact_sums_and_round_trip(self) -> None:
-        first = SpectralCoefficientsHistogram.create(degree=1, dimension=16)
-        second = SpectralCoefficientsHistogram.create(degree=1, dimension=16)
-        combined = SpectralCoefficientsHistogram.create(degree=1, dimension=16)
+        first = ResonanceCoefficientsHistogram.create(degree=1, dimension=16)
+        second = ResonanceCoefficientsHistogram.create(degree=1, dimension=16)
+        combined = ResonanceCoefficientsHistogram.create(degree=1, dimension=16)
         first.add_histogram_contribution(np.array([-10.0]))
         second.add_histogram_contribution(np.array([0.1, 0.2, 20.0]))
         first.compute_statistics()
@@ -169,15 +169,15 @@ class CoefficientTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             combined.save(directory=root)
             loaded = Data.load(Path(root) / combined.to_path)
-            self.assertIsInstance(loaded, SpectralCoefficientsHistogram)
-            assert isinstance(loaded, SpectralCoefficientsHistogram)
+            self.assertIsInstance(loaded, ResonanceCoefficientsHistogram)
+            assert isinstance(loaded, ResonanceCoefficientsHistogram)
             self.assertEqual(loaded.sample_sum, combined.sample_sum)
             self.assertEqual(loaded.sample_count, 4)
             self.assertEqual(loaded.average_coefficient, combined.average_coefficient)
 
     def test_means_cover_all_degrees_and_reject_incomplete_results(self) -> None:
-        first = SpectralCoefficientsHistogram.create(degree=1, dimension=4)
-        second = SpectralCoefficientsHistogram.create(degree=2, dimension=4)
+        first = ResonanceCoefficientsHistogram.create(degree=1, dimension=4)
+        second = ResonanceCoefficientsHistogram.create(degree=2, dimension=4)
         self.assertIsNone(finalized_coefficient_means((first, second), max_degree=2))
         first.add_histogram_contribution(np.array([0.12]))
         second.add_histogram_contribution(np.array([-0.34]))

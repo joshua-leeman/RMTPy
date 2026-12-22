@@ -10,28 +10,21 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.text import Text
 
+from rmtpy import api, universal
 from rmtpy._plotting import _pad_ylim, _set_tick_aligned_ylim
 from rmtpy.ensembles import GOE, SYK, Poisson
 from rmtpy.simulations import (
     ResonanceStatisticsSimulation,
-    SpectralStatisticsSimulation,
     TimeDelayStatisticsSimulation,
     TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.base_plot import Plot
-from rmtpy.simulations.cdo_estimate.cdo_estimate import CDOEstimatePlot
-from rmtpy.simulations.cdo_estimate.cdo_estimate_plot_axes import (
-    CDOAxes,
-    configure_ratio_y_axis,
-    configure_scales,
-    configure_survival_y_axis,
-)
-from rmtpy.simulations.form_factors import (
+from rmtpy.simulations.plot_axes import ConfigurableAxes, PlotAxes
+from rmtpy.simulations.resonance_statistics._form_factors import (
     FormFactorsData,
     FormFactorsPlot,
     UnfoldedFormFactorsPlot,
 )
-from rmtpy.simulations.plot_axes import ConfigurableAxes, PlotAxes
 from rmtpy.simulations.resonance_statistics.resonance_spacing_histogram import (
     ResonanceSpacingHistogramPlot,
 )
@@ -40,13 +33,6 @@ from rmtpy.simulations.scattering_correlations.scattering_correlations import (
 )
 from rmtpy.simulations.scattering_correlations.scattering_fluctuations import (
     ScatteringFluctuationsPlot,
-)
-from rmtpy.simulations.spectral_statistics.nn_spacings_histogram import (
-    SpacingsHistogramPlot,
-)
-from rmtpy.simulations.spectral_statistics.spectral_histogram import SpectralHistogramPlot
-from rmtpy.simulations.time_delay_statistics.spectral_form_factors_overlay import (
-    SpectralFormFactorsOverlay,
 )
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
@@ -67,6 +53,7 @@ from tests.support import (
     no_sampling,
 )
 from tests.test_elastic_enhancement_factor import build as build_enhancement_simulation
+from tests.test_time_delay_weisskopf import saved_overlay
 
 
 class PlotLimitTests(PlotTestCase):
@@ -134,16 +121,11 @@ class PlotLimitTests(PlotTestCase):
                         nonnegative=(
                             plot._nonnegative_ordinate
                             and (
-                                axis is plot.ax
-                                or isinstance(
-                                    plot, (CDOEstimatePlot, WeisskopfEstimatePlot)
-                                )
+                                axis is plot.ax or isinstance(plot, WeisskopfEstimatePlot)
                             )
                         ),
                     )
-                if isinstance(
-                    plot, (SpacingsHistogramPlot, ResonanceSpacingHistogramPlot)
-                ):
+                if isinstance(plot, ResonanceSpacingHistogramPlot):
                     # Both fixed spacing windows must include every GOE/GUE/GSE
                     # reference peak, rather than cropping curves to remove space.
                     for line in plot.ax.lines:
@@ -177,7 +159,7 @@ class PlotLimitTests(PlotTestCase):
                         patch.object(Plot, "finish_plot", new=inspect_output),
                     ):
                         simulation.plot(directory)
-                        if isinstance(simulation, SpectralStatisticsSimulation):
+                        if isinstance(simulation, ResonanceStatisticsSimulation):
                             for cls, data in (
                                 (FormFactorsPlot, simulation.raw_buffers.form_factors),
                                 (
@@ -260,33 +242,144 @@ class PlotLimitTests(PlotTestCase):
             (SYK(seed=123, num_majoranas=8, q=2), 3.25),
             (SYK(seed=123, num_majoranas=8, q=4), 3.25),
         ):
-            simulation = SpectralStatisticsSimulation(ensemble=ensemble, realizs=1)
-            data = simulation.raw_buffers.levels
-            scale = np.pi * ensemble.spectral_radius
-            for limits in (None, (0.25, 1.75)):
-                with self.subTest(ensemble=type(ensemble).__name__, limits=limits):
-                    plot = SpectralHistogramPlot(data=data, context=simulation.manifest)
-                    if limits is not None:
-                        plot.ylim = limits
-                    plot.set_derived_attributes()
-                    plot.build_figure()
-                    plot.ax.set_ylim(plot.ylim)
-                    plot.axes.configure(cast(ConfigurableAxes, cast(object, plot.ax)))
-                    self.draw(plot.fig)
-                    np.testing.assert_allclose(
-                        np.asarray(plot.ax.get_ylim()) * scale,
-                        (0, upper) if limits is None else limits,
+            plan = api.plan(
+                ensemble,
+                "spectra",
+                sequence=ensemble.sequence,
+                measurements=dict(fields=("energies",), coordinate="raw"),
+            )
+            with tempfile.TemporaryDirectory() as root:
+                run = api.save(api.sample(plan, indices=[1], workers=1), store=root)
+                scale = np.pi * ensemble.spectral_radius
+                data = api.histogram(
+                    run,
+                    quantity="levels",
+                    edges=[-ensemble.spectral_radius, ensemble.spectral_radius],
+                )
+                for limits in (None, (0.25, 1.75)):
+                    with self.subTest(ensemble=type(ensemble).__name__, limits=limits):
+                        figure, axis = plt.subplots()
+                        if limits is not None:
+                            axis.set_ylim(np.asarray(limits) / scale)
+                        data.plot(axis)
+                        self.draw(figure)
+                        np.testing.assert_allclose(
+                            np.asarray(axis.get_ylim()) * scale,
+                            (0, upper) if limits is None else limits,
+                        )
+
+    def test_reopened_powers_and_states_keep_caller_scales_and_labels(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        ensemble = GOE(seed=231, num_majoranas=8)
+        plan = api.plan(
+            ensemble,
+            "states",
+            sequence=ensemble.sequence,
+            measurements=dict(
+                fields=("energies", "populations"),
+                coordinate="raw",
+                initial=0,
+                times=[0.125, 1.0, 2.0, 4.0],
+            ),
+        )
+        run = api.save(api.sample(plan, indices=range(1, 6), workers=1), store=root)
+
+        def reopen(result):
+            return api.load(api.attach(run, result), store=root)
+
+        state = reopen(
+            api.estimate(
+                run, statistic={"kind": "populations"}, uncertainty="delete_draw"
+            )
+        )
+        curve = reopen(api.predict(run, model={"law": "measured"}, reference=None))
+        power = reopen(
+            api.estimate(
+                run,
+                statistic=dict(kind="power", times=state.times, window=None, single=0),
+                uncertainty="delete_draw",
+            )
+        )
+        for quantity, estimate, expected in (
+            (
+                "survival",
+                state,
+                [state.values["survival"], curve.values["predicted_survival"]],
+            ),
+            ("hs_ratio", state, [curve.values["hs_ratio"]]),
+            (None, power, [power.ordinary, power.connected]),
+        ):
+            with (
+                self.subTest(quantity=quantity),
+                no_sampling(),
+                patch(
+                    "rmtpy.sampling.draw", side_effect=AssertionError("Unexpected draw")
+                ),
+            ):
+                figure, axis = plt.subplots()
+                axis.set_yscale("log", base=10 if quantity == "hs_ratio" else 8)
+                if quantity != "hs_ratio":
+                    axis.set_yticks([8**-2, 8**-1, 1])
+                    axis.set_ylim(8**-2.2, 8**0.2)
+                artists = api.plot(
+                    estimate,
+                    predictions=[curve] if quantity else [],
+                    quantity=quantity,
+                    axes=axis,
+                )
+                for artist, values in zip(
+                    artists[: len(expected)], expected, strict=True
+                ):
+                    np.testing.assert_array_equal(
+                        artist.lines[0].get_xdata(), state.times
                     )
+                    np.testing.assert_array_equal(artist.lines[0].get_ydata(), values)
+                if quantity == "hs_ratio":
+                    _set_tick_aligned_ylim(axis)
+                    self.assertLessEqual(axis.get_ylim()[0], min(expected[0]))
+                    self.assertGreaterEqual(axis.get_ylim()[1], max(expected[0]))
+                else:
+                    np.testing.assert_allclose(
+                        np.log(axis.get_ylim()) / np.log(8), [-2.2, 0.2]
+                    )
+                self.assertIn("1/E", axis.get_xlabel())
+                self.assertIn("5/5", axis.get_legend().get_title().get_text())
+                self.draw(figure)
+                self.assert_balanced(axis)
+        np.testing.assert_allclose(
+            power.extra["single"],
+            abs(np.exp(-1j * run.energies[0, :, None] * state.times).mean(axis=0)) ** 2,
+        )
+
+    def test_closed_spacings_keep_all_reference_peaks_visible(self):
+        ensemble = GOE(seed=231, num_majoranas=8)
+        plan = api.plan(
+            ensemble,
+            "spectra",
+            sequence=ensemble.sequence,
+            measurements=dict(fields=("energies",), coordinate="raw"),
+        )
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        run = api.save(api.sample(plan, indices=range(1, 7), workers=1), store=root)
+        edges = np.linspace(0.0, 4.0, 81)
+        histogram = api.histogram(
+            run, quantity="state_spacings", coordinate="ensemble", edges=edges
+        )
+        figure, axis = plt.subplots()
+        histogram.plot(axis)
+        for beta in (0, 1, 2, 4):
+            axis.plot(edges, universal.wigner_surmise(edges, dyson_index=beta))
+        _set_tick_aligned_ylim(axis, nonnegative=True)
+        self.draw(figure)
+        for line in axis.lines:
+            self.assertGreaterEqual(axis.get_ylim()[1], max(line.get_ydata()))
 
     def test_form_factor_overlay_retains_fixed_logarithmic_window(self) -> None:
-        spectral = build_simulation("spectral", max_degree=1)
         delays = build_simulation("delays", max_degree=1)
-        assert isinstance(spectral, SpectralStatisticsSimulation)
         assert isinstance(delays, TimeDelayStatisticsSimulation)
-        spectral.execute()
         delays.execute()
-        overlay = SpectralFormFactorsOverlay(simulation=spectral)
         with tempfile.TemporaryDirectory() as root:
+            overlay = saved_overlay(root, delays.compound.ensemble)
             for buffers in (
                 delays.results[1.0].raw_buffers,
                 delays.results[1.0].wgt_unfolded_buffers,
@@ -342,9 +435,9 @@ class PlotLimitTests(PlotTestCase):
                         )
 
     def test_form_factor_window_is_independent_of_extrema_and_errors(self) -> None:
-        simulation = build_simulation("spectral", max_degree=0)
-        assert isinstance(simulation, SpectralStatisticsSimulation)
-        dimension = simulation.ensemble.dimension
+        simulation = build_simulation("resonance", max_degree=0)
+        assert isinstance(simulation, ResonanceStatisticsSimulation)
+        dimension = simulation.compound.ensemble.dimension
         for unfolding, width in (("raw", None), ("weight", None), ("variate", 0.4)):
             data = FormFactorsData(
                 dimension=dimension,
@@ -396,19 +489,23 @@ class PlotLimitTests(PlotTestCase):
             for survival in (False, True):
                 with self.subTest(values=values, survival=survival):
                     figure, axis = plt.subplots()
-                    axes = CDOAxes()
-                    configure_scales(axis, dimension=8, y_log_base=8 if survival else 10)
+                    axis.set_yscale("log", base=8 if survival else 10)
                     values_array = np.asarray(values, dtype=float)
                     valid = np.isfinite(values_array) & (values_array > 0)
                     axis.plot(
                         np.arange(len(values)), np.where(valid, values_array, np.nan)
                     )
                     if survival:
-                        configure_survival_y_axis(axis, axes, dimension=8)
+                        axis.set_yticks(
+                            [8**-2, 8**-1, 1], labels=["$D^{-2}$", "$D^{-1}$", "$1$"]
+                        )
+                        axis.set_ylim(8**-2.2, 8**0.2)
+                        _pad_ylim(axis)
                     else:
-                        configure_ratio_y_axis(axis)
-                    axes.configure(cast(ConfigurableAxes, cast(object, axis)))
-                    _pad_ylim(axis)
+                        axis.yaxis.set_major_formatter(
+                            lambda tick, _: "$10^{0}$" if tick == 1 else f"{tick:.17g}"
+                        )
+                        _set_tick_aligned_ylim(axis)
                     figure.canvas.draw()
                     self.assert_balanced(axis)
                     lower, upper = axis.get_ylim()

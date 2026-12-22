@@ -152,11 +152,7 @@ def validate_membership(manifest: SimulationManifest, first: Sequence) -> None:
             if component == 3:
                 if canonical(row["frame_key"]) != canonical(sequence.key(index, 4)):
                     raise ValueError("Wrong Poisson frame key")
-                if (
-                    manifest.simulation_class.__name__ != "SpectralStatisticsSimulation"
-                    or row["frame_fingerprint"] is not None
-                ):
-                    _fingerprint(row["frame_fingerprint"])
+                _fingerprint(row["frame_fingerprint"])
             last = index
             total += 1
         if not last:

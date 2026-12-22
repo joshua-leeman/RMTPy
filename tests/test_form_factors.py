@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from rmtpy.simulations.form_factors import FormFactorsData
+from rmtpy.simulations.resonance_statistics._form_factors import FormFactorsData
 from tests.support import FloatVector
 
 type ComplexCurve = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
@@ -48,7 +48,7 @@ def accumulate(
 
 def accumulate_form_factors(realization_levels: RealRealizations) -> FormFactorsData:
     form_factors = FormFactorsData(
-        file_name="spectral_form_factors",
+        file_name="resonance_form_factors",
         dimension=2,
         num_times=4,
         time_chunk_size=2,

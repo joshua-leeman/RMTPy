@@ -91,6 +91,11 @@ class Plan:
     fields: tuple[str, ...] = ("energies",)
     coordinate: str = "raw"
 
+    initial: int | None = None
+    times: tuple[float, ...] = ()
+    evolution: str = "native"
+    tile: int = 128
+
     @property
     def generation(self) -> Generation:
         return self.sequence.generation
@@ -101,13 +106,17 @@ class Plan:
 
     @property
     def row_bytes(self) -> int:
-        return 8 * self.dimension
+        return 8 * (self.dimension + (self.dimension + 2) * len(self.times))
 
     @property
     def measurement_id(self) -> str:
         return digest(
             {
-                "method": "complete_levels-v1",
+                "method": "indexed-eigensystem-v3",
+                "initial": self.initial,
+                "physical_times": self.times,
+                "evolution": self.evolution,
+                "tile": self.tile,
                 "generation": asdict(self.generation),
                 "experiment": self.experiment,
                 "fields": self.fields,
@@ -134,12 +143,21 @@ class Observation:
     residual: float | None = None
     frame_digest: str | None = None
 
+    coefficient_fingerprint: str | None = None
+    frame_fingerprint: str | None = None
+    populations: np.ndarray | None = None
+    norm_error: np.ndarray | None = None
+    leakage: np.ndarray | None = None
+
     @property
     def valid(self) -> bool:
         return self.reason == "ok"
 
     def __post_init__(self):
-        object.__setattr__(self, "energies", readonly(self.energies))
+        for name in ("energies", "populations", "norm_error", "leakage"):
+            values = getattr(self, name)
+            if values is not None:
+                object.__setattr__(self, name, readonly(values))
 
 
 @dataclass(frozen=True)
@@ -196,6 +214,12 @@ class StagedSample:
         return readonly(np.stack([row.energies for row in self.rows]))
 
     @property
+    def populations(self) -> np.ndarray:
+        if self.plan.experiment != "states":
+            raise ValueError("A spectrum does not contain a state evolution")
+        return readonly(np.stack([row.populations for row in self.rows]))
+
+    @property
     def valid(self) -> np.ndarray:
         return readonly(np.array([row.valid for row in self.rows]))
 
@@ -207,14 +231,13 @@ class Run(StagedSample):
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
-class PowerResult:
+class Result:
     parent_id: str
     membership: Membership
     generation: Generation
     retained: int
     times: np.ndarray
-    ordinary: np.ndarray
-    connected: np.ndarray
+    details: dict = field(default_factory=dict)
     id: str | None = None
     reference_ids: tuple[str, ...] = ()
     coordinate: str = "raw"
@@ -229,11 +252,14 @@ class PowerResult:
 
     @property
     def failed(self) -> int:
-        return self.attempted - self.retained
+        return self.attempted - self.retained - self.excluded
+
+    @property
+    def excluded(self):
+        return int(self.details.get("excluded_count", 0))
 
     def __post_init__(self):
-        for name in self.arrays:
-            object.__setattr__(self, name, readonly(getattr(self, name)))
+        object.__setattr__(self, "times", readonly(self.times))
         if self.calculation_digest is None:
             object.__setattr__(self, "calculation_digest", self._digest())
 
@@ -245,20 +271,64 @@ class PowerResult:
                 "membership": self.membership,
                 "retained": self.retained,
                 "method": self.method,
+                "kind": self.kind,
+                "coordinate": self.coordinate,
+                "unit": self.unit,
+                "time_unit": self.time_unit,
+                "reference_ids": self.reference_ids,
+                "details": self.details,
                 "environment": self.computed_with,
                 "arrays": {
-                    name: sha256(getattr(self, name)).hexdigest() for name in self.arrays
+                    name: (a.dtype.str, a.shape, sha256(a).hexdigest())
+                    for name, a in self.payload.items()
                 },
             }
         )
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
+class StateResult(Result):
+    kind: str
+    method: str
+    values: dict[str, np.ndarray]
+    uncertainty = "delete_draw"
+
+    def __post_init__(self):
+        object.__setattr__(
+            self, "values", {k: readonly(v) for k, v in self.values.items()}
+        )
+        super().__post_init__()
+
+    @property
+    def payload(self):
+        return {"times": self.times, **self.values}
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class PowerResult(Result):
+    ordinary: np.ndarray
+    connected: np.ndarray
+    extra: dict[str, np.ndarray] = field(default_factory=dict)
+
+    def __post_init__(self):
+        for name in self.arrays:
+            if name != "times":
+                object.__setattr__(self, name, readonly(getattr(self, name)))
+        object.__setattr__(self, "extra", {k: readonly(v) for k, v in self.extra.items()})
+        super().__post_init__()
+
+    @property
+    def payload(self):
+        return {name: getattr(self, name) for name in self.arrays} | self.extra
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
 class Estimate(PowerResult):
+    kind = "estimate"
     ordinary_se: np.ndarray
     connected_se: np.ndarray
     plugin: np.ndarray
-    method = "power-v1"
+    method = "power-v3"
     uncertainty = "delete_draw"
     arrays = ("times", "ordinary", "connected", "ordinary_se", "connected_se", "plugin")
 
@@ -267,64 +337,92 @@ class Estimate(PowerResult):
             "ordinary": (1, "need_1_draw"),
             "connected": (2, "need_2_draws"),
         }[quantity]
-        return "ok" if self.retained >= minimum else reason
+        if self.retained < minimum:
+            return reason
+        return "ok" if np.isfinite(getattr(self, quantity)).any() else "zero_denominator"
 
     def se_status(self, quantity: str) -> str:
         minimum = {"ordinary": 2, "connected": 3}[quantity]
-        return "ok" if self.retained >= minimum else f"need_{minimum}_draws"
+        if self.retained < minimum:
+            return f"need_{minimum}_draws"
+        return (
+            "ok"
+            if np.isfinite(getattr(self, quantity + "_se")).any()
+            else "unsupported_deletion"
+        )
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
 class Prediction(PowerResult):
-    method = "paired_uniform-v1"
+    kind = "prediction"
+
+    @property
+    def method(self):
+        return self.details.get("model", "paired_uniform-v3")
+
     uncertainty = None
     arrays = ("times", "ordinary", "connected")
 
     def status(self, quantity: str) -> str:
-        return "ok"
+        return "ok" if np.isfinite(getattr(self, quantity)).any() else "unsupported"
 
     def se_status(self, quantity: str) -> str:
         return "not_applicable"
 
 
-def validate_result(result: PowerResult) -> None:
-    if not isinstance(result, Estimate | Prediction):
-        raise TypeError("Expected a power estimate or prediction")
-    if not re.fullmatch("[0-9a-f]{64}", result.parent_id) or (
-        result.id is not None and not re.fullmatch("[0-9a-f]{64}", result.id)
-    ):
+def validate_result(result: Result) -> None:
+    if not isinstance(result, Estimate | Prediction | StateResult):
+        raise TypeError("Expected an estimate or prediction")
+    ids = (result.parent_id, *result.reference_ids)
+    if result.id is not None:
+        ids += (result.id,)
+    if not all(re.fullmatch("[0-9a-f]{64}", item) for item in ids):
         raise ValueError("Invalid record identifier")
     if result._digest() != result.calculation_digest:
         raise ValueError("Result differs from the bound calculation")
     if (
-        result.coordinate != "raw"
+        result.kind not in ("estimate", "prediction")
+        or result.coordinate not in ("raw", "ensemble", "fit")
         or result.unit != "1"
-        or result.time_unit != "1/E"
-        or result.reference_ids != ()
+        or result.time_unit != ("1/E" if result.coordinate == "raw" else "1/state")
         or not 0 <= result.retained <= result.attempted
+        or not 0 <= result.excluded <= result.attempted - result.retained
     ):
-        raise ValueError("Incompatible units, reference or membership")
-    if isinstance(result, Prediction) and result.generation.frame != "GSE":
-        raise ValueError("Expected paired uniform levels")
+        raise ValueError("Incompatible units or membership")
     if (
         result.times.ndim != 1
         or not result.times.size
         or not np.isfinite(result.times).all()
     ):
         raise ValueError("Expected a finite time grid")
-    for name in result.arrays:
-        values = getattr(result, name)
-        if values.dtype != np.float64 or values.shape != result.times.shape:
+    shapes = {result.times.shape}
+    if isinstance(result, StateResult):
+        shapes.add((result.generation.dimension, result.times.size))
+        if "times" in result.values or result.coordinate != "raw" or not result.values:
+            raise ValueError("Expected physical population series")
+    elif set(result.extra).intersection(result.arrays) or result.reference_ids:
+        raise ValueError("Incompatible spectrum supplement")
+    for name, values in result.payload.items():
+        if (
+            not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]*", name)
+            or values.dtype != np.float64
+            or values.shape not in shapes
+        ):
             raise ValueError(f"Invalid {name} representation")
         if name == "times":
             continue
-        if name.endswith("_se"):
-            supported = result.se_status(name[:-3]) == "ok"
-        elif name == "plugin":
-            supported = result.retained > 0
-        else:
-            supported = result.status(name) == "ok"
-        if supported and (not np.isfinite(values).all() or (values < 0).any()):
-            raise ValueError(f"Invalid {name} values")
-        if not supported and not np.isnan(values).all():
-            raise ValueError(f"Unsupported {name} must be withheld")
+        if name.endswith(("_se", "_spread")) and (values < 0).any():
+            raise ValueError(f"Negative uncertainty in {name}")
+        if isinstance(result, PowerResult):
+            if np.isinf(values).any() or (values < 0).any():
+                raise ValueError(f"Invalid {name} values")
+            if isinstance(result, Estimate) and name in result.arrays:
+                minimum = {
+                    "ordinary": 1,
+                    "connected": 2,
+                    "ordinary_se": 2,
+                    "connected_se": 3,
+                    "plugin": 1,
+                }[name]
+                if result.retained < minimum and not np.isnan(values).all():
+                    raise ValueError(f"Unsupported {name} must be withheld")

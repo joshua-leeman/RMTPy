@@ -12,32 +12,24 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import FixedLocator
 
+from rmtpy import api
 from rmtpy._plotting import _pad_ylim, _set_tick_aligned_ylim
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, Poisson
 from rmtpy.grids import compute_bin_centers
 from rmtpy.simulations import (
-    CDOEstimateSimulation,
     ResonanceStatisticsSimulation,
-    SpectralStatisticsSimulation,
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.base_plot import Plot
-from rmtpy.simulations.cdo_estimate import CDOEstimateData
-from rmtpy.simulations.cdo_estimate.cdo_estimate_plot_axes import (
-    CDOAxes,
-    configure_linear_y_axis,
-)
-from rmtpy.simulations.cdo_estimate.survival_probability import SurvivalProbabilityPlot
 from rmtpy.simulations.elastic_enhancement_factor import ElasticEnhancementFactorPlot
-from rmtpy.simulations.plot_axes import ConfigurableAxes
+from rmtpy.simulations.resonance_statistics.resonance_coefficients_histogram import (
+    ResonanceCoefficientsHistogramPlot,
+)
 from rmtpy.simulations.resonance_statistics.width_histogram import (
     WidthHistogramPlot,
 )
 from rmtpy.simulations.scattering_correlations.scattering_correlations import (
     ScatteringCorrelationsPlot,
-)
-from rmtpy.simulations.spectral_statistics.spectral_coefficients_histogram import (
-    SpectralCoefficientsHistogramPlot,
 )
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
@@ -46,7 +38,6 @@ from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
 from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
     TransmissionCoefficientsPlot,
 )
-from tests.cdo_support import reference_for
 from tests.scattering_support import build_scattering_simulation
 from tests.support import PlotTestCase, build_simulation
 from tests.test_elastic_enhancement_factor import build as build_enhancement_simulation
@@ -135,19 +126,11 @@ class PlottingEditTests(PlotTestCase):
 
     def test_ordinary_cdo_uncertainty_does_not_introduce_negative_major_ticks(self):
         figure, axis = plt.subplots()
-        axes = CDOAxes()
+
         axis.plot([0, 1], [0.1, 0.5])
         band = axis.fill_between([0, 1], [-0.4, -0.1], [0.6, 1.1])
         vertices = np.asarray(band.get_paths()[0].vertices, dtype=float).copy()
-        configure_linear_y_axis(
-            axis,
-            axes,
-            dimension=8,
-            quantity="hilbert_schmidt_divergence",
-            scaled_excess=False,
-        )
-        axes.configure(cast(ConfigurableAxes, cast(object, axis)))
-        _pad_ylim(axis, nonnegative=True)
+        _set_tick_aligned_ylim(axis, nonnegative=True)
         self.assertEqual(axis.get_yticks()[0], 0)
         self.assertEqual(axis.get_ylim()[0], 0)
         self.assertGreater(axis.get_ylim()[1], axis.get_yticks()[-1])
@@ -169,12 +152,12 @@ class PlottingEditTests(PlotTestCase):
         self.assertLess(plot.ax.get_ylim()[0], 0)
 
     def test_coefficient_pdf_with_negative_abscissae_starts_at_zero(self):
-        simulation = build_simulation("spectral", max_degree=1)
-        assert isinstance(simulation, SpectralStatisticsSimulation)
+        simulation = build_simulation("resonance", max_degree=1)
+        assert isinstance(simulation, ResonanceStatisticsSimulation)
         data = simulation.coefficient_buffers[0]
         data.add_histogram_contribution(np.array([-0.4, -0.1, 0.2]))
         data.compute_statistics()
-        plot = SpectralCoefficientsHistogramPlot(data=data, context=simulation.manifest)
+        plot = ResonanceCoefficientsHistogramPlot(data=data, context=simulation.manifest)
         with (
             tempfile.TemporaryDirectory() as root,
             patch.object(Figure, "savefig", new=save_stub),
@@ -298,68 +281,72 @@ class PlottingEditTests(PlotTestCase):
             SYK(seed=123, num_majoranas=16, q=4),
             SYK(seed=123, num_majoranas=8, q=2),
         ):
-            context = CDOEstimateSimulation(
-                ensemble=ensemble, realizs=3, spectral_reference=reference_for(ensemble)
-            ).manifest
-            for unfolding in ("raw", "weight", "variate"):
-                data = CDOEstimateData(
-                    dimension=ensemble.dimension,
-                    num_times=3,
-                    unfolding=unfolding,
-                    polynomial_degree=1 if unfolding == "variate" else None,
-                    file_name=f"cdo_estimate_{unfolding}",
+            with tempfile.TemporaryDirectory() as root:
+                plan = api.plan(
+                    ensemble,
+                    "states",
+                    sequence=ensemble.sequence,
+                    measurements=dict(
+                        fields=("energies", "populations"),
+                        coordinate="raw",
+                        times=[0, 0.1, 1],
+                        initial=0,
+                    ),
                 )
-                data.populations[:] = 1 / ensemble.dimension
-                data.survival_probability_standard_error[:] = 0.01
-                for uncertainty in (False, True):
-                    plot = SurvivalProbabilityPlot(
-                        data=data, context=context, show_uncertainty=uncertainty
+                run = api.save(
+                    api.sample(plan, indices=range(1, 4), workers=1), store=root
+                )
+                estimate = api.estimate(
+                    run, statistic={"kind": "populations"}, uncertainty="delete_draw"
+                )
+                ax = Figure().subplots()
+                artists = api.plot(estimate, predictions=[], axes=ax)
+                np.testing.assert_array_equal(
+                    artists[0].lines[0].get_ydata(), estimate.values["survival"]
+                )
+                from rmtpy.theory.states import populations
+
+                d = ensemble.dimension
+                if ensemble.initialism in ("GOE", "GUE", "GSE"):
+                    g = ensemble.eigval_degeneracy
+                    plateau = populations(
+                        [g / d],
+                        dimension=d,
+                        initial_index=0,
+                        frame=ensemble.initialism,
+                        partner=d // 2 if g == 2 else None,
                     )
-                    with patch.object(Plot, "finish_plot"):
-                        plot.plot("unused")
-                    beta, dimension = ensemble.dyson_index, ensemble.dimension
-                    self.assertEqual(len(plot.ax.lines), 2 if beta in (1, 2) else 1)
-                    if beta in (1, 2):
-                        expected = (
-                            3 / (dimension + 2) if beta == 1 else 2 / (dimension + 1)
-                        )
-                        np.testing.assert_allclose(
-                            np.asarray(plot.ax.lines[-1].get_ydata(), dtype=float),
-                            expected,
-                        )
-                        self.assertEqual(plot.ax.lines[-1].get_linestyle(), "--")
-                    self.assertEqual(
-                        plot.file_name, f"mean_survival_probability_{unfolding}_plot"
+                    expected = (
+                        3 / (d + 2) if ensemble.dyson_index == 1 else (1 + g) / (d + 1)
                     )
-                    self.assertNotIn(r"\pm", "".join(plot._rendered_legend.labels))
-                    plt.close(plot.fig)
+                    self.assertAlmostEqual(plateau[0, 0], expected)
+                self.assertEqual(len(ax.lines), 1)
 
     def test_default_density_padding_is_stable_and_explicit_limits_are_exact(self):
-        from rmtpy.simulations.spectral_statistics.spectral_histogram import (
-            SpectralHistogramPlot,
+        source = GOE(num_majoranas=8, seed=123)
+        plan = api.plan(
+            source,
+            "spectra",
+            sequence=source.sequence,
+            measurements=dict(fields=("energies",), coordinate="raw"),
         )
-
-        simulation = build_simulation("spectral", max_degree=0)
-        assert isinstance(simulation, SpectralStatisticsSimulation)
-        for limits in (None, (0.25, 1.75), (-0.2, 1.75)):
-            plot = SpectralHistogramPlot(
-                data=simulation.raw_buffers.levels, context=simulation.manifest
-            )
-            if limits is not None:
-                plot.ylim = limits
-            with (
-                tempfile.TemporaryDirectory() as root,
-                patch.object(Figure, "savefig", new=save_stub),
-            ):
-                plot.plot(Path(root) / "first")
-                first = plot.ax.get_ylim()
-                plot.plot(Path(root) / "second")
-            np.testing.assert_array_equal(plot.ax.get_ylim(), first)
-            scale = np.pi * simulation.ensemble.spectral_radius
-            np.testing.assert_allclose(
-                np.array(first) * scale, limits if limits is not None else (0.0, 3.25)
-            )
-            self.assertEqual(plot.monte_carlo_label("custom samples"), "custom samples")
+        with tempfile.TemporaryDirectory() as root:
+            run = api.save(api.sample(plan, indices=range(1, 20), workers=1), store=root)
+            hist = api.histogram(run, edges=np.linspace(-8.0, 8.0, 6))
+            scale = np.pi * source.spectral_radius
+            for limits in (None, (0.25, 1.75), (-0.2, 1.75)):
+                ax = Figure().subplots()
+                if limits:
+                    ax.set_ylim(*(np.asarray(limits) / scale))
+                hist.plot(ax)
+                first = ax.get_ylim()
+                hist.plot(ax)
+                np.testing.assert_array_equal(ax.get_ylim(), first)
+                if limits:
+                    np.testing.assert_allclose(np.array(first) * scale, limits)
+                else:
+                    self.assertEqual(first[0], 0)
+                    self.assertGreaterEqual(first[1] * scale, 3.25 - 1e-12)
 
     def test_standalone_padding_is_idempotent_after_render_and_inversion(self):
         for logarithmic in (False, True):

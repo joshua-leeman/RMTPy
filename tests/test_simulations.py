@@ -7,7 +7,6 @@ import attrs
 import numpy as np
 
 from rmtpy.simulations import (
-    SpectralStatisticsSimulation,
     TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.enums import ExecutionState
@@ -36,6 +35,34 @@ class SimulationWorkflowTests(unittest.TestCase):
         )
 
     def test_every_family_runs_with_real_goe_and_syk_sources(self) -> None:
+        from rmtpy import api
+        from rmtpy.ensembles import GOE, SYK
+
+        for source in (
+            GOE(num_majoranas=8, seed=123),
+            SYK(num_majoranas=8, q=4, seed=123),
+        ):
+            draws = []
+            for experiment, measurements in (
+                ("spectra", dict(fields=("energies",))),
+                (
+                    "states",
+                    dict(fields=("energies", "populations"), initial=1, times=(0.0, 1.0)),
+                ),
+            ):
+                spec = api.plan(
+                    source,
+                    experiment,
+                    sequence=source.sequence,
+                    measurements=dict(coordinate="raw", **measurements),
+                )
+                sample = api.sample(spec, indices=[1, 2, 3], workers=1)
+                self.assertEqual(spec.sequence, source.sequence)
+                self.assertEqual([row.index for row in sample.rows], [1, 2, 3])
+                self.assertTrue(sample.valid.all())
+                draws.append([row.fingerprint for row in sample.rows])
+            self.assertEqual(draws[0], draws[1])
+            self.assertEqual(len(set(draws[0])), 3)
         for family in FAMILIES:
             for source in ("GOE", "SYK"):
                 with self.subTest(family=family, source=source):
@@ -59,7 +86,6 @@ class SimulationWorkflowTests(unittest.TestCase):
                     if isinstance(
                         simulation,
                         (
-                            SpectralStatisticsSimulation,
                             ResonanceStatisticsSimulation,
                             TimeDelayStatisticsSimulation,
                         ),
@@ -111,13 +137,11 @@ class SimulationWorkflowTests(unittest.TestCase):
                         _ = action()
 
     def test_degree_zero_and_window_fractions_control_buffers(self) -> None:
-        from rmtpy.simulations.form_factors import FormFactorsData
+        from rmtpy.simulations.resonance_statistics._form_factors import FormFactorsData
 
-        for family in ("spectral", "resonance"):
+        for family in ("resonance",):
             simulation = build_simulation(family, max_degree=0)
-            assert isinstance(
-                simulation, (SpectralStatisticsSimulation, ResonanceStatisticsSimulation)
-            )
+            assert isinstance(simulation, (ResonanceStatisticsSimulation))
             simulation.execute()
             self.assertEqual(simulation.var_unfolded_buffers, ())
             self.assertEqual(simulation.coefficient_buffers, ())

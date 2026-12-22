@@ -23,7 +23,7 @@ from numpy.polynomial.legendre import leggauss
 from scipy.integrate import quad
 
 from ._scattering_quadrature import goe_density, gue_density
-from .universal import connected_bulk_sff
+from .theory.spectra import unit_plateau
 
 type RealSeries = np.ndarray[tuple[int], np.dtype[np.floating]]
 type ComplexSeries = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
@@ -1174,11 +1174,7 @@ class EricsonCorrelation:
                 else:
                     form_factor = math.atanh(x) / x - 1
             else:
-                form_factor = float(
-                    connected_bulk_sff(
-                        np.array([2 * np.pi * t]), dyson_index=1, dimension=1
-                    )[0]
-                )
+                form_factor = float(unit_plateau(t, dyson_index=1))
                 if rate < 1:
                     form_factor = 1 - form_factor
             return form_factor * math.exp(-rate * t)

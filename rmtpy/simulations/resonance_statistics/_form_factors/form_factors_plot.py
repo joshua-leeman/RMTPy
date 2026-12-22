@@ -1,17 +1,13 @@
 import dataclasses
 import math
-from collections.abc import Callable
 from pathlib import Path
-from typing import ClassVar, cast, override
+from typing import ClassVar, override
 
-import numpy as np
-from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 
-from ...naming import format_number
-from ..base_data import Data
-from ..base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
-from ..plot_axes import (
+from ....naming import format_number
+from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
+from ...plot_axes import (
     ConfigurableAxes,
     LogDimensionTimeAxes,
     LogDimensionUnfoldedTimeAxes,
@@ -19,8 +15,8 @@ from ..plot_axes import (
     configure_form_factor_axes,
     configure_form_factor_minor_ticks,
 )
-from ..plot_legend import PlotLegend
-from ..time_scales import LOG_D_TIME_SUPPORT, LOG_D_UNFOLDED_TIME_SUPPORT
+from ...plot_legend import PlotLegend
+from ...time_scales import LOG_D_TIME_SUPPORT, LOG_D_UNFOLDED_TIME_SUPPORT
 from .form_factors_data import FormFactorsData
 
 FORM_FACTOR_COLOR: str = "#0072B2"
@@ -89,13 +85,6 @@ class FormFactorsPlot(Plot[FormFactorsData]):
     single_sff_color: str = SINGLE_REALIZATION_FORM_FACTOR_COLOR
     single_sff_legend: str = "single realization"
 
-    universal_sff_zorder: int = 2
-    universal_sff_width: float = ENSEMBLE_AVERAGED_CURVE_WIDTH
-    universal_sff_alpha: float = 1.0
-    universal_sff_color: str = "Black"
-    universal_sff_style: str = "dotted"
-    universal_sff_legend: str = "universal"
-
     @property
     @override
     def unfolding_label(self) -> str:
@@ -123,16 +112,6 @@ class FormFactorsPlot(Plot[FormFactorsData]):
         if self._derived_attributes_are_set:
             return
 
-        if (
-            self.data.unfolding != "raw"
-            and self.ensemble.universality_class is not None
-            and self.universal_sff_legend == "universal"
-        ):
-            self.universal_sff_legend = (
-                rf"$K^{{\text{{\tiny {self.ensemble.universality_class}}}}}"
-                + r"_{\mathrm{conn}}(\tau)$"
-            )
-
         sff_handle = Line2D(
             [0],
             [0],
@@ -150,17 +129,6 @@ class FormFactorsPlot(Plot[FormFactorsData]):
         handles = [sff_handle, csff_handle]
         labels = [self.sff_legend, self.csff_legend]
 
-        if self.data.unfolding != "raw":
-            universal_handle = Line2D(
-                [0],
-                [0],
-                color=self.universal_sff_color,
-                alpha=self.universal_sff_alpha,
-                linewidth=self.universal_sff_width,
-            )
-            handles.append(universal_handle)
-            labels.append(self.universal_sff_legend)
-
         single_handle = Line2D(
             [0],
             [0],
@@ -170,10 +138,6 @@ class FormFactorsPlot(Plot[FormFactorsData]):
         )
         handles.append(single_handle)
         labels.append(self.single_sff_legend)
-
-        if self.data.unfolding != "raw":
-            set_linestyle = cast(Callable[..., object], handles[2].set_linestyle)
-            _ = set_linestyle(self.universal_sff_style)
 
         self.legend: PlotLegend = PlotLegend(
             handles=tuple(handles),
@@ -191,91 +155,61 @@ class FormFactorsPlot(Plot[FormFactorsData]):
 
         self._derived_attributes_are_set: bool = True
 
-    def draw_curves(
-        self,
-        plot: Plot[Data],
-        /,
-        *,
-        axis: Axes | None = None,
-        legend_offset: int = 0,
-        include_single: bool = True,
-    ) -> None:
-        target_axis = plot.ax if axis is None else axis
-        plot.draw_curve(
+    def draw_curves(self) -> None:
+        self.draw_curve(
             self.data.times,
             self.data.form_factor,
-            axis=target_axis,
+            axis=self.ax,
             color=self.sff_color,
             alpha=self.sff_alpha,
             width=self.sff_width,
             zorder=self.sff_zorder,
             label=self.sff_legend,
         )
-        plot.draw_uncertainty_band(
+        self.draw_uncertainty_band(
             self.data.times,
             self.data.form_factor,
             self.data.form_factor_standard_error,
-            axis=target_axis,
+            axis=self.ax,
             color=self.sff_color,
             zorder=self.sff_zorder,
-            legend_index=legend_offset,
-            legend_line=target_axis.lines[-1],
-            legend_label=plot.legend.labels[legend_offset],
+            legend_index=0,
+            legend_line=self.ax.lines[-1],
+            legend_label=self.legend.labels[0],
         )
 
-        plot.draw_curve(
+        self.draw_curve(
             self.data.times,
             self.data.connected_form_factor,
-            axis=target_axis,
+            axis=self.ax,
             color=self.csff_color,
             alpha=self.csff_alpha,
             width=self.csff_width,
             zorder=self.csff_zorder,
             label=self.csff_legend,
         )
-        plot.draw_uncertainty_band(
+        self.draw_uncertainty_band(
             self.data.times,
             self.data.connected_form_factor,
             self.data.connected_form_factor_standard_error,
-            axis=target_axis,
+            axis=self.ax,
             color=self.csff_color,
             zorder=self.csff_zorder,
-            legend_index=legend_offset + 1,
-            legend_line=target_axis.lines[-1],
-            legend_label=plot.legend.labels[legend_offset + 1],
+            legend_index=1,
+            legend_line=self.ax.lines[-1],
+            legend_label=self.legend.labels[1],
         )
 
-        if self.data.unfolding != "raw":
-            universal_sff = cast(
-                np.ndarray[tuple[int], np.dtype[np.floating]],
-                self.ensemble.universal_connected_bulk_sff(
-                    self.data.times,
-                    gaussian_window_width=self.data.gaussian_window_width,
-                ),
-            )
-            plot.draw_curve(
-                self.data.times,
-                universal_sff,
-                axis=target_axis,
-                color=self.universal_sff_color,
-                alpha=self.universal_sff_alpha,
-                width=self.universal_sff_width,
-                zorder=self.universal_sff_zorder,
-                label=self.universal_sff_legend,
-                style=self.universal_sff_style,
-            )
-
-        if include_single:
-            plot.draw_curve(
-                self.data.times,
-                self.data.single_realiz_form_factor,
-                axis=target_axis,
-                color=self.single_sff_color,
-                alpha=self.single_sff_alpha,
-                width=self.single_sff_width,
-                zorder=self.single_sff_zorder,
-                label=self.single_sff_legend,
-            )
+        self.draw_curve(
+            self.data.times,
+            self.data.single_realiz_form_factor,
+            axis=self.ax,
+            color=self.single_sff_color,
+            alpha=self.single_sff_alpha,
+            width=self.single_sff_width,
+            zorder=self.single_sff_zorder,
+            label=self.single_sff_legend,
+        )
 
     @override
     def plot(self, path: str | Path) -> None:
@@ -289,7 +223,7 @@ class FormFactorsPlot(Plot[FormFactorsData]):
             x_tick_count=len(self.axes.xticks),
             y_tick_count=len(self.axes.yticks),
         )
-        self.draw_curves(cast(Plot[Data], self))
+        self.draw_curves()
 
         self.finish_plot(path)
 

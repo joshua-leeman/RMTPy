@@ -13,19 +13,18 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
 import rmtpy.simulations as simulations
+from rmtpy import api
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.coupling_sweep import CouplingSweepSimulation
 from rmtpy.simulations.coupling_sweep_plot import CouplingPlot
-from rmtpy.simulations.form_factors import FormFactorsData
+from rmtpy.simulations.resonance_statistics._form_factors import (
+    FormFactorsData,
+    FormFactorsPlot,
+)
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
     ResonanceHistogramPlot,
 )
-from rmtpy.simulations.spectral_statistics import SpectralStatisticsSimulation
-from rmtpy.simulations.spectral_statistics.spectral_form_factors import (
-    SpectralFormFactorsPlot,
-)
-from rmtpy.simulations.spectral_statistics.spectral_histogram import SpectralHistogramPlot
 from rmtpy.simulations.time_delay_statistics import TimeDelayStatisticsSimulation
 from rmtpy.simulations.time_delay_statistics.spectral_form_factors_overlay import (
     SpectralFormFactorsOverlay,
@@ -51,14 +50,13 @@ from tests.support import (
     no_sampling,
     simulation_ensemble,
 )
+from tests.test_time_delay_weisskopf import saved_overlay
 
 PLOTTERS: dict[SimulationFamily, Callable[..., None]] = {
-    "spectral": simulations.plot_spectral_statistics_simulation,
     "resonance": simulations.plot_resonance_statistics_simulation,
     "widths": simulations.plot_partial_widths_statistics_simulation,
     "delays": simulations.plot_time_delay_statistics_simulation,
     "transmission": simulations.plot_transmission_coefficients_simulation,
-    "cdo": simulations.plot_cdo_estimate_simulation,
     "correlations": simulations.plot_scattering_correlations_simulation,
 }
 
@@ -86,11 +84,11 @@ class PlotTests(PlotTestCase):
     def test_rendered_legend_uses_instance_styles_and_finalized_density_label(
         self,
     ) -> None:
-        simulation = build_simulation("spectral", max_degree=0)
-        assert isinstance(simulation, SpectralStatisticsSimulation)
+        simulation = build_simulation("resonance", max_degree=0)
+        assert isinstance(simulation, simulations.ResonanceStatisticsSimulation)
         simulation.execute()
-        plot = SpectralHistogramPlot(
-            data=simulation.raw_buffers.levels,
+        plot = ResonanceHistogramPlot(
+            data=simulation.raw_buffers.resonance_centers,
             context=simulation.manifest,
             histogram_color="Magenta",
             pdf_color="ForestGreen",
@@ -119,6 +117,43 @@ class PlotTests(PlotTestCase):
             cast(Patch, plot.legend.handles[0]).get_facecolor(),
             (1.0, 0.0, 1.0, plot.histogram_alpha),
         )
+
+    def test_closed_density_artists_use_explicit_styles_and_current_profiles(self):
+        simulation = build_simulation("delays", max_degree=0)
+        ensemble = simulation.compound.ensemble
+        plan = api.plan(
+            ensemble,
+            "spectra",
+            sequence=ensemble.sequence,
+            measurements=dict(fields=("energies",), coordinate="raw"),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            run = api.save(api.sample(plan, indices=[1, 2, 3], workers=1), store=root)
+            grid = np.linspace(*ensemble.spectral_density.support, 81)
+            histogram = api.histogram(run, quantity="levels", edges=grid)
+            summary = api.coefficient_statistics(run, degree=0, grid=grid)
+        with no_sampling():
+            figure, axis = plt.subplots()
+            stairs = histogram.plot(axis)
+            reference, profile = summary.plot(axis)
+            stairs.set_fill(True)
+            stairs.set_facecolor("Magenta")
+            stairs.set_alpha(0.5)
+            reference.set_color("ForestGreen")
+            reference.set_linewidth(2.5)
+            legend = axis.legend()
+            self.assertEqual(
+                [entry.get_text() for entry in legend.get_texts()],
+                [stairs.get_label(), reference.get_label(), profile.get_label()],
+            )
+            self.assertEqual(stairs.get_facecolor(), (1.0, 0.0, 1.0, 0.5))
+            self.assertEqual(reference.get_color(), "ForestGreen")
+            self.assertEqual(reference.get_linewidth(), 2.5)
+            np.testing.assert_array_equal(stairs.get_data().values, histogram.density)
+            np.testing.assert_array_equal(
+                reference.get_ydata(), ensemble.spectral_density.weight_pdf(grid)
+            )
+            plt.close(figure)
 
     def test_public_plot_dispatchers_draw_saved_scientific_curves(self) -> None:
         for family in FAMILIES:
@@ -210,27 +245,56 @@ class PlotTests(PlotTestCase):
         for family in ("spectral", "resonance"):
             for max_degree in (0, 2):
                 with self.subTest(family=family, degree=max_degree):
-                    simulation = build_simulation(family, max_degree=max_degree)
+                    simulation = build_simulation("resonance", max_degree=max_degree)
+                    if family == "spectral":
+                        ensemble = simulation.compound.ensemble
+                        plan = api.plan(
+                            ensemble,
+                            "spectra",
+                            sequence=ensemble.sequence,
+                            measurements={"fields": ("energies",), "coordinate": "raw"},
+                        )
+                        with tempfile.TemporaryDirectory() as root:
+                            run = api.save(
+                                api.sample(plan, indices=[1, 2, 3], workers=1), store=root
+                            )
+                            density = ensemble.spectral_density
+                            grid = np.linspace(*density.support, 75)
+                            with no_sampling():
+                                summary = api.coefficient_statistics(
+                                    run, degree=max_degree, grid=grid
+                                )
+                                figure, axis = plt.subplots()
+                                summary.plot(axis)
+                            coefficients = np.mean(
+                                [
+                                    density.compute_variate_coeffs(row)
+                                    for row in run.energies
+                                ],
+                                axis=0,
+                            )
+                            np.testing.assert_allclose(
+                                summary.mean_profile,
+                                density.variate_pdf(grid, coeffs=coefficients)
+                                if max_degree
+                                else density.weight_pdf(grid),
+                            )
+                            np.testing.assert_allclose(
+                                axis.lines[-1].get_ydata(), summary.mean_profile
+                            )
+                            plt.close(figure)
+                        continue
                     simulation.execute()
-                    if isinstance(simulation, SpectralStatisticsSimulation):
-                        data = simulation.raw_buffers.levels
-                        plot = SpectralHistogramPlot(
-                            data=data,
-                            context=simulation.manifest,
-                            coefficient_histograms=simulation.coefficient_buffers,
-                        )
-                        density = simulation.ensemble.spectral_density
-                    else:
-                        assert isinstance(
-                            simulation, simulations.ResonanceStatisticsSimulation
-                        )
-                        data = simulation.raw_buffers.resonance_centers
-                        plot = ResonanceHistogramPlot(
-                            data=data,
-                            context=simulation.manifest,
-                            coefficient_histograms=simulation.coefficient_buffers,
-                        )
-                        density = simulation.compound.resonance_density
+                    assert isinstance(
+                        simulation, simulations.ResonanceStatisticsSimulation
+                    )
+                    data = simulation.raw_buffers.resonance_centers
+                    plot = ResonanceHistogramPlot(
+                        data=data,
+                        context=simulation.manifest,
+                        coefficient_histograms=simulation.coefficient_buffers,
+                    )
+                    density = simulation.compound.resonance_density
                     with no_sampling(), patch.object(Plot, "finish_plot"):
                         plot.plot(Path("unused"))
                     energies = np.asarray(plot.ax.lines[0].get_xdata(), dtype=float)
@@ -254,9 +318,9 @@ class PlotTests(PlotTestCase):
                     plt.close(plot.fig)
 
     def test_uncertainty_bands_preserve_logarithmic_gaps_and_toggle(self) -> None:
-        simulation = build_simulation("spectral")
-        assert isinstance(simulation, SpectralStatisticsSimulation)
-        plot = SpectralFormFactorsPlot(
+        simulation = build_simulation("resonance")
+        assert isinstance(simulation, simulations.ResonanceStatisticsSimulation)
+        plot = FormFactorsPlot(
             data=simulation.raw_buffers.form_factors, context=simulation.manifest
         )
         plot.build_figure()
@@ -285,35 +349,24 @@ class PlotTests(PlotTestCase):
             self.assertEqual(fill.call_count, 1)
 
     def test_spectral_overlay_matches_variants_and_draws_saved_curves(self) -> None:
-        spectral = build_simulation("spectral", seed=101, realizs=3)
         delays = build_simulation("delays", seed=202, realizs=2)
-        assert isinstance(spectral, SpectralStatisticsSimulation)
         assert isinstance(delays, TimeDelayStatisticsSimulation)
-        spectral.execute()
         delays.execute()
         with tempfile.TemporaryDirectory() as root:
-            saved = spectral.save(root)
-            with no_sampling():
-                overlay = SpectralFormFactorsOverlay.from_directory(
-                    directory=saved, ensemble=delays.compound.ensemble
-                )
+            overlay = saved_overlay(root, delays.compound.ensemble)
             for buffers, expected in zip(
                 (
                     delays.results[1.0].raw_buffers,
                     delays.results[1.0].wgt_unfolded_buffers,
                     *delays.results[1.0].var_unfolded_buffers,
                 ),
-                (
-                    spectral.raw_buffers,
-                    spectral.wgt_unfolded_buffers,
-                    *spectral.var_unfolded_buffers,
-                ),
+                overlay.estimates,
                 strict=True,
             ):
                 data = buffers.time_delays[0]
                 selected = overlay.validate(data)
                 np.testing.assert_array_equal(
-                    selected.form_factor, expected.form_factors.form_factor
+                    selected.ordinary, api.load(expected.id, store=root).ordinary
                 )
                 plot_type = (
                     TimeDelayHistogramPlot
@@ -332,29 +385,56 @@ class PlotTests(PlotTestCase):
                 )
                 np.testing.assert_allclose(
                     np.asarray(plot.form_factors_ax.lines[0].get_ydata(), dtype=float),
-                    selected.form_factor,
+                    selected.ordinary,
                 )
                 np.testing.assert_allclose(
                     np.asarray(plot.form_factors_ax.lines[1].get_ydata(), dtype=float),
-                    selected.connected_form_factor,
+                    selected.connected,
                 )
                 plt.close(plot.fig)
 
     def test_overlay_mismatches_fail_before_plot_output(self) -> None:
-        spectral = build_simulation("spectral")
         delays = build_simulation("delays")
-        assert isinstance(spectral, SpectralStatisticsSimulation)
         assert isinstance(delays, TimeDelayStatisticsSimulation)
-        spectral.execute()
         delays.execute()
         with tempfile.TemporaryDirectory() as root:
-            saved = spectral.save(Path(root) / "spectral")
+            overlay = saved_overlay(root, delays.compound.ensemble)
             mismatch = attrs.evolve(delays.compound.ensemble, interaction_strength=2.0)
             with no_sampling(), self.assertRaises(ValueError):
-                _ = SpectralFormFactorsOverlay.from_directory(
-                    directory=saved, ensemble=mismatch
+                SpectralFormFactorsOverlay.open(
+                    store=root,
+                    estimates=[item.id for item in overlay.estimates],
+                    ensemble=mismatch,
                 )
-            overlay = SpectralFormFactorsOverlay(simulation=spectral)
+            raw = overlay.estimates[0]
+            run = api.load(raw.parent_id, store=root)
+            for times, window in (
+                ([1e12, 1e13], None),
+                ([1.0, 2.0], dict(kind="hard", left=-100, right=100, closed=True)),
+            ):
+                estimate = api.estimate(
+                    run,
+                    statistic=dict(kind="power", times=times, window=window),
+                    uncertainty="delete_draw",
+                )
+                identifier = api.attach(run, estimate)
+                with self.assertRaises(ValueError):
+                    selected = SpectralFormFactorsOverlay.open(
+                        store=root,
+                        estimates=[identifier],
+                        ensemble=delays.compound.ensemble,
+                    )
+                    selected.validate(delays.results[1.0].raw_buffers.time_delays[0])
+            with self.assertRaises(ValueError):
+                SpectralFormFactorsOverlay.open(
+                    store=root,
+                    estimates=[raw.id, raw.id],
+                    ensemble=delays.compound.ensemble,
+                )
+            with self.assertRaises(ValueError):
+                SpectralFormFactorsOverlay.open(
+                    store=root, estimates=[raw.id], ensemble=delays.compound.ensemble
+                ).validate(delays.results[1.0].wgt_unfolded_buffers.time_delays[0])
             data = delays.results[1.0].raw_buffers.time_delays[0]
             changed = attrs.evolve(data, support=(data.support[0] - 0.1, data.support[1]))
             output = Path(root) / "plots"
@@ -371,7 +451,7 @@ class PlotTests(PlotTestCase):
             )
 
     def test_png_output_is_complete_and_never_overwritten(self) -> None:
-        simulation = build_simulation("spectral", max_degree=0)
+        simulation = build_simulation("resonance", max_degree=0)
         plot = OutputPlot(data=Data(file_name="example"), context=simulation.manifest)
         with tempfile.TemporaryDirectory() as root:
             plot.plot(root)
@@ -384,7 +464,7 @@ class PlotTests(PlotTestCase):
             self.assertEqual(destination.read_bytes(), image)
 
     def test_failed_output_removes_partial_files_and_closes_figure(self) -> None:
-        simulation = build_simulation("spectral", max_degree=0)
+        simulation = build_simulation("resonance", max_degree=0)
         plot = OutputPlot(data=Data(file_name="example"), context=simulation.manifest)
         plot.build_figure()
 

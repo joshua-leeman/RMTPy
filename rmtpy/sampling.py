@@ -91,7 +91,19 @@ def _checksum(receipt: Receipt) -> str:
                     row.reason,
                     row.scale,
                     row.residual,
-                    sha256(row.energies.tobytes()).hexdigest(),
+                    row.frame_fingerprint,
+                    row.coefficient_fingerprint,
+                    [
+                        (v.shape, v.dtype.str, sha256(v).hexdigest())
+                        if v is not None
+                        else None
+                        for v in (
+                            row.energies,
+                            row.populations,
+                            row.norm_error,
+                            row.leakage,
+                        )
+                    ],
                 )
                 for row in receipt.observations
             ],
@@ -100,13 +112,19 @@ def _checksum(receipt: Receipt) -> str:
 
 
 def _worker(plan: Plan, assignment: Assignment) -> Receipt:
-    from .families.spectra import measure
+    if plan.experiment == "states":
+        from .families.states import measure
+    else:
+        from .families.spectra import measure
+    frame = plan.experiment == "states" and plan.generation.law == "Poisson"
 
     start = perf_counter_ns()
     observations = []
     for index in assignment.indices:
         observations.append(
-            measure(draw(plan.sequence, index=index), plan=plan, workspace=None)
+            measure(
+                draw(plan.sequence, index=index, frame=frame), plan=plan, workspace=None
+            )
         )
     receipt = Receipt(
         worker=assignment.worker,
@@ -131,7 +149,15 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
         or row.scale < 0
     ):
         raise ValueError("Invalid input fingerprint or scale")
-    component = 3 if plan.generation.law == "Poisson" else 1
+    law = plan.generation.law
+    state = plan.experiment == "states"
+    component = {"Poisson": 3, "SYK": 2}.get(law, 1)
+    for value, needed in (
+        (row.frame_fingerprint, state and law == "Poisson"),
+        (row.coefficient_fingerprint, law == "SYK"),
+    ):
+        if (value is not None) != needed or (needed and len(bytes.fromhex(value)) != 32):
+            raise ValueError("Wrong frame or coefficient evidence")
     if row.key_digest != component_digest(plan.sequence.key(row.index, component)):
         raise ValueError("Observation does not belong to this draw key")
     if row.valid:
@@ -139,30 +165,88 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             raise ValueError("Levels must be finite and ordered")
     elif not np.isnan(energies).all():
         raise ValueError("Failed observations cannot contribute energies")
-    if plan.generation.law == "Poisson":
-        if (
-            not row.valid
-            or row.status is not None
-            or not np.array_equal(energies[::2], energies[1::2])
-        ):
-            raise ValueError("Expected exact Poisson doublets without a solve")
+    if law == "Poisson":
         if row.frame_digest != component_digest(plan.sequence.key(row.index, 4)):
             raise ValueError("Wrong frame key")
-        if row.fingerprint != level_fingerprint(energies) or np.any(
-            np.abs(energies) > plan.generation.radius
-        ):
-            raise ValueError("Wrong level fingerprint or support")
-    else:
+        if row.valid:
+            native = energies.astype(plan.generation.precision)
+            if (
+                not np.array_equal(native, energies)
+                or row.fingerprint != level_fingerprint(native)
+                or np.any(np.abs(native) > plan.generation.radius)
+                or (
+                    plan.generation.multiplicity == 2
+                    and not np.array_equal(energies[::2], energies[1::2])
+                )
+            ):
+                raise ValueError(
+                    "Wrong Poisson levels, fingerprint, support or multiplicity"
+                )
+    elif row.frame_digest is not None:
+        raise ValueError("Unexpected frame")
+    if law == "Poisson" and not state:
+        if not row.valid or row.status is not None:
+            raise ValueError("Direct levels must have no solver")
+    elif (
+        type(row.status) is not int
+        or not -(2**31) <= row.status < 2**31
+        or row.reason
+        not in {
+            "ok",
+            "solver_status",
+            "shape",
+            "precision",
+            "nonfinite",
+            "unsorted",
+            "evolution",
+            "nonfinite_phase",
+            "nonfinite_population",
+        }
+        or (row.status != 0) != (row.reason == "solver_status")
+    ):
+        raise ValueError("Inconsistent solver diagnostics")
+    if row.residual is not None and (not np.isfinite(row.residual) or row.residual < 0):
+        raise ValueError("Invalid residual")
+    t = len(plan.times)
+    for array, shape in (
+        (row.populations, (plan.dimension, t)),
+        (row.norm_error, (t,)),
+        (row.leakage, (t,)),
+    ):
+        if not state:
+            if array is not None:
+                raise ValueError("State payload on a spectrum")
+            continue
+        if array is None or array.shape != shape or array.dtype != np.float64:
+            raise ValueError("Missing state tile or wrong representation")
+        if not (np.isfinite(array).all() if row.valid else np.isnan(array).all()):
+            raise ValueError("Incomplete state evolution")
+    if state and row.valid:
+        from .families.states import _partner, _precision
+
+        p = row.populations
+        partner = _partner(plan)
+        raw = (np.asarray(plan.times) != 0) & (energies[0] != energies[-1])
+        precision = plan.generation.precision
+        epsilon = max(
+            np.finfo(precision).eps, np.finfo(_precision(precision, plan.evolution)).eps
+        )
         if (
-            row.frame_digest is not None
-            or type(row.status) is not int
-            or not -(2**31) <= row.status < 2**31
+            row.residual is None
+            or (p < 0).any()
+            or (row.leakage < 0).any()
+            or (abs(row.norm_error) > 64 * plan.dimension * epsilon).any()
+            or not np.array_equal((p.sum(axis=0) - 1)[raw], row.norm_error[raw])
+            or (p[plan.initial, ~raw] != 1).any()
+            or (p[: plan.initial, ~raw] != 0).any()
+            or (p[plan.initial + 1 :, ~raw] != 0).any()
+            or (partner is None and row.leakage.any())
+            or (
+                partner is not None
+                and not np.array_equal(p[partner, raw], row.leakage[raw])
+            )
         ):
-            raise ValueError("Expected a GUE solve status")
-        if row.reason not in {"ok", "solver_status", "nonfinite", "unsorted"} or (
-            row.status != 0
-        ) != (row.reason == "solver_status"):
-            raise ValueError("Inconsistent solver diagnostics")
+            raise ValueError("Invalid population or leakage diagnostics")
 
 
 def validate_sample(data: StagedSample) -> None:
@@ -226,12 +310,12 @@ def _collect(plan: Plan, assignments, receipts) -> StagedSample:
     return data
 
 
-def sample(plan: Plan, *, indices, workers: int) -> StagedSample:
+def sample(plan: Plan, *, indices, workers: int, store=None) -> StagedSample:
     validate_plan(plan)
     workers = unsigned(workers, bits=32, name="workers")
     if not isinstance(indices, Sized):
         indices = tuple(indices)
-    validate_capacity(plan, workers=workers, count=len(indices))
+    validate_capacity(plan, workers=workers, count=len(indices), store=store)
     tasks = _assignments(indices, workers)
     if workers == 1:
         return _collect(plan, tasks, [_worker(plan, tasks[0])])

@@ -1,7 +1,9 @@
 import math
+import shutil
 import sys
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import psutil
@@ -155,46 +157,93 @@ def validate_generation(generation: Generation) -> None:
         raise ValueError("Inconsistent generation specification")
 
 
-def validate_capacity(plan: Plan, *, workers: int, count: int) -> None:
-    dimension = plan.dimension
-    worker_bytes = 4 * plan.row_bytes
-    if plan.generation.law == "GUE":
-        matrix = 16 * dimension**2
-        lapack_workspace = 16 * (2 * dimension - 1) + 8 * (3 * dimension - 2)
-        worker_bytes += matrix + lapack_workspace
+def ensemble_for(generation: Generation):
+    from . import ensembles
+
+    validate_generation(generation)
+    if isinstance(generation, SYKGeneration):
+        return generation.model
+    frame = {"eigvec_ensemble_flag": generation.frame} if generation.frame else {}
+    return getattr(ensembles, generation.law)(
+        num_majoranas=generation.num_majoranas,
+        interaction_strength=generation.radius / generation.num_majoranas,
+        dtype=generation.precision,
+        **frame,
+    )
+
+
+def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
+    d, t = plan.dimension, len(plan.times)
+    active = min(count, workers)
+    matrix = 16 * d * d
+    work = (
+        0
+        if plan.generation.law == "Poisson" and not t
+        else matrix * (10 if t else 3) + 128 * d
+    )
+    if isinstance(plan.generation, SYKGeneration):
+        work += 32 * math.comb(plan.generation.num_majoranas, plan.generation.q)
+    tile = min(plan.tile, t)
+    receipts = count * (plan.row_bytes + 2048) + workers * (8192 + 8 * t)
+    inference = (
+        128 * (count * d + count + 80 * d) + 3 * 8 * (20 * d + 100) * t
+        if t
+        else 128 * 128 * (count + d) + 128 * count * d
+    )
     process_bytes = workers * psutil.Process().memory_info().rss if workers > 1 else 0
-    staged_bytes = 3 * count * plan.row_bytes
-    required = process_bytes + min(workers, count) * worker_bytes + staged_bytes
-    if required > psutil.virtual_memory().available:
-        raise MemoryError("Spectrum buffers exceed available local memory")
+    return dict(
+        workers=process_bytes + active * (work + 128 * d * tile + 4 * plan.row_bytes),
+        receipts=receipts,
+        staging=7 * receipts,
+        inference=inference,
+        storage=2 * (receipts + 65536 + inference),
+    )
+
+
+def validate_capacity(plan: Plan, *, workers: int, count: int, store=None) -> None:
+    costs = capacity(plan, workers=workers, count=count)
+    if sum(costs.values()) - costs["storage"] > psutil.virtual_memory().available:
+        raise MemoryError("Sampling, staging and inference exceed available local memory")
+    if store is not None:
+        directory = Path(store).resolve()
+        while not directory.exists():
+            directory = directory.parent
+        if not directory.is_dir() or costs["storage"] > shutil.disk_usage(directory).free:
+            raise OSError("Insufficient storage for sampling and staging")
 
 
 def validate_plan(plan: Plan) -> None:
     if not isinstance(plan, Plan) or not isinstance(plan.sequence, Sequence):
-        raise TypeError("A spectrum plan with a bound sequence is required")
-    if plan.sequence.generation is None:
-        raise ValueError("Missing generation specification")
+        raise TypeError("A plan with a bound sequence is required")
     validate_generation(plan.generation)
-    law = plan.generation
-    if law.precision != "float64" or (law.law, law.frame) not in (
-        ("GUE", None),
-        ("Poisson", "GSE"),
-    ):
-        raise ValueError("Raw spectra require float64 GUE or Poisson with a GSE frame")
     if (
-        type(plan.experiment) is not str
-        or plan.experiment != "spectra"
-        or type(plan.fields) is not tuple
-        or plan.fields != ("energies",)
-        or type(plan.fields[0]) is not str
-        or type(plan.coordinate) is not str
-        or plan.coordinate != "raw"
+        plan.coordinate != "raw"
+        or type(plan.times) is not tuple
+        or type(plan.tile) is not int
+        or plan.tile <= 0
+        or plan.evolution not in ("native", "mixed")
     ):
-        raise ValueError("Request complete raw energies for spectra")
+        raise ValueError("Require raw energies and a positive tile size")
+    if plan.experiment == "spectra":
+        if plan != Plan(plan.sequence):
+            raise ValueError("Request only complete raw energies for spectra")
+    elif plan.experiment == "states":
+        if (
+            plan.fields != ("energies", "populations")
+            or type(plan.initial) is not int
+            or not 0 <= plan.initial < plan.dimension
+            or not plan.times
+            or not all(type(t) is float and math.isfinite(t) for t in plan.times)
+        ):
+            raise ValueError(
+                "Specify energies, populations, basis label and finite physical times"
+            )
+    else:
+        raise ValueError("Expected spectra or states")
 
 
 def plan(
-    ensemble: Mapping,
+    ensemble,
     experiment: str,
     *,
     sequence: Sequence,
@@ -202,16 +251,38 @@ def plan(
 ) -> Plan:
     if not isinstance(sequence, Sequence):
         raise TypeError("An explicit sequence is required")
-    generation = _generation(**ensemble)
+    if isinstance(ensemble, Mapping):
+        generation = _generation(**ensemble)
+    elif isinstance(ensemble, Generation):
+        generation = ensemble
+    else:
+        generation = generation_for(ensemble)
     if sequence.generation is not None and sequence.generation != generation:
         raise ValueError("Sequence is already bound to a different generation law")
-    if set(measurements) != {"fields", "coordinate"}:
-        raise ValueError("Specify fields and coordinate")
+    required = {"fields", "coordinate"}
+    optional = set()
+    settings = {}
+    if experiment == "states":
+        required.update(("initial", "times"))
+        optional.update(("tile", "evolution"))
+    if not required <= measurements.keys() <= required | optional:
+        raise ValueError(f"Specify {sorted(required)} with options {sorted(optional)}")
+    if experiment == "states":
+        times = np.asarray(measurements["times"])
+        if times.ndim != 1 or times.dtype.kind not in "fiu":
+            raise ValueError("Require a real physical time vector")
+        settings = dict(
+            initial=measurements["initial"],
+            times=tuple(map(float, times)),
+            tile=measurements.get("tile", 128),
+            evolution=measurements.get("evolution", "native"),
+        )
     spec = Plan(
         sequence=replace(sequence, generation=generation),
         experiment=experiment,
         fields=tuple(measurements["fields"]),
         coordinate=measurements["coordinate"],
+        **settings,
     )
     validate_plan(spec)
     validate_capacity(spec, workers=1, count=1)

@@ -16,10 +16,10 @@ from rmtpy import universal
 
 from ...._plotting import _pad_ylim
 from ....naming import format_fixed_decimal, format_number
-from ...base_data import Data
-from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
+from ....plans import generation_for
+from ....records import Estimate
+from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH
 from ...coupling_sweep_plot import CouplingPlot
-from ...form_factors import FormFactorsPlot
 from ...plot_axes import (
     ConfigurableAxes,
     LogDimensionTimeAxes,
@@ -101,7 +101,7 @@ class TimeDelayHistogramPlot(CouplingPlot[TimeDelayHistogram]):
         default=None,
         repr=False,
     )
-    form_factors_plot: FormFactorsPlot = dataclasses.field(init=False, repr=False)
+    power: Estimate = dataclasses.field(init=False, repr=False)
     form_factors_ax: Axes = dataclasses.field(init=False, repr=False)
     log_ax: Axes = dataclasses.field(init=False, repr=False)
     log_form_factors_ax: Axes = dataclasses.field(init=False, repr=False)
@@ -128,12 +128,12 @@ class TimeDelayHistogramPlot(CouplingPlot[TimeDelayHistogram]):
     weisskopf_style: LineStyleType = "dashed"
     weisskopf_width: float = 1.8
     weisskopf_zorder: int = 10
-    weisskopf_legend: str = r"$t_\text{W} / t_0"
+    weisskopf_legend: str = "Weisskopf time"
     mean_delay_color: str | None = None
     mean_delay_style: LineStyleType = "solid"
     mean_delay_width: float = 1.8
     mean_delay_zorder: int = 11
-    mean_delay_legend: str = r"\overline{t} / t_0"
+    mean_delay_legend: str = "Monte Carlo mean delay"
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -225,21 +225,29 @@ class TimeDelayHistogramPlot(CouplingPlot[TimeDelayHistogram]):
             )
 
     def set_form_factors_derived_attributes(self) -> None:
-        if hasattr(self, "form_factors_plot"):
+        if hasattr(self, "power"):
             self.legend.handles = self.legend.handles[: self._form_factors_legend_offset]
             self.legend.labels = self.legend.labels[: self._form_factors_legend_offset]
         if self.spectral_form_factors is None:
             return
 
-        form_factors_plot = self.spectral_form_factors.plot_for(self.data)
-        form_factors_plot.set_derived_attributes()
-        self.form_factors_plot = form_factors_plot
+        self.power = self.spectral_form_factors.validate(self.data)
+        if self.power.generation != generation_for(self.ensemble):
+            raise ValueError("Incompatible spectrum and delay ensemble.")
         self._form_factors_legend_offset = len(self.legend.handles)
-        self.legend.handles += form_factors_plot.legend.handles[:-1]
-        self.legend.labels += (
-            form_factors_plot.sff_legend,
-            *form_factors_plot.legend.labels[1:-1],
-        )
+        symbol = "t" if self.power.coordinate == "raw" else r"\tau"
+        counts = f"{self.power.retained}/{self.power.attempted}"
+        for quantity, color, name in (
+            ("ordinary", "#0072B2", "K"),
+            ("connected", "#D54300", r"K_{\mathrm{conn}}"),
+        ):
+            self.legend.handles += (
+                Line2D([0], [0], color=color, linewidth=ENSEMBLE_AVERAGED_CURVE_WIDTH),
+            )
+            label = rf"${name}({symbol})$ ({counts})"
+            if not np.any(np.isfinite(getattr(self.power, quantity))):
+                label += " unavailable"
+            self.legend.labels += (label,)
         axes = cast(TimeDelayHistogramAxes | UnfoldedTimeDelayHistogramAxes, self.axes)
         axes.right_ticks = False
         cast(
@@ -247,11 +255,13 @@ class TimeDelayHistogramPlot(CouplingPlot[TimeDelayHistogram]):
         ).right_ticks = False
 
     def draw_form_factors(self) -> None:
-        if self.spectral_form_factors is None or not hasattr(self, "form_factors_plot"):
+        if self.spectral_form_factors is None or not hasattr(self, "power"):
             return
 
-        form_factors_plot = self.form_factors_plot
-        dimension = form_factors_plot.ensemble.dimension
+        dimension = self.power.generation.dimension
+        order = np.argsort(self.power.times, kind="stable")
+        order = order[self.power.times[order] > 0]
+        times = self.power.times[order]
         upper_legend = None
         for primary, name in (
             (self.ax, "form_factors_ax"),
@@ -260,20 +270,38 @@ class TimeDelayHistogramPlot(CouplingPlot[TimeDelayHistogram]):
             twin = primary.twinx()
             setattr(self, name, twin)
             twin.set_yscale("log", base=dimension)
-            twin.yaxis.set_major_locator(
-                LogLocator(base=dimension, numticks=len(form_factors_plot.axes.yticks))
-            )
-            form_factors_plot.draw_curves(
-                cast(Plot[Data], self),
-                axis=twin,
-                legend_offset=self._form_factors_legend_offset,
-                include_single=False,
-            )
-            if form_factors_plot.ylim:
-                twin.set_ylim(form_factors_plot.ylim)
+            twin.set_ylim(dimension**-2.2, dimension**0.2)
+            for index, quantity in enumerate(
+                ("ordinary", "connected"), self._form_factors_legend_offset
+            ):
+                handle = cast(Line2D, self.legend.handles[index])
+                label = self.legend.labels[index]
+                values = getattr(self.power, quantity)[order]
+                errors = getattr(self.power, quantity + "_se")[order]
+                color = str(handle.get_color())
+                self.draw_curve(
+                    times,
+                    np.where(values > 0, values, np.nan),
+                    axis=twin,
+                    color=color,
+                    alpha=1.0,
+                    width=handle.get_linewidth(),
+                    zorder=2,
+                    label=label,
+                )
+                self.draw_uncertainty_band(
+                    times,
+                    values,
+                    errors,
+                    axis=twin,
+                    color=color,
+                    zorder=2,
+                    legend_index=index,
+                    legend_line=handle,
+                    legend_label=label,
+                )
             self.configure_form_factors_axes(twin)
-            if not form_factors_plot._custom_ylim:
-                _pad_ylim(twin)
+            _pad_ylim(twin)
             if primary is self.ax:
                 upper_legend = dataclasses.replace(self._rendered_legend)
         if upper_legend is not None:
@@ -293,7 +321,12 @@ class TimeDelayHistogramPlot(CouplingPlot[TimeDelayHistogram]):
             )
 
     def configure_form_factors_axes(self, target_axis: Axes) -> None:
-        axes = self.form_factors_plot.axes
+        dimension = self.power.generation.dimension
+        axes = dataclasses.replace(
+            self.axes,
+            yticks=(dimension**-2, dimension**-1, 1.0),
+            ytick_labels=("$-2.0$", "$-1.0$", "$0.0$"),
+        )
         form_factors_axes = cast(ConfigurableAxes, cast(object, target_axis))
         vertical_limits = form_factors_axes.get_ylim()
         lower, upper = sorted(vertical_limits)

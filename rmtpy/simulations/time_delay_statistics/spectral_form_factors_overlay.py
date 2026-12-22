@@ -1,108 +1,79 @@
-from functools import cached_property
 from pathlib import Path
-from typing import cast
 
 import attrs
+import numpy as np
 
 from ...ensembles import ManyBodyEnsemble
-from ...serialization import json_value
-from ..enums import ExecutionState
-from ..form_factors import FormFactorsData, FormFactorsPlot
+from ...plans import generation_for
+from ...records import Estimate, validate_result
 from ..histograms import Histogram
-from ..spectral_statistics import (
-    SpectralStatisticsSimulation,
-    load_spectral_statistics_simulation,
-)
-from ..spectral_statistics.spectral_form_factors import (
-    SpectralFormFactorsPlot,
-    UnfoldedSpectralFormFactorsPlot,
-)
-
-type UnfoldingKey = tuple[str, int | None]
 
 
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class SpectralFormFactorsOverlay:
-    simulation: SpectralStatisticsSimulation = attrs.field(repr=False)
-
-    def __attrs_post_init__(self) -> None:
-        if self.simulation.execution_state is not ExecutionState.COMPLETE:
-            raise ValueError("Spectral-statistics simulation output is not complete.")
+    estimates: tuple[Estimate, ...] = attrs.field(repr=False)
 
     @classmethod
-    def from_directory(
+    def open(
         cls,
         *,
-        directory: str | Path,
+        store: str | Path,
+        estimates: list[str],
         ensemble: ManyBodyEnsemble,
     ) -> SpectralFormFactorsOverlay:
-        simulation = load_spectral_statistics_simulation(directory=directory)
-        expected_configuration = cls._configuration_without_seed(ensemble)
-        saved_configuration = cls._configuration_without_seed(simulation.ensemble)
-        if saved_configuration != expected_configuration:
+        from ...api import load
+
+        curves = tuple(load(identifier, store=store) for identifier in estimates)
+        overlay = cls(estimates=curves)
+        if curves[0].generation != generation_for(ensemble):
             raise ValueError(
-                "Spectral-statistics ensemble configuration does not match the "
-                + "time-delay ensemble configuration.",
+                "Expected the same ensemble and sector for the delay overlay."
             )
+        return overlay
 
-        return cls(simulation=simulation)
+    def __attrs_post_init__(self):
+        curves = self.estimates
+        if not curves:
+            raise ValueError("Select saved spectral estimates for the delay overlay.")
+        variants = set()
+        for curve in curves:
+            if not isinstance(curve, Estimate) or curve.id is None:
+                raise ValueError("Select a saved spectral estimate.")
+            if (
+                curve.parent_id != curves[0].parent_id
+                or curve.generation != curves[0].generation
+            ):
+                raise ValueError("Overlay coordinates must come from one measured run.")
+            validate_result(curve)
+            key = curve.coordinate, curve.details.get("degree")
+            if key in variants:
+                raise ValueError(f"Duplicate spectral variant {key!r}.")
+            variants.add(key)
+            if (
+                curve.details["window"] is not None
+                or curve.details["argument_divisor"] != 1
+            ):
+                raise ValueError("Use complete power on the matching conjugate grid.")
 
-    @cached_property
-    def form_factors(self) -> dict[UnfoldingKey, FormFactorsData]:
-        data = (
-            self.simulation.raw_buffers.form_factors,
-            self.simulation.wgt_unfolded_buffers.form_factors,
-            *(buffers.form_factors for buffers in self.simulation.var_unfolded_buffers),
+    def validate(self, data: Histogram) -> Estimate:
+        coordinate = {"raw": "raw", "weight": "ensemble", "variate": "fit"}[
+            data.unfolding
+        ]
+        for curve in self.estimates:
+            if (
+                curve.coordinate == coordinate
+                and curve.details.get("degree") == data.polynomial_degree
+            ):
+                validate_result(curve)
+                if not np.any(
+                    (curve.times >= data.bins[0])
+                    & (curve.times <= data.bins[-1])
+                    & (curve.ordinary > 0)
+                ):
+                    raise ValueError(
+                        "No positive spectral estimates overlap the delay range."
+                    )
+                return curve
+        raise ValueError(
+            f"Missing {coordinate} power at degree {data.polynomial_degree}."
         )
-        indexed = {(item.unfolding, item.polynomial_degree): item for item in data}
-        if len(indexed) != len(data):
-            raise ValueError("Spectral form-factor variants are duplicated.")
-
-        return indexed
-
-    def plot_for(self, data: Histogram) -> FormFactorsPlot:
-        form_factors = self.validate(data)
-        key = (data.unfolding, data.polynomial_degree)
-        plot_cls = (
-            SpectralFormFactorsPlot
-            if key[0] == "raw"
-            else UnfoldedSpectralFormFactorsPlot
-        )
-
-        return plot_cls(data=form_factors, context=self.simulation.manifest)
-
-    def validate(self, data: Histogram) -> FormFactorsData:
-        key = (data.unfolding, data.polynomial_degree)
-        try:
-            form_factors = self.form_factors[key]
-        except KeyError as exc:
-            raise ValueError(f"Spectral form-factor variant {key!r} is missing.") from exc
-
-        time_support = (data.bins[0], data.bins[-1])
-        form_factor_support = (form_factors.times[0], form_factors.times[-1])
-        if max(time_support[0], form_factor_support[0]) >= min(
-            time_support[1], form_factor_support[1]
-        ):
-            raise ValueError(
-                "Spectral form-factor and time-delay ranges do not overlap.",
-            )
-
-        return form_factors
-
-    @staticmethod
-    def _configuration_without_seed(ensemble: ManyBodyEnsemble) -> dict[str, object]:
-        configuration = json_value(ensemble)
-        if not isinstance(configuration, dict):
-            raise TypeError("Ensemble configuration is malformed.")
-
-        configuration = cast(dict[str, object], configuration)
-        parameters = configuration.get("parameters")
-        if not isinstance(parameters, dict):
-            raise TypeError("Ensemble configuration parameters are malformed.")
-        if "seed" not in parameters:
-            raise ValueError("Ensemble configuration is missing `seed`.")
-
-        comparable_parameters = dict(cast(dict[str, object], parameters))
-        del comparable_parameters["seed"], comparable_parameters["stream"]
-
-        return {**configuration, "parameters": comparable_parameters}

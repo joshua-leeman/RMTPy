@@ -16,7 +16,6 @@ import numpy as np
 from rmtpy.conversion import AttrsFields
 from rmtpy.simulations import (
     Simulation,
-    SpectralStatisticsSimulation,
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.base_simulation import MANIFEST_FILE_NAME
@@ -50,7 +49,6 @@ from tests.support import json_mapping, manifest_section, no_sampling
 from tests.test_indexed_scheduler import generated_job
 
 SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
-    "spectral-statistics": {"gaussian_window_width_fraction": 0.15},
     "resonance-statistics": {
         "gaussian_window_width_fraction": 0.15,
         "epsilon_over_d": [-0.4, 0.0, 0.4],
@@ -69,7 +67,7 @@ SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
 def create_spec(
     directory: Path,
     *,
-    family: str = "spectral-statistics",
+    family: str = "partial-widths-statistics",
     ensemble: str = "GOE",
     max_degree: int = 2,
     plot: bool = False,
@@ -86,9 +84,7 @@ def create_spec(
     return ScientificSpec.create(
         simulation=family,
         ensemble=source,
-        compound=None
-        if family == "spectral-statistics"
-        else {
+        compound={
             "Nf": 1 if family == "transmission-coefficients" and ensemble == "SYK" else 2,
             "v": 0.5,
         },
@@ -257,18 +253,26 @@ class ScientificSpecificationTests(unittest.TestCase):
                 }
                 if name == "SYK":
                     ensemble.update(q=4, parity=True)
-                for family in ("spectral-statistics", "resonance-statistics"):
+                for family in ("spectra", "resonance-statistics"):
                     spec = ScientificSpec.create(
                         simulation=family,
                         ensemble=ensemble,
-                        compound=None if family == "spectral-statistics" else {"Nf": 2},
+                        compound=None if family == "spectra" else {"Nf": 2},
                         simulation_arguments={}
-                        if family == "spectral-statistics"
+                        if family == "spectra"
                         else SIMULATION_ARGUMENTS["resonance-statistics"],
                         realizs=4,
                         tasks=2,
+                        plot=False,
                     )
                     restored = ScientificSpec.from_json(spec.to_json())
+                    if family == "spectra":
+                        self.assertEqual(restored.manifest.plan(), spec.manifest.plan())
+                        self.assertEqual(
+                            restored.manifest.plan().generation.precision, "float32"
+                        )
+                        self.assertEqual(restored.assigned_indices(0), (1, 2))
+                        continue
                     simulation = restored.create_simulation(rank=0)
                     self.assertEqual(
                         simulation.manifest.dtype,
@@ -300,7 +304,7 @@ class ScientificSpecificationTests(unittest.TestCase):
                 self.assertRaises((TypeError, ValueError)),
             ):
                 _ = ScientificSpec.create(
-                    simulation="spectral-statistics",
+                    simulation="spectra",
                     ensemble=ensemble,
                     simulation_arguments={},
                     realizs=4,
@@ -340,31 +344,29 @@ class ScientificSpecificationTests(unittest.TestCase):
         with no_sampling():
             with self.assertRaises((TypeError, ValueError)):
                 ScientificSpec.create(
-                    simulation="spectral-statistics",
+                    simulation="spectra",
                     ensemble={"name": "GSE", "N": 8, "max_degree": 0},
                     simulation_arguments={},
                     realizs=1,
                     tasks=1,
                 )
             spec = ScientificSpec.create(
-                simulation="spectral-statistics",
+                simulation="spectra",
                 ensemble={"name": "GSE", "N": 8, "max_degree": 0, "seed": 0},
                 simulation_arguments={},
                 realizs=1,
                 tasks=1,
+                plot=False,
             )
-            self.assertEqual(spec.manifest.rng["sequences"][0]["seed"], 0)
-            simulation = spec.create_simulation(rank=0)
-            self.assertEqual(
-                len(cast(SpectralStatisticsSimulation, simulation).var_unfolded_buffers),
-                0,
-            )
+            self.assertEqual(spec.manifest.plan().sequence.master_seed, 0)
+            self.assertEqual(spec.manifest.ensemble["max_degree"], 0)
+            self.assertEqual(spec.manifest.plan().coordinate, "raw")
 
     def test_invalid_scientific_inputs_fail_before_script_creation(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
             cases: tuple[tuple[str, dict[str, object] | None, dict[str, object]], ...] = (
-                ("spectral-statistics", None, {"unknown": 1}),
+                ("spectra", None, {"unknown": 1}),
                 ("time-delay-statistics", {"Nf": 2}, {}),
                 ("partial-widths-statistics", {"Nf": 2}, {"width_indices": [[0, 8]]}),
                 ("transmission-coefficients", {"Nf": 2}, {"channel_indices": [0, 0]}),
@@ -464,7 +466,7 @@ class SlurmScriptTests(unittest.TestCase):
             arguments = build_parser().parse_args(
                 [
                     "--simulation",
-                    "spectral-statistics",
+                    "spectra",
                     "--ensemble",
                     "{'name':'GOE','N':8,'max_degree':0,'seed':123}",
                     "--realizs",
@@ -505,7 +507,7 @@ class SlurmScriptTests(unittest.TestCase):
             arguments = build_parser().parse_args(
                 [
                     "--simulation",
-                    "spectral-statistics",
+                    "spectra",
                     "--ensemble",
                     "{'name':'GOE','N':8,'max_degree':0,'seed':123,'stream':9}",
                     "--indices",
@@ -516,6 +518,7 @@ class SlurmScriptTests(unittest.TestCase):
                     "2",
                     "--output",
                     str(directory / "explicit.slurm"),
+                    "--no-plot",
                     "--log-directory",
                     str(directory / "logs"),
                 ],
@@ -528,8 +531,8 @@ class SlurmScriptTests(unittest.TestCase):
             )
             self.assertEqual(spec.assigned_indices(0), (6, 9))
             self.assertEqual(spec.assigned_indices(1), (12,))
-            (sequence,) = spec.manifest.rng["sequences"]
-            self.assertEqual((sequence["seed"], sequence["stream"]), (123, 9))
+            sequence = spec.manifest.plan().sequence
+            self.assertEqual((sequence.master_seed, sequence.stream), (123, 9))
 
     def test_fresh_process_entrypoints_import_and_show_help(self) -> None:
         for module in ("slurm", "slurm.runtime"):
@@ -662,7 +665,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                                 "parameters"
                             ],
                         )
-                        parameters["gaussian_window_width_fraction"] = 0.3
+                        parameters["width_indices"] = [[1, 1]]
                     elif damage == "seed":
                         manifest["rng"]["sequences"][0]["seed"] = 7
                     elif damage == "dtype":
@@ -733,12 +736,8 @@ class DistributedRuntimeTests(unittest.TestCase):
                 plot=True,
                 max_degree=0,
             )
-            spec = attrs.evolve(
-                spec,
-                plot_arguments={
-                    "spectral_statistics_directory": str(directory / "spectral")
-                },
-            )
+            overlay = {"store": str(directory / "spectral"), "estimates": ["a" * 64]}
+            spec = attrs.evolve(spec, plot_arguments={"spectral_overlay": overlay})
             workspace = prepare_workspace(directory / "workspace", spec)
             _ = run_ranks(workspace)
             with (
@@ -746,9 +745,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 no_sampling(),
             ):
                 destination = merge_production(workspace)
-            plot.assert_called_once_with(
-                destination, spectral_statistics_directory=str(directory / "spectral")
-            )
+            plot.assert_called_once_with(destination, spectral_overlay=overlay)
 
     def test_unmarked_workspace_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as root:

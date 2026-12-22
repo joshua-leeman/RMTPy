@@ -18,7 +18,7 @@ import numpy as np
 
 from rmtpy import api, draws, presentation, sampling, solves, store
 from rmtpy import power as statistics
-from rmtpy.families import spectra
+from rmtpy.families import spectra, states
 from rmtpy.theory import spectra as theory
 
 TIMES = (0.0, 0.3, 1.0, 2.0, 4.0)
@@ -39,7 +39,26 @@ def spectrum(stream=0, law="Poisson", **changes):
     )
 
 
+def state_plan(stream=0):
+    return api.plan(
+        spectrum(stream).generation,
+        "states",
+        sequence=api.Sequence(231, stream=stream),
+        measurements=dict(
+            fields=("energies", "populations"),
+            coordinate="raw",
+            initial=2,
+            times=TIMES,
+            tile=2,
+        ),
+    )
+
+
 def power(run, times=TIMES):
+    if run.plan.experiment == "states":
+        return api.estimate(
+            run, statistic={"kind": "populations"}, uncertainty="delete_draw"
+        )
     return api.estimate(
         run,
         statistic=dict(kind="power", times=times, window=None),
@@ -48,6 +67,12 @@ def power(run, times=TIMES):
 
 
 def prediction(run, times=TIMES):
+    if run.plan.experiment == "states":
+        return api.predict(
+            run,
+            model={"law": "analytical" if times == TIMES else "measured"},
+            reference=None,
+        )
     return api.predict(run, model=dict(law="paired_uniform", times=times), reference=None)
 
 
@@ -60,7 +85,9 @@ def decoded(value):
             for field in fields(value)
             if field.name not in ("store", "sources")
         }
-    if isinstance(value, tuple):
+    if isinstance(value, dict):
+        return {k: decoded(v) for k, v in value.items()}
+    if isinstance(value, tuple | list):
         return tuple(map(decoded, value))
     return value
 
@@ -368,7 +395,7 @@ class SpectrumStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prediction(self.save(spectrum(law="GUE"), [1]))
         with self.assertRaises(ValueError):
-            spectrum(frame="GOE")
+            prediction(self.save(spectrum(frame="GOE"), [1]))
         with self.assertRaises(ValueError):
             api.predict(
                 run,
@@ -500,9 +527,11 @@ def interrupted_publication(channel, root, run_id, barrier, mode):
         is_manifest = path.name == "manifest.json"
         if is_manifest:
             stop("arrays_closed")
-        if barrier == "partial_array" and path.name == "ordinary.npy":
+        if barrier == "partial_array" and path.name == (
+            "survival.npy" if run.plan.experiment == "states" else "ordinary.npy"
+        ):
             with path.open("xb") as stream:
-                stream.write(payload[: -curve.ordinary.nbytes // 2])
+                stream.write(payload[: -curve.times.nbytes // 2])
                 stream.flush()
                 stop("partial_array")
         if barrier == "partial_manifest" and is_manifest:
@@ -567,10 +596,19 @@ def guarded(channel, counter, operation, root, args):
         "measure",
         "eigensystem",
     }
-    if operation not in (interrupted_publication, reopen_and_retry, recompute_prediction):
+    if operation not in (
+        interrupted_publication,
+        reopen_and_retry,
+        recompute_prediction,
+        paired_prediction,
+    ):
         blocked.update(("predict", "poisson_power"))
+        if operation != recompute_estimate:
+            blocked.update(("joint_statistics", "_evaluate"))
     if operation != recompute_estimate:
-        blocked.update(("estimate", "estimate_power", "trace_amplitude"))
+        blocked.update(("estimate", "estimate_power", "map_levels"))
+        if operation != paired_prediction:
+            blocked.add("trace_amplitude")
     with ExitStack() as patches:
         patches.enter_context(patch.object(np.random, "PCG64DXSM", forbidden))
         for module in (
@@ -578,6 +616,7 @@ def guarded(channel, counter, operation, root, args):
             sampling,
             draws,
             spectra,
+            states,
             solves,
             statistics,
             theory,
@@ -764,6 +803,20 @@ class RecoveryTests(unittest.TestCase):
         api.attach(pooled, prediction(pooled, TIMES[:2]))
         self.exercise_interruptions(pooled, "pool_with_prior")
 
+    def test_state_publication(self):
+        self.root = self.folder / "states"
+        a = api.save(
+            api.sample(state_plan(), indices=[1, 2, 3], workers=1), store=self.root
+        )
+        b = api.save(
+            api.sample(state_plan(1), indices=[1, 2], workers=1), store=self.root
+        )
+        api.attach(a, prediction(a, TIMES[:2]))
+        self.exercise_interruptions(a, "state_single")
+        pooled = api.save(api.pool([b, a]), store=self.root)
+        api.attach(pooled, prediction(pooled, TIMES[:2]))
+        self.exercise_interruptions(pooled, "state_pool_with_prior")
+
     def exercise_interruptions(self, run, label):
         estimate_id = api.attach(run, power(run))
         original = inventory(self.root)
@@ -928,3 +981,217 @@ class PublicationIntegrityTests(unittest.TestCase):
             saved.membership, tuple((2**128 - 1, 2**127, i) for i in indices)
         )
         self.assertEqual(decoded(saved.rows), decoded(staged.rows))
+
+
+def draw_states(channel, root, estimate_id, prediction_id):
+    import matplotlib.pyplot as plt
+
+    estimate = api.load(estimate_id, store=root)
+    curve = api.load(prediction_id, store=root)
+    figure, axes = plt.subplots()
+    (points,) = api.plot(estimate, predictions=[curve], quantity="contrast", axes=axes)
+    x, y = points.lines[0].get_data()
+    se = curve.values["contrast_se"]
+    bars = points.lines[2][0].get_segments()
+    np.testing.assert_array_equal(
+        bars, [[(t, v - e), (t, v + e)] for t, v, e in zip(x, y, se, strict=True)]
+    )
+    channel.send(
+        (list(x), list(y), axes.get_xlabel(), axes.get_legend().get_title().get_text())
+    )
+    plt.close(figure)
+
+
+def paired_prediction(channel, root, key):
+    run = api.load(key, store=root)
+    channel.send(
+        api.attach(run, api.predict(run, model=dict(law="measured"), reference=None))
+    )
+
+
+class ExtendedMeasurements(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())) / "objects-root"
+
+    def test_joint_prefix_stream_and_offline_uses(self):
+        from tests.cdo_support import state_plan as gse_plan
+
+        for experiment in ("states", "spectra"):
+            with self.subTest(experiment=experiment):
+                plan = gse_plan(seed=231)
+                if experiment == "spectra":
+                    plan = api.plan(
+                        plan.generation,
+                        experiment,
+                        sequence=plan.sequence,
+                        measurements=dict(coordinate="raw", fields=["energies"]),
+                    )
+                other = replace(plan, sequence=replace(plan.sequence, stream=4))
+
+                def sample(spec, stop, workers=1):
+                    return api.save(
+                        api.sample(
+                            spec,
+                            indices=range(1, stop + 1),
+                            workers=workers,
+                            store=self.root,
+                        ),
+                        store=self.root,
+                    )
+
+                a = sample(plan, 2)
+                b = api.save(
+                    api.continue_sequence(a, sequence=plan.sequence, count=3),
+                    store=self.root,
+                )
+                c = sample(other, 3, 2)
+                prefix = api.save(api.pool([b, a]), store=self.root)
+                with self.assertRaises(ValueError):
+                    api.pool([prefix, api.pool([c, a])])
+                pooled = fresh_process(combine_jobs, self.root, [c.id, prefix.id])
+                run = api.load(pooled, store=self.root)
+                self.assertEqual(
+                    fresh_process(read_only, self.root, pooled), decoded(run)
+                )
+                direct = api.save(
+                    api.pool([sample(plan, 5, 2), sample(other, 3)]), store=self.root
+                )
+                reverse = api.save(api.pool([a, b, c]), store=self.root)
+                for expected in (direct, reverse):
+                    self.assertEqual(run.membership, expected.membership)
+                    self.assertEqual(decoded(run.rows), decoded(expected.rows))
+                estimate_id = fresh_process(recompute_estimate, self.root, pooled)
+                estimate = api.load(estimate_id, store=self.root)
+                self.assertEqual(
+                    decoded(estimate.payload), decoded(power(direct).payload)
+                )
+                if experiment == "spectra":
+                    self.assertEqual(
+                        decoded(estimate.payload), decoded(power(reverse).payload)
+                    )
+                    continue
+                curve_id = fresh_process(paired_prediction, self.root, pooled)
+                curve = api.load(curve_id, store=self.root)
+                for expected in (direct, reverse):
+                    comparison = api.predict(
+                        expected, model=dict(law="measured"), reference=None
+                    )
+                    self.assertEqual(decoded(curve.payload), decoded(comparison.payload))
+                F = (
+                    abs(np.exp(-1j * run.energies[:, :, None] * curve.times).mean(axis=1))
+                    ** 2
+                )
+                contrasts = run.populations[:, 0] - (1 + 4 * F) / 5
+                np.testing.assert_allclose(
+                    curve.values["contrast_se"],
+                    contrasts.std(axis=0, ddof=1) / np.sqrt(8),
+                    rtol=0,
+                    atol=2e-14,
+                )
+                x, y, label, title = fresh_process(
+                    draw_states, self.root, estimate_id, curve_id
+                )
+                np.testing.assert_array_equal(x, curve.times)
+                np.testing.assert_array_equal(y, curve.values["contrast"])
+                self.assertIn("1/E", label)
+                self.assertIn("8/8", title)
+                self.assertEqual(
+                    fresh_process(write_tables, self.root, [estimate_id, curve_id]), 2
+                )
+                for result in (estimate, curve):
+                    reader = "import csv,json,sys\nwith open(sys.argv[1]) as f:print(json.dumps(list(csv.DictReader(f))))"
+                    rows = json.loads(
+                        subprocess.check_output(
+                            [
+                                sys.executable,
+                                "-I",
+                                "-B",
+                                "-S",
+                                "-c",
+                                reader,
+                                self.root / f"{result.id}.csv",
+                            ]
+                        )
+                    )
+                    counts = {}
+                    for row in rows:
+                        key = row["quantity"]
+                        pos = counts.get(key, 0)
+                        counts[key] = pos + 1
+                        self.assertEqual(row["id"], result.id)
+                        self.assertEqual(row["parent_id"], run.id)
+                        self.assertEqual(
+                            (row["unit"], row["time_unit"], row["energy_unit"]),
+                            ("1", "1/E", "E"),
+                        )
+                        self.assertEqual(
+                            float(row["time"]), result.times[pos % len(result.times)]
+                        )
+                        value = result.values[key].flat[pos]
+                        if np.isnan(value):
+                            self.assertIn(
+                                row["status"], ("unavailable", "unresolved_leakage")
+                            )
+                            self.assertFalse(row["value"])
+                        else:
+                            self.assertEqual(float(row["value"]), value)
+                            self.assertEqual(
+                                row["status"], "ok" if np.isfinite(value) else "divergent"
+                            )
+                        errors = result.values.get(key + "_se")
+                        if errors is None:
+                            self.assertEqual(row["se_status"], "not_applicable")
+                        elif np.isfinite(errors.flat[pos]):
+                            self.assertEqual(float(row["se"]), errors.flat[pos])
+                        else:
+                            self.assertEqual(row["se_status"], "unavailable")
+                    self.assertEqual(
+                        counts,
+                        {
+                            k: v.size
+                            for k, v in result.values.items()
+                            if not k.endswith(("_se", "_spread"))
+                        },
+                    )
+
+    def test_diagnostics_storage_and_supplements(self):
+        import matplotlib.pyplot as plt
+
+        plan = state_plan()
+        with (
+            patch("rmtpy.plans.shutil.disk_usage") as usage,
+            patch.object(sampling, "draw", side_effect=AssertionError),
+        ):
+            usage.return_value.free = 0
+            with self.assertRaises(OSError):
+                api.sample(plan, indices=[1], workers=1, store=self.root)
+        run = api.save(api.sample(plan, indices=[1, 2, 3], workers=1), store=self.root)
+        row = run.rows[0]
+        for field in ("populations", "leakage", "norm_error"):
+            values = getattr(row, field).copy()
+            values.flat[-1] += 0.1
+            with self.assertRaises(ValueError):
+                sampling._validate_observation(plan, replace(row, **{field: values}))
+        result = api.estimate(
+            run,
+            statistic=dict(kind="power", single=2, times=TIMES, window=None),
+            uncertainty="delete_draw",
+        )
+        estimate = api.load(api.attach(run, result), store=self.root)
+        figure, axis = plt.subplots()
+        self.addCleanup(plt.close, figure)
+        line = api.plot(estimate, predictions=[], axes=axis)[-1]
+        np.testing.assert_array_equal(line.get_ydata(), estimate.extra["single"])
+        path = self.root / "full.csv"
+        api.export(estimate, selection="all_series", destination=path)
+        with path.open() as f:
+            rows = list(csv.DictReader(f))
+        for key in ("ordinary", "connected", "plugin", "single"):
+            np.testing.assert_array_equal(
+                [float(r["value"]) for r in rows if r["quantity"] == key],
+                estimate.payload[key],
+            )
+        with self.assertRaises(ValueError):
+            api.predict(
+                run, model=dict(law="measured", reference_id="a" * 64), reference=run
+            )

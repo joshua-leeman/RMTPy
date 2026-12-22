@@ -10,7 +10,7 @@ from scipy.integrate import quad
 
 from ...compounds import CompoundEnsemble
 from ...grids import to_increasing_energy_grid
-from ...universal import connected_bulk_sff
+from ...theory.spectra import unit_plateau
 from ..coupling_sweep import normalize_coupling_multipliers
 from ..scattering_theory import (
     ScatteringTheoryInputs,
@@ -187,9 +187,7 @@ def correlation_enhancement_reference(
 
 
 def _bulk_form_factor(tau: float, beta: int) -> float:
-    return float(
-        connected_bulk_sff(np.array([2 * np.pi * tau]), dyson_index=beta, dimension=1)[0]
-    )
+    return float(unit_plateau(tau, dyson_index=beta))
 
 
 def _cluster_form_factor(tau: float, beta: int) -> float:

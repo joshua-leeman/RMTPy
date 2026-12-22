@@ -9,9 +9,9 @@ from ...ensembles import ManyBodyEnsemble
 from ...polynomials import FloatFunction
 from ...scattering import RealSeries
 from ..base_data import Data
-from ..form_factors import FormFactorsData
 from ..statistics import nearest_neighbor_spacings
 from ..unfolding import unfold_values
+from ._form_factors import FormFactorsData
 from .complex_energy_histogram import ComplexEnergyHistogram
 from .pole_widths import nonnegative_widths
 from .resonance_histogram import ResonanceHistogram

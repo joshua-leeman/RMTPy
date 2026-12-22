@@ -11,7 +11,8 @@ import attrs
 import numpy as np
 from matplotlib import pyplot as plt
 
-from rmtpy.simulations import Simulation, SpectralStatisticsSimulation
+from rmtpy import api
+from rmtpy.simulations import Simulation
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.time_delay_statistics import TimeDelayStatisticsSimulation
 from rmtpy.simulations.time_delay_statistics.spectral_form_factors_overlay import (
@@ -34,6 +35,38 @@ THEORY = (
     "rmtpy.simulations.time_delay_statistics.time_delay_statistics_simulation."
     "predict_transmission"
 )
+
+
+def saved_overlay(root, ensemble):
+    plan = api.plan(
+        ensemble,
+        "spectra",
+        sequence=api.Sequence(101),
+        measurements={"fields": ("energies",), "coordinate": "raw"},
+    )
+    run = api.save(api.sample(plan, indices=range(1, 33), workers=1), store=root)
+    ids = []
+    variants = [{"coordinate": "raw"}, {"coordinate": "ensemble"}]
+    variants.extend(
+        {"coordinate": "fit", "degree": degree}
+        for degree in range(1, ensemble.max_spectral_polynomial_degree + 1)
+    )
+    for variant in variants:
+        power = api.estimate(
+            run,
+            statistic={
+                "kind": "power",
+                "times": np.geomspace(0.01, 100, 21),
+                "window": None,
+                **variant,
+            },
+            uncertainty="delete_draw",
+        )
+        ids.append(api.attach(run, power))
+    with no_sampling():
+        return SpectralFormFactorsOverlay.open(
+            store=root, estimates=ids, ensemble=ensemble
+        )
 
 
 class WeisskopfReferenceTests(unittest.TestCase):
@@ -298,11 +331,8 @@ class WeisskopfPlotTests(PlotTestCase):
             realizs=1,
             coupling_multipliers=(1.0,),
         )
-        spectral = SpectralStatisticsSimulation(
-            ensemble=deepcopy(simulation.compound.ensemble), realizs=1
-        )
-        spectral.execute()
-        overlay = SpectralFormFactorsOverlay(simulation=spectral)
+        with tempfile.TemporaryDirectory() as root:
+            overlay = saved_overlay(root, simulation.compound.ensemble)
         for data in simulation:
             reference = 3 * data.scale
             normalized = "0.75" if data.unfolding == "raw" else "3"

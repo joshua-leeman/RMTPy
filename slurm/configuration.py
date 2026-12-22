@@ -9,12 +9,16 @@ from typing import cast
 import attrs
 import numpy as np
 
+from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.compounds.base_compound import COMPOUND_REGISTRY
 from rmtpy.conversion import AttrsFields, SourceDict, canonicalize_source_dict
 from rmtpy.draws import draw_index, unsigned
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, ManyBodyEnsemble, Poisson
 from rmtpy.ensembles.base_ensemble import ENSEMBLE_REGISTRY
+from rmtpy.plans import validate_capacity
+from rmtpy.power import window_spec
+from rmtpy.records import Plan
 from rmtpy.sampling import ordered_indices, partition
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
@@ -23,7 +27,6 @@ from rmtpy.simulations import (
     ResonanceStatisticsSimulation,
     ScatteringCorrelationsSimulation,
     Simulation,
-    SpectralStatisticsSimulation,
     TimeDelayStatisticsSimulation,
     TransmissionCoefficientsSimulation,
 )
@@ -61,7 +64,6 @@ COMPOUND_TYPES: dict[str, type[CompoundEnsemble]] = {
 
 SIMULATION_TYPES: dict[str, type[Simulation]] = {
     "elasticenhancementfactor": ElasticEnhancementFactorSimulation,
-    "spectralstatistics": SpectralStatisticsSimulation,
     "resonancestatistics": ResonanceStatisticsSimulation,
     "partialwidthsstatistics": PartialWidthsStatisticsSimulation,
     "timedelaystatistics": TimeDelayStatisticsSimulation,
@@ -87,8 +89,8 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
         },
         set(),
     ),
-    "spectralstatistics": (
-        {"gaussian_window_width_fraction"},
+    "spectra": (
+        {"coordinate", "window", "degree", "times"},
         set(),
     ),
     "resonancestatistics": (
@@ -114,7 +116,7 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
     "timedelaystatistics": (
         {
             "energies",
-            "spectral_statistics_directory",
+            "spectral_overlay",
             "coupling_multipliers",
             "raw_log_delay_range",
             "unfolded_log_delay_range",
@@ -319,11 +321,31 @@ def infer_job_name(ensemble: Mapping[str, object], /) -> str:
     return normalized or "rmtpy"
 
 
+@attrs.frozen(kw_only=True, weakref_slot=False)
+class SpectralRequest:
+    ensemble: dict
+    indices: tuple[int, ...] = attrs.field(converter=tuple)
+    realizs: int
+    plan_id: str
+
+    def plan(self) -> Plan:
+        ensemble = _build_ensemble(self.ensemble)
+        plan = api.plan(
+            ensemble,
+            "spectra",
+            sequence=ensemble.sequence,
+            measurements={"coordinate": "raw", "fields": ("energies",)},
+        )
+        if plan.id != self.plan_id:
+            raise ValueError("Spectral plan does not match its generation law.")
+        return plan
+
+
 @attrs.frozen(kw_only=True, eq=True, weakref_slot=False)
 class ScientificSpec:
-    manifest: SimulationManifest = attrs.field(
+    manifest: SimulationManifest | SpectralRequest = attrs.field(
         converter=deepcopy,
-        validator=attrs.validators.instance_of(SimulationManifest),
+        validator=attrs.validators.instance_of((SimulationManifest, SpectralRequest)),
         repr=False,
     )
     tasks: int
@@ -339,6 +361,45 @@ class ScientificSpec:
         unsigned(self.tasks, bits=32, name="tasks")
         if any(character in self.directory for character in ("\n", "\r", "\0")):
             raise ValueError("Output paths may not contain newlines or NUL characters.")
+        if isinstance(self.manifest, SpectralRequest):
+            validate_positive_integer(self.manifest.realizs, label="realizs")
+            if (
+                self.indices != ordered_indices(self.indices)
+                or self.total_realizs != self.manifest.realizs
+            ):
+                raise ValueError(
+                    "Spectral assignment requires sorted distinct indices and matching count."
+                )
+            validate_capacity(self.manifest.plan(), workers=1, count=self.total_realizs)
+            arguments = validate_mapping(self.plot_arguments, label="Power")
+            reject_unknown_keys(
+                arguments, SIMULATION_ARGUMENTS["spectra"][0], label="power"
+            )
+            if self.plot and not arguments:
+                raise ValueError("Provide a power grid to plot scheduled spectra.")
+            if arguments:
+                if "times" not in arguments:
+                    raise ValueError("Specify the power grid.")
+                coordinate = arguments.get("coordinate", "raw")
+                degree = arguments.get("degree")
+                if coordinate not in ("raw", "ensemble", "fit") or (
+                    coordinate == "fit"
+                ) != ("degree" in arguments):
+                    raise ValueError(
+                        "Select a spectral coordinate and a degree for fits only."
+                    )
+                if coordinate == "fit":
+                    validate_positive_integer(degree, label="degree")
+                window_spec(arguments.get("window"))
+                times = np.asarray(arguments["times"])
+                if (
+                    times.ndim != 1
+                    or not times.size
+                    or times.dtype.kind not in "iuf"
+                    or not np.all(np.isfinite(times))
+                ):
+                    raise ValueError("Expected finite power times.")
+            return
         if set(self.manifest.configuration) != {"module", "type", "parameters"}:
             raise ValueError(
                 "Simulation configuration fields do not match the required structure."
@@ -368,33 +429,42 @@ class ScientificSpec:
         if self.indices != ordered_indices(self.indices):
             raise ValueError("Manifest indices must be in increasing order.")
 
-        self._validate_ensemble_configuration(parameters, simulation_type)
+        self._validate_ensemble_configuration(parameters)
 
         arguments = validate_mapping(self.plot_arguments, label="Plot arguments")
         allowed_plot: set[str] = (
-            {"spectral_statistics_directory"}
+            {"spectral_overlay"}
             if simulation_type is TimeDelayStatisticsSimulation
             else set()
         )
         reject_unknown_keys(arguments, allowed_plot, label="plot argument")
-        directory = arguments.get("spectral_statistics_directory")
-        if directory is not None and (not isinstance(directory, str) or not directory):
-            raise TypeError("Spectral statistics directory must be a nonempty string.")
+        if "spectral_overlay" in arguments:
+            overlay = validate_mapping(
+                arguments["spectral_overlay"], label="Spectral overlay"
+            )
+            if (
+                set(overlay) != {"store", "estimates"}
+                or not isinstance(overlay["store"], str)
+                or not overlay["store"]
+                or not isinstance(overlay["estimates"], list)
+                or not overlay["estimates"]
+                or not all(
+                    isinstance(identifier, str)
+                    and re.fullmatch("[a-f0-9]{64}", identifier)
+                    for identifier in overlay["estimates"]
+                )
+            ):
+                raise ValueError("Provide a spectral store and saved estimate IDs.")
 
-    def _validate_ensemble_configuration(
-        self, parameters: dict[str, object], simulation_type: type[Simulation]
-    ) -> None:
-        if simulation_type is SpectralStatisticsSimulation:
-            ensemble = validate_mapping(parameters["ensemble"], label="Ensemble")
-        else:
-            compound = cast(
-                SourceDict, validate_mapping(parameters["compound"], label="Compound")
-            )
-            compound = canonicalize_source_dict(compound, registry=COMPOUND_REGISTRY)
-            compound_parameters = validate_mapping(
-                compound["parameters"], label="Compound parameters"
-            )
-            ensemble = validate_mapping(compound_parameters["ensemble"], label="Ensemble")
+    def _validate_ensemble_configuration(self, parameters: dict[str, object]) -> None:
+        compound = cast(
+            SourceDict, validate_mapping(parameters["compound"], label="Compound")
+        )
+        compound = canonicalize_source_dict(compound, registry=COMPOUND_REGISTRY)
+        compound_parameters = validate_mapping(
+            compound["parameters"], label="Compound parameters"
+        )
+        ensemble = validate_mapping(compound_parameters["ensemble"], label="Ensemble")
         ensemble = canonicalize_source_dict(
             cast(SourceDict, ensemble), registry=ENSEMBLE_REGISTRY
         )
@@ -409,9 +479,7 @@ class ScientificSpec:
             value = unsigned(ensemble_parameters[name], bits=128, name=name)
             if unsigned(sequence[name], bits=128, name=name) != value:
                 raise ValueError(f"Ensemble and manifest {name} must match.")
-        expected_keys = {"measurement", "sequences", "failures"}
-        if simulation_type is not SpectralStatisticsSimulation:
-            expected_keys.add("contacts")
+        expected_keys = {"measurement", "sequences", "failures", "contacts"}
         if set(self.manifest.rng) != expected_keys or set(sequence) != {
             "seed",
             "stream",
@@ -448,12 +516,11 @@ class ScientificSpec:
     ) -> ScientificSpec:
         simulation_name = normalize_name(simulation)
         try:
-            simulation_type = SIMULATION_TYPES[simulation_name]
+            allowed, required = SIMULATION_ARGUMENTS[simulation_name]
         except KeyError as exc:
             raise ValueError(f"Unknown simulation {simulation!r}.") from exc
 
         arguments = dict(simulation_arguments)
-        allowed, required = SIMULATION_ARGUMENTS[simulation_name]
         reject_unknown_keys(arguments, allowed, label="simulation argument")
         missing = required - set(arguments)
         if missing:
@@ -471,19 +538,36 @@ class ScientificSpec:
             raise TypeError("`directory` must be a string or Path.")
 
         plot_arguments: dict[str, object] = {}
-        if "spectral_statistics_directory" in arguments:
-            plot_arguments["spectral_statistics_directory"] = arguments.pop(
-                "spectral_statistics_directory"
-            )
+        if "spectral_overlay" in arguments:
+            plot_arguments["spectral_overlay"] = arguments.pop("spectral_overlay")
         ensemble_instance = _build_ensemble(ensemble)
-        if simulation_type is SpectralStatisticsSimulation:
-            if compound:
-                raise ValueError("Spectral statistics does not accept a compound input.")
-            arguments["ensemble"] = ensemble_instance
-        else:
-            arguments["compound"] = _build_compound(
-                compound or {}, ensemble=ensemble_instance
+        if simulation_name == "spectra":
+            if compound is not None:
+                raise ValueError("Spectra do not accept a compound input.")
+            plan = api.plan(
+                ensemble_instance,
+                "spectra",
+                sequence=ensemble_instance.sequence,
+                measurements={"coordinate": "raw", "fields": ("energies",)},
             )
+            validate_capacity(plan, workers=1, count=realizs)
+            request = SpectralRequest(
+                ensemble=dict(ensemble),
+                indices=indices if indices is not None else range(1, realizs + 1),
+                realizs=realizs,
+                plan_id=plan.id,
+            )
+            return cls(
+                manifest=request,
+                tasks=tasks,
+                directory=str(directory),
+                plot=plot,
+                plot_arguments=arguments,
+            )
+        simulation_type = SIMULATION_TYPES[simulation_name]
+        arguments["compound"] = _build_compound(
+            compound or {}, ensemble=ensemble_instance
+        )
         instance = cast(Callable[..., Simulation], simulation_type)(
             realizs=realizs, indices=indices, **arguments
         )
@@ -504,6 +588,9 @@ class ScientificSpec:
             raise ValueError("The scientific specification is missing fields.")
         arguments = dict(value)
         manifest = validate_mapping(arguments["manifest"], label="Simulation manifest")
+        if set(manifest) == set(attrs.fields_dict(SpectralRequest)):
+            arguments["manifest"] = SpectralRequest(**manifest)
+            return cls(**arguments)
         if set(manifest) != set(attrs.fields_dict(SimulationManifest)):
             raise ValueError("Manifest fields do not match the required structure.")
         arguments["manifest"] = cast(
@@ -519,6 +606,8 @@ class ScientificSpec:
 
     @property
     def indices(self) -> tuple[int, ...]:
+        if isinstance(self.manifest, SpectralRequest):
+            return self.manifest.indices
         parameters = self.manifest.configuration["parameters"]
         return tuple(parameters["indices"])
 
@@ -530,6 +619,8 @@ class ScientificSpec:
         return partition(self.indices, tasks=self.tasks, rank=rank)
 
     def create_simulation(self, *, rank: int | None = None) -> Simulation:
+        if isinstance(self.manifest, SpectralRequest):
+            raise TypeError("Use the spectral measurement plan.")
         if rank is None:
             return self.manifest.create_simulation()
 

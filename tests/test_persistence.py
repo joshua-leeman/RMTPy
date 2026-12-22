@@ -15,15 +15,15 @@ import rmtpy.simulations as simulations
 from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE
 from rmtpy.serialization import json_value, unwrap_json_value
-from rmtpy.simulations import Simulation, SpectralStatisticsSimulation
+from rmtpy.simulations import PartialWidthsStatisticsSimulation, Simulation
 from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY
 from rmtpy.simulations.base_simulation import SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
-from rmtpy.simulations.form_factors import FormFactorsData
 from rmtpy.simulations.histograms import Histogram
 from rmtpy.simulations.partial_widths_statistics.mean_scaled_histogram import (
     MeanScaledHistogram,
 )
+from rmtpy.simulations.resonance_statistics._form_factors import FormFactorsData
 from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
     TransmissionCoefficientsData,
 )
@@ -45,21 +45,17 @@ from tests.support import (
 from tests.test_elastic_enhancement_factor import build as build_enhancement
 
 RUNNERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
-    "spectral": simulations.run_spectral_statistics_simulation,
     "resonance": simulations.run_resonance_statistics_simulation,
     "widths": simulations.run_partial_widths_statistics_simulation,
     "delays": simulations.run_time_delay_statistics_simulation,
     "transmission": simulations.run_transmission_coefficients_simulation,
-    "cdo": simulations.run_cdo_estimate_simulation,
     "correlations": simulations.run_scattering_correlations_simulation,
 }
 LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
-    "spectral": simulations.load_spectral_statistics_simulation,
     "resonance": simulations.load_resonance_statistics_simulation,
     "widths": simulations.load_partial_widths_statistics_simulation,
     "delays": simulations.load_time_delay_statistics_simulation,
     "transmission": simulations.load_transmission_coefficients_simulation,
-    "cdo": simulations.load_cdo_estimate_simulation,
     "correlations": simulations.load_scattering_correlations_simulation,
 }
 
@@ -93,7 +89,7 @@ class PersistenceTests(unittest.TestCase):
             assert_data_equal(self, data, restored)
 
     def test_syk_round_trips_with_and_without_the_former_q_directory(self) -> None:
-        for family in ("spectral", "correlations"):
+        for family in ("correlations",):
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
                 simulation = build_simulation(
                     family, source="SYK", realizs=3, max_degree=0
@@ -189,6 +185,30 @@ class PersistenceTests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     _ = simulation.save(root)
 
+        from rmtpy import api
+
+        source = GOE(num_majoranas=8, seed=123)
+        for family, fields in (
+            ("spectra", dict(fields=("energies",))),
+            ("states", dict(fields=("energies", "populations"), initial=0, times=[1, 0])),
+        ):
+            with tempfile.TemporaryDirectory() as root:
+                spec = api.plan(
+                    source,
+                    family,
+                    sequence=source.sequence,
+                    measurements=dict(coordinate="raw", **fields),
+                )
+                saved = api.save(
+                    api.sample(spec, indices=arguments["indices"], workers=1), store=root
+                )
+                with no_sampling(), no_references():
+                    loaded = api.load(saved.id, store=root)
+                self.assertEqual(
+                    tuple(r.index for r in loaded.rows), arguments["indices"]
+                )
+                self.assertTrue(loaded.valid.all())
+                fingerprints.append(tuple(r.fingerprint for r in loaded.rows))
         self.assertEqual(len(fingerprints), 8)
         self.assertEqual(len(set(fingerprints)), 1)
 
@@ -286,7 +306,7 @@ class PersistenceTests(unittest.TestCase):
                 self.assertTrue(all(directory.is_dir() for directory in directories))
 
     def test_invalid_saved_data_and_manifest_fields_are_rejected(self) -> None:
-        simulation = build_simulation("spectral", max_degree=0)
+        simulation = build_simulation("widths", max_degree=0)
         simulation.execute()
         with tempfile.TemporaryDirectory() as root:
             directory = simulation.save(root)
@@ -296,7 +316,7 @@ class PersistenceTests(unittest.TestCase):
                 manifest = json_mapping(original_text)
                 if kind == "missing":
                     del manifest_section(manifest, "configuration", "parameters")[
-                        "gaussian_window_width_fraction"
+                        "width_indices"
                     ]
                 elif kind == "extra":
                     manifest_section(manifest, "configuration", "parameters")[
@@ -351,7 +371,7 @@ class PersistenceTests(unittest.TestCase):
             with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as root:
                 for index in range(2):
                     simulation = build_simulation(
-                        "spectral",
+                        "widths",
                         seed=10 + index,
                         max_degree=index if mismatch == "configuration" else 0,
                         dtype="complex64"
@@ -371,11 +391,11 @@ class PersistenceTests(unittest.TestCase):
                         elif mismatch == "missing":
                             (directory / next(iter(simulation)).to_path).unlink()
                         elif mismatch == "ambiguous":
-                            other = build_simulation("spectral", seed=88, max_degree=0)
+                            other = build_simulation("widths", seed=88, max_degree=0)
                             other.execute()
                             _ = other.save(Path(root) / "job_1_outputs")
                 with no_sampling(), self.assertRaises(ValueError):
-                    _ = SpectralStatisticsSimulation.aggregate(root)
+                    _ = PartialWidthsStatisticsSimulation.aggregate(root)
         with tempfile.TemporaryDirectory() as root, self.assertRaises(ValueError):
             _ = Simulation.aggregate(root)
 
@@ -383,7 +403,7 @@ class PersistenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             for index in range(2):
                 simulation = build_simulation(
-                    "spectral", seed=index, max_degree=index, realizs=1
+                    "widths", seed=index, max_degree=index, realizs=1
                 )
                 simulation.execute()
                 _ = simulation.save(Path(root) / f"job_{index}_outputs")
@@ -393,7 +413,7 @@ class PersistenceTests(unittest.TestCase):
                 ) as load,
                 self.assertRaisesRegex(ValueError, "incompatible configuration"),
             ):
-                _ = SpectralStatisticsSimulation.aggregate(root)
+                _ = PartialWidthsStatisticsSimulation.aggregate(root)
             load.assert_not_called()
 
     def test_restore_invalidates_caches_and_checks_data_compatibility(self) -> None:
@@ -441,16 +461,22 @@ class PersistenceTests(unittest.TestCase):
                 else:
                     self.assertEqual(restored, seed)
         ensemble = GOE(num_majoranas=4, seed=19, stream=17, dtype="complex64")
-        simulation = SpectralStatisticsSimulation(ensemble=ensemble, realizs=2)
+        from rmtpy.compounds import CompoundEnsemble
+
+        simulation = PartialWidthsStatisticsSimulation(
+            compound=CompoundEnsemble(ensemble=ensemble, num_open_channels=1),
+            width_indices=((0,),),
+            realizs=2,
+        )
         simulation.execute()
         with tempfile.TemporaryDirectory() as root:
             directory = simulation.save(root)
             with no_sampling():
-                restored = SpectralStatisticsSimulation.load(directory)
+                restored = PartialWidthsStatisticsSimulation.load(directory)
             self.assertEqual(
                 restored.manifest.dtype, {"real": "float32", "complex": "complex64"}
             )
-            self.assertEqual(restored.ensemble.sequence, ensemble.sequence)
+            self.assertEqual(restored.compound.ensemble.sequence, ensemble.sequence)
             configuration = deepcopy(restored.manifest.configuration)
             detached = SimulationManifest(
                 configuration=configuration,

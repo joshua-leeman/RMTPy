@@ -18,16 +18,13 @@ from rmtpy.compounds import CompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE, SYK, ManyBodyEnsemble
 from rmtpy.simulations import (
-    CDOEstimateSimulation,
     PartialWidthsStatisticsSimulation,
     ResonanceStatisticsSimulation,
     ScatteringCorrelationsSimulation,
-    SpectralStatisticsSimulation,
     TimeDelayStatisticsSimulation,
     TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.base_data import Data
-from tests.cdo_support import reference_for
 
 type ArchiveArray = np.ndarray[tuple[int, ...], np.dtype[np.generic]]
 type FloatArray = np.ndarray[tuple[int, ...], np.dtype[np.floating]]
@@ -44,25 +41,21 @@ type NumericArray = np.ndarray[
 
 
 type StatisticsSimulation = (
-    SpectralStatisticsSimulation
-    | ResonanceStatisticsSimulation
+    ResonanceStatisticsSimulation
     | PartialWidthsStatisticsSimulation
     | TimeDelayStatisticsSimulation
     | TransmissionCoefficientsSimulation
-    | CDOEstimateSimulation
     | ScatteringCorrelationsSimulation
 )
 type SimulationFamily = Literal[
-    "spectral", "resonance", "widths", "delays", "transmission", "cdo", "correlations"
+    "resonance", "widths", "delays", "transmission", "correlations"
 ]
 
 FAMILIES: tuple[SimulationFamily, ...] = (
-    "spectral",
     "resonance",
     "widths",
     "delays",
     "transmission",
-    "cdo",
     "correlations",
 )
 
@@ -147,17 +140,6 @@ def build_simulation(
             max_spectral_polynomial_degree=max_degree,
         )
     )
-    if family == "spectral":
-        return SpectralStatisticsSimulation(ensemble=ensemble, realizs=realizs)
-    if family == "cdo":
-        return CDOEstimateSimulation(
-            ensemble=ensemble,
-            realizs=realizs,
-            spectral_reference=reference_for(ensemble),
-            initial_state_index=1,
-            coherence_indices=((0, 1), (1, 0), (0, 1)),
-        )
-
     compound = (
         SYKCompoundEnsemble(
             ensemble=ensemble,
@@ -244,13 +226,6 @@ def no_references() -> Iterator[None]:
                         cls, method, side_effect=AssertionError("Unexpected integration.")
                     )
                 )
-        for name in ("cdo_estimate.cdo_estimate_simulation.load_spectral_reference",):
-            stack.enter_context(
-                patch(
-                    "rmtpy.simulations." + name,
-                    side_effect=AssertionError("Unexpected reference calculation."),
-                )
-            )
         yield
 
 

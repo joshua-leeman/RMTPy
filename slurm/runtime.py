@@ -12,7 +12,8 @@ from uuid import uuid4
 
 import attrs
 
-from rmtpy.records import canonical, digest, environment
+from rmtpy.plans import capacity, validate_capacity
+from rmtpy.records import Receipt, canonical, digest, environment
 from rmtpy.simulations import (
     ResonanceStatisticsSimulation,
     Simulation,
@@ -22,7 +23,8 @@ from rmtpy.simulations.enums import ExecutionState
 from rmtpy.simulations.realizations import payload_hash, sample_digest, verify_payloads
 from rmtpy.simulations.resonance_statistics.weisskopf_reference import WeisskopfReference
 
-from .configuration import ScientificSpec
+from . import spectra
+from .configuration import ScientificSpec, SpectralRequest
 
 SPEC_FILE_NAME = "spec.json"
 WORKSPACE_MARKER = ".rmtpy-slurm-workspace"
@@ -66,14 +68,33 @@ def prepare_workspace(
     workspace = Path(work_directory)
     if Path(spec.directory).resolve().is_relative_to(workspace.resolve()):
         raise ValueError("The result must be outside the disposable workspace.")
-    simulation = spec.create_simulation()
-    plan = _plan(spec.manifest)
-    requested = canonical(spec.manifest.configuration)
-    reproduced = canonical(simulation.manifest.configuration)
-    if requested != reproduced or canonical(plan) != canonical(
-        _plan(simulation.manifest)
-    ):
-        raise ValueError("Job description does not reproduce the requested measurement.")
+    simulation = None
+    if isinstance(spec.manifest, SpectralRequest):
+        plan = spec.manifest.plan()
+        plan_id = plan.id
+        if scheduler == "local":
+            validate_capacity(plan, workers=spec.tasks, count=spec.total_realizs)
+        reserve = (
+            capacity(plan, workers=1, count=spec.total_realizs)["storage"]
+            + 8192 * spec.tasks
+        )
+        for root in (workspace, Path(spec.directory)):
+            while not root.exists():
+                root = root.parent
+            if reserve > shutil.disk_usage(root).free:
+                raise OSError("Insufficient space for staged and published spectra.")
+    else:
+        simulation = spec.create_simulation()
+        plan = _plan(spec.manifest)
+        requested = canonical(spec.manifest.configuration)
+        reproduced = canonical(simulation.manifest.configuration)
+        if requested != reproduced or canonical(plan) != canonical(
+            _plan(simulation.manifest)
+        ):
+            raise ValueError(
+                "Job description does not reproduce the requested measurement."
+            )
+        plan_id = digest(plan)
     workspace.mkdir(parents=True)
     _write(workspace / SPEC_FILE_NAME, spec.to_dict())
     reference = None
@@ -91,8 +112,8 @@ def prepare_workspace(
             "job_id": os.environ.get("SLURM_JOB_ID") if scheduler == "slurm" else None,
             "workspace": str(workspace.resolve()),
             "allocation": payload_hash(workspace / SPEC_FILE_NAME),
-            "plan": digest(plan),
-            "sequence": digest(_sequence(spec.manifest)),
+            "plan": plan_id,
+            "sequence": None if simulation is None else digest(_sequence(spec.manifest)),
             "environment": dict(environment()),
             "reference": reference,
         },
@@ -115,7 +136,10 @@ def _load_job(workspace: Path) -> tuple[ScientificSpec, dict]:
     ):
         raise ValueError("Workspace, job or allocation changed after preparation.")
     spec = ScientificSpec.from_json(path.read_text(encoding="utf-8"))
-    if job["plan"] != digest(_plan(spec.manifest)) or job["sequence"] != digest(
+    if isinstance(spec.manifest, SpectralRequest):
+        if job["plan"] != spec.manifest.plan().id or job["sequence"] is not None:
+            raise ValueError("Spectral plan changed after preparation.")
+    elif job["plan"] != digest(_plan(spec.manifest)) or job["sequence"] != digest(
         _sequence(spec.manifest)
     ):
         raise ValueError("Scientific plan changed after preparation.")
@@ -123,7 +147,10 @@ def _load_job(workspace: Path) -> tuple[ScientificSpec, dict]:
         raise ValueError("The result must be outside the disposable workspace.")
     directories = {PRODUCTION_DIRECTORY_NAME, EMPTY_DIRECTORY_NAME}
     allowed = {SPEC_FILE_NAME, WORKSPACE_MARKER, "merge-errors.log"} | directories
-    if spec.manifest.simulation_class is ResonanceStatisticsSimulation:
+    if (
+        isinstance(spec.manifest, SimulationManifest)
+        and spec.manifest.simulation_class is ResonanceStatisticsSimulation
+    ):
         if job["reference"] != payload_hash(workspace / REFERENCE_FILE):
             raise ValueError("Shared Weisskopf reference changed after preparation.")
         allowed.add(REFERENCE_FILE)
@@ -233,6 +260,10 @@ def _run_rank(workspace: Path, rank: int, tasks: int, *, scheduler: str) -> Path
     try:
         if dict(environment()) != job["environment"]:
             raise ValueError("Worker numerical environment changed after preparation.")
+        if isinstance(spec.manifest, SpectralRequest):
+            receipt = spectra.measure_rank(spec.manifest, directory, job, rank, assigned)
+            _write(directory / COMPLETE_MARKER, receipt)
+            return directory
         if assigned:
             simulation = spec.create_simulation(rank=rank)
             if digest(_plan(simulation.manifest)) != job["plan"]:
@@ -268,9 +299,10 @@ def _run_rank(workspace: Path, rank: int, tasks: int, *, scheduler: str) -> Path
 
 def _validate_production_ranks(
     workspace: Path, spec: ScientificSpec, job: dict
-) -> list[dict]:
+) -> list[Receipt] | list[dict]:
     expected = {PRODUCTION_DIRECTORY_NAME: set(), EMPTY_DIRECTORY_NAME: set()}
     receipts = []
+    plan = spec.manifest.plan() if isinstance(spec.manifest, SpectralRequest) else None
     for rank in range(spec.tasks):
         assigned = spec.assigned_indices(rank)
         parent = PRODUCTION_DIRECTORY_NAME if assigned else EMPTY_DIRECTORY_NAME
@@ -283,6 +315,19 @@ def _validate_production_ranks(
         payloads = _files(directory)
         if not isinstance(receipt, dict) or receipt.get("payloads") != payloads:
             raise ValueError(f"Rank {rank} payloads changed after worker completion.")
+        if plan is not None:
+            receipts.append(
+                spectra.read_receipt(
+                    directory,
+                    job,
+                    rank,
+                    assigned,
+                    payloads,
+                    receipt,
+                    plan.dimension,
+                )
+            )
+            continue
         manifest = None
         if assigned:
             manifests = list(directory.rglob(MANIFEST_FILE_NAME))
@@ -331,46 +376,10 @@ def merge_production(work_directory: str | Path, /) -> Path:
     spec, job = _load_job(workspace)
     try:
         receipts = _validate_production_ranks(workspace, spec, job)
-        parameters = spec.manifest.configuration["parameters"]
-        theory_policy = parameters.get("compute_theory")
-        if theory_policy is not None and not isinstance(theory_policy, bool):
-            raise TypeError("The aggregation theory policy must be a boolean.")
-        aggregate = Simulation.aggregate(
-            workspace / PRODUCTION_DIRECTORY_NAME, compute_theory=theory_policy
-        )
-        (sequence,) = aggregate.manifest.rng["sequences"]
-        if (
-            aggregate.execution_state is not ExecutionState.COMPLETE
-            or canonical(aggregate.manifest.configuration)
-            != canonical(spec.manifest.configuration)
-            or digest(_plan(aggregate.manifest)) != job["plan"]
-            or sequence["environment"] != job["environment"]
-        ):
-            raise ValueError("Aggregate differs from the prepared job.")
-        draws = sequence["draws"]
-        probes = digest(aggregate.manifest.rng["probes"])
-        start = 0
-        for receipt in receipts:
-            if receipt["count"] and receipt["probes"] != probes:
-                raise ValueError("Aggregate probe values differ from the workers.")
-            end = start + receipt["count"]
-            if digest(draws[start:end]) != receipt["inputs"]:
-                raise ValueError("Aggregate evidence differs from the workers.")
-            start = end
-        if start != len(draws):
-            raise ValueError("Unexpected aggregate membership.")
-        aggregate.manifest.execution["distributed"] = {
-            "scheduler": job["scheduler"],
-            "job_id": job["job_id"],
-            "attempt": job["attempt"],
-            "tasks": spec.tasks,
-            "total_realizs": spec.total_realizs,
-            "receipts": receipts,
-        }
-        destination = _publish(aggregate, Path(spec.directory))
-        if spec.plot:
-            aggregate.plot(destination, **spec.plot_arguments)
-        verify_payloads(aggregate.manifest, destination)
+        if isinstance(spec.manifest, SpectralRequest):
+            destination = spectra.merge(workspace, spec, job, receipts)
+        else:
+            destination = _merge_summaries(workspace, spec, job, receipts)
         if _load_job(workspace)[1] != job:
             raise ValueError("Workspace changed before cleanup.")
     except Exception as error:
@@ -378,6 +387,52 @@ def merge_production(work_directory: str | Path, /) -> Path:
             print(type(error).__name__, str(error), file=log)
         raise
     shutil.rmtree(workspace)
+    return destination
+
+
+def _merge_summaries(
+    workspace: Path, spec: ScientificSpec, job: dict, receipts: list[dict]
+) -> Path:
+    parameters = spec.manifest.configuration["parameters"]
+    theory_policy = parameters.get("compute_theory")
+    if theory_policy is not None and not isinstance(theory_policy, bool):
+        raise TypeError("The aggregation theory policy must be a boolean.")
+    aggregate = Simulation.aggregate(
+        workspace / PRODUCTION_DIRECTORY_NAME, compute_theory=theory_policy
+    )
+    (sequence,) = aggregate.manifest.rng["sequences"]
+    if (
+        aggregate.execution_state is not ExecutionState.COMPLETE
+        or canonical(aggregate.manifest.configuration)
+        != canonical(spec.manifest.configuration)
+        or digest(_plan(aggregate.manifest)) != job["plan"]
+        or sequence["environment"] != job["environment"]
+    ):
+        raise ValueError("Aggregate differs from the prepared job.")
+    draws = sequence["draws"]
+    probes = digest(aggregate.manifest.rng["probes"])
+    start = 0
+    for receipt in receipts:
+        if receipt["count"] and receipt["probes"] != probes:
+            raise ValueError("Aggregate probe values differ from the workers.")
+        end = start + receipt["count"]
+        if digest(draws[start:end]) != receipt["inputs"]:
+            raise ValueError("Aggregate evidence differs from the workers.")
+        start = end
+    if start != len(draws):
+        raise ValueError("Unexpected aggregate membership.")
+    aggregate.manifest.execution["distributed"] = {
+        "scheduler": job["scheduler"],
+        "job_id": job["job_id"],
+        "attempt": job["attempt"],
+        "tasks": spec.tasks,
+        "total_realizs": spec.total_realizs,
+        "receipts": receipts,
+    }
+    destination = _publish(aggregate, Path(spec.directory))
+    if spec.plot:
+        aggregate.plot(destination, **spec.plot_arguments)
+    verify_payloads(aggregate.manifest, destination)
     return destination
 
 

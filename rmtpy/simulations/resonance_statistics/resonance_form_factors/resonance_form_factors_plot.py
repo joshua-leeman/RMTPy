@@ -1,7 +1,7 @@
 import dataclasses
 from typing import ClassVar
 
-from ...form_factors import FormFactorsPlot, UnfoldedFormFactorsPlot
+from .._form_factors import FormFactorsPlot, UnfoldedFormFactorsPlot
 
 
 @dataclasses.dataclass(kw_only=True, eq=False, weakref_slot=False)

@@ -9,7 +9,7 @@ import numpy as np
 from scipy.special import jn_zeros
 
 from rmtpy.simulations.base_plot import Plot
-from rmtpy.simulations.form_factors import FormFactorsData
+from rmtpy.simulations.resonance_statistics._form_factors import FormFactorsData
 from rmtpy.simulations.resonance_statistics.resonance_form_factors import (
     ResonanceFormFactorsPlot,
     UnfoldedResonanceFormFactorsPlot,

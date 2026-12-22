@@ -47,13 +47,13 @@ def load_time_delay_statistics_simulation(
 def plot_time_delay_statistics_simulation(
     *,
     directory: str | Path,
-    spectral_statistics_directory: str | Path | None = None,
+    spectral_overlay: dict | None = None,
     show_uncertainty: bool = True,
 ) -> None:
     simulation = load_time_delay_statistics_simulation(directory=directory)
     simulation.plot(
         directory,
-        spectral_statistics_directory=spectral_statistics_directory,
+        spectral_overlay=spectral_overlay,
         show_uncertainty=show_uncertainty,
     )
 
@@ -70,7 +70,7 @@ def run_time_delay_statistics_simulation(
     delay_num_bins: int = 100,
     directory: str | Path = DEFAULT_OUTPUT_ROOT,
     plot: bool = False,
-    spectral_statistics_directory: str | Path | None = None,
+    spectral_overlay: dict | None = None,
     show_uncertainty: bool = True,
 ) -> TimeDelayStatisticsSimulation:
     simulation = TimeDelayStatisticsSimulation(
@@ -88,7 +88,7 @@ def run_time_delay_statistics_simulation(
     if plot:
         simulation.plot(
             destination_directory,
-            spectral_statistics_directory=spectral_statistics_directory,
+            spectral_overlay=spectral_overlay,
             show_uncertainty=show_uncertainty,
         )
 
@@ -302,7 +302,7 @@ class TimeDelayStatisticsSimulation(CouplingSweepSimulation[TimeDelayStatisticsR
         directory: str | Path,
         /,
         *,
-        spectral_statistics_directory: str | Path | None = None,
+        spectral_overlay: dict | None = None,
         show_uncertainty: bool = True,
     ) -> None:
         if self.execution_state is not ExecutionState.COMPLETE:
@@ -315,9 +315,9 @@ class TimeDelayStatisticsSimulation(CouplingSweepSimulation[TimeDelayStatisticsR
 
         spectral_form_factors = None
 
-        if spectral_statistics_directory is not None:
-            spectral_form_factors = SpectralFormFactorsOverlay.from_directory(
-                directory=spectral_statistics_directory,
+        if spectral_overlay is not None:
+            spectral_form_factors = SpectralFormFactorsOverlay.open(
+                **spectral_overlay,
                 ensemble=self.compound.ensemble,
             )
             for data in self:

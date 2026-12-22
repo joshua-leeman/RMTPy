@@ -1,0 +1,473 @@
+import numpy as np
+import psutil
+
+from ..draws import Draw, check_input, component_digest
+from ..power import trace_amplitude
+from ..records import Observation, Plan, Run, StateResult
+from ..solves import eigensystem
+from ..theory import spectra, states
+from .state_statistics import joint_statistics
+
+
+def _partner(plan):
+    if plan.generation.multiplicity != 2:
+        return None
+    if plan.generation.law == "SYK":
+        flip = sum(
+            1 << bit for bit in range(0, plan.generation.num_majoranas // 2 - 1, 2)
+        )
+        return plan.initial ^ flip
+    return (plan.initial + plan.dimension // 2) % plan.dimension
+
+
+def _precision(native, evolution):
+    if evolution == "native":
+        return np.dtype(native)
+    if evolution == "mixed":
+        return np.dtype("float32" if np.dtype(native) == np.float64 else "float64")
+    raise ValueError("Use native or mixed evolution")
+
+
+def amplitudes(levels, vectors, *, initial_index, times, tile, evolution="native"):
+    dimension = len(levels)
+    if (
+        not 0 <= initial_index < dimension
+        or type(initial_index) is not int
+        or type(tile) is not int
+        or tile < 1
+        or vectors.shape != (dimension, dimension)
+        or vectors.dtype.char not in "fdFD"
+        or not np.isfinite(vectors).all()
+        or levels.shape != (dimension,)
+        or levels.dtype.kind not in "iuf"
+    ):
+        raise ValueError("Invalid basis seed, eigensystem or tile size")
+    times = np.asarray(times)
+    if times.ndim != 1 or times.size == 0 or times.dtype.kind not in "iuf":
+        raise ValueError("Supply a nonempty vector of physical times")
+    energies = levels.astype(float)
+    precision = _precision(vectors.real.dtype, evolution)
+    dtype = np.dtype(precision.char.upper())
+    V = np.asarray(
+        vectors, dtype=dtype if np.iscomplexobj(vectors) else precision, order="F"
+    )
+    initial = V[initial_index].conj().copy()
+    roundoff = max(np.finfo(vectors.real.dtype).eps, np.finfo(precision).eps)
+    if abs(np.vdot(initial, initial) - 1) > 64 * dimension * roundoff:
+        raise FloatingPointError("evolution")
+    shape = dimension, min(tile, len(times))
+    phases = np.empty(shape, dtype=np.complex128, order="F")
+    weights = np.empty(shape, dtype=dtype, order="F")
+    psi = np.empty_like(weights)
+    for start in range(0, len(times), tile):
+        interval = slice(start, start + tile)
+        t = times[interval].astype(float)
+        phase = phases[:, : len(t)]
+        phase.real.fill(0)
+        with np.errstate(invalid="ignore", over="ignore"):
+            np.multiply(-energies[:, None], t, out=phase.imag)
+        if not np.isfinite(phase).all():
+            raise FloatingPointError("nonfinite_phase")
+        np.exp(phase, out=phase)
+        weighted = weights[:, : len(t)]
+        np.multiply(phase, initial[:, None], out=weighted)
+        state = psi[:, : len(t)]
+        if np.iscomplexobj(V):
+            np.matmul(V, weighted, out=state)
+        else:
+            np.matmul(V, weighted.real, out=state.real)
+            np.matmul(V, weighted.imag, out=state.imag)
+        yield interval, state.copy()
+
+
+def populations(levels, vectors, *, initial_index, times, tile=128, evolution="native"):
+    result = np.empty((len(levels), len(times)))
+    completed = 0
+    for interval, state in amplitudes(
+        levels,
+        vectors,
+        initial_index=initial_index,
+        times=times,
+        tile=tile,
+        evolution=evolution,
+    ):
+        if (
+            interval != slice(completed, completed + tile)
+            or state.shape != result[:, interval].shape
+        ):
+            raise FloatingPointError("evolution")
+        completed += state.shape[1]
+        result[:, interval] = abs(state.astype(np.complex128, copy=False)) ** 2
+    if completed != len(times):
+        raise FloatingPointError("evolution")
+    if not np.isfinite(result).all():
+        raise FloatingPointError("nonfinite_population")
+    precision = _precision(vectors.real.dtype, evolution)
+    roundoff = max(np.finfo(vectors.real.dtype).eps, np.finfo(precision).eps)
+    if np.any(abs(result.sum(axis=0) - 1) > 64 * len(levels) * roundoff):
+        raise FloatingPointError("evolution")
+    return result
+
+
+def measure(draw: Draw, *, plan: Plan, workspace=None) -> Observation:
+    if plan.experiment != "states" or workspace is not None:
+        raise ValueError("Require a local state plan with owned evolution buffers")
+    check_input(draw, plan)
+    matrix = draw.matrix
+    original = matrix.copy(order="F")
+    scale = float(np.abs(matrix).max())
+    solved = eigensystem(matrix, vectors=True)
+    reason = solved.reason
+    residual = None
+    if reason == "ok":
+        V = solved.vectors
+        residual = float(abs(original @ V - V * solved.energies).max())
+        del original
+        energies = (solved.energies if draw.levels is None else draw.levels).astype(float)
+        try:
+            p = populations(
+                energies,
+                V,
+                initial_index=plan.initial,
+                times=plan.times,
+                tile=plan.tile,
+                evolution=plan.evolution,
+            )
+        except FloatingPointError as error:
+            reason = str(error)
+        else:
+            partner = _partner(plan)
+            leakage = np.zeros(len(plan.times)) if partner is None else p[partner].copy()
+            norm_error = p.sum(axis=0) - 1
+            origin = np.asarray(plan.times) == 0
+            if energies[0] == energies[-1]:
+                origin[:] = True
+            p[:, origin] = 0
+            p[plan.initial, origin] = 1
+    if reason != "ok":
+        energies = np.full(plan.dimension, np.nan)
+        p = np.full((plan.dimension, len(plan.times)), np.nan)
+        leakage = norm_error = np.full(len(plan.times), np.nan)
+    return Observation(
+        index=draw.index,
+        fingerprint=draw.fingerprint,
+        energies=energies,
+        key_digest=component_digest(draw.key),
+        status=solved.status,
+        reason=reason,
+        scale=scale,
+        residual=residual,
+        populations=p,
+        leakage=leakage,
+        norm_error=norm_error,
+        coefficient_fingerprint=draw.coefficient_fingerprint,
+        frame_digest=component_digest(draw.frame_key)
+        if draw.frame_key is not None
+        else None,
+        frame_fingerprint=draw.frame_fingerprint,
+    )
+
+
+def _powers(rows, times, generation):
+    powers = np.empty((len(rows), len(times)))
+    for i, row in enumerate(rows):
+        trace = trace_amplitude(
+            row.energies,
+            times=times,
+            window=None,
+            multiplicity=generation.multiplicity,
+            widths=None,
+        )
+        powers[i] = abs(trace) ** 2 / generation.dimension**2
+        if row.energies[0] == row.energies[-1]:
+            powers[i] = 1
+    return powers
+
+
+def _frame(generation):
+    if generation.law == "SYK":
+        return {0: "GUE", 1: "GOE", 2: "GUE", 4: "GSE"}[generation.model.dyson_index]
+    return generation.frame or generation.law
+
+
+def _reference_power(generation, frame, times):
+    if generation.dimension == generation.multiplicity:
+        return np.ones_like(times)
+    if generation.law == "Poisson":
+        return spectra.poisson_power(
+            times,
+            dimension=generation.dimension,
+            multiplicity=generation.multiplicity,
+            radius=generation.radius,
+        )[0]
+    return spectra.full_power(
+        times,
+        symmetry=frame,
+        dimension=generation.dimension,
+        coordinate="raw",
+        radius=generation.radius,
+    )
+
+
+def _cohorts(run, reference):
+    if reference is not None and (
+        reference.plan.generation != run.plan.generation
+        or reference.plan.experiment == "states"
+        and reference.plan.measurement_id != run.plan.measurement_id
+    ):
+        raise ValueError(
+            "Incompatible reference generation, preparation, precision or grid"
+        )
+    environments = {}
+    for cohort in (run, reference):
+        if cohort is None:
+            continue
+        sequences = {a.attempt: a.plan.sequence for a in cohort.allocations}
+        for receipt in cohort.receipts:
+            sequence = sequences[receipt.attempt]
+            if (
+                environments.setdefault(sequence, receipt.environment)
+                != receipt.environment
+            ):
+                raise ValueError(
+                    "Inconsistent numerical environment on a shared sequence"
+                )
+    state = dict(run.indexed_rows())
+    ref = {} if reference is None else dict(reference.indexed_rows())
+    for key in state.keys() & ref.keys():
+        a, b = state[key], ref[key]
+        if (
+            a.fingerprint != b.fingerprint
+            or a.frame_fingerprint != b.frame_fingerprint
+            or a.coefficient_fingerprint != b.coefficient_fingerprint
+            or a.valid != b.valid
+            or reference.plan.experiment != "states"
+            or not np.array_equal(a.energies, b.energies, equal_nan=True)
+            or not np.array_equal(a.populations, b.populations, equal_nan=True)
+        ):
+            raise ValueError(
+                "Shared keys require identical state rows from the same vector solve"
+            )
+    return [
+        {key: row for key, row in cohort.items() if row.valid} for cohort in (state, ref)
+    ]
+
+
+def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
+    plan = run.plan
+    generation = plan.generation
+    frame = _frame(generation)
+    partner = _partner(plan)
+    if plan.experiment != "states":
+        raise ValueError("A measured population run is required")
+    if law and frame not in ("GOE", "GUE", "GSE"):
+        raise ValueError("No invariant prediction verified for this frame")
+    state, ref = _cohorts(run, reference)
+    n, m = len(state), len(ref)
+    if not n or (reference is not None and not m):
+        raise ValueError("No successful rows in a required cohort")
+    intersection = sorted(state.keys() & ref.keys())
+    treatment = None
+    if reference is not None:
+        treatment = (
+            "paired"
+            if len(intersection) == n == m
+            else "partial"
+            if intersection
+            else "independent"
+        )
+    times = np.asarray(plan.times)
+    dimension = plan.dimension
+    precision = _precision(generation.precision, plan.evolution)
+    details = dict(
+        initial=plan.initial,
+        partner=partner,
+        evolution=plan.evolution,
+        multiplication=precision.name,
+        phases="complex128",
+        accumulation="float64",
+        tile=plan.tile,
+        frame=frame,
+        law=law,
+        overlap=treatment,
+        intersection=[list(k) for k in intersection],
+        reference_retained=m,
+        failed_rows=[
+            [list(key), row.reason] for key, row in run.indexed_rows() if not row.valid
+        ],
+        calibration="ordinary complete raw power at physical time",
+        uncertainty="stratified delete-one with fixed stratum sizes; descriptive at boundaries and cusps",
+        missing="SE needs two draws per contributing stratum and finite deletions; ratios need positive baselines",
+        norm_error="signed norm squared minus one before exact origin or common phase",
+        energy_error="max component residual of matrix solve, auxiliary frame for Poisson",
+        leakage="raw partner mass retained before exact origin; unresolved partner leakage masks KL",
+        distance="diagonal ensemble mean under basis symmetry, estimated from populations",
+        assumptions="invariant frame independent of energies, real basis seed for GOE",
+    )
+    if generation.law == "SYK":
+        details["assumptions"] = (
+            "scalar random-matrix benchmark"
+            if scalar
+            else "partner-aware random-matrix benchmark"
+        )
+        details["distance"] = (
+            "diagonal ensemble mean from Majorana monomial sign symmetry"
+        )
+        if generation.q == 2:
+            details["assumptions"] += " using GUE as a comparison only for quadratic SYK"
+    if not law:
+        details["assumptions"] = "fixed basis population measurement"
+    if compare:
+        details["compare"] = compare
+    if law == "analytical" or compare:
+        details["spectral_model"] = (
+            "independent uniform blocks"
+            if generation.law == "Poisson"
+            else "semicircle plus bulk approximation"
+        )
+    if generation.dimension == generation.multiplicity and (
+        law == "analytical" or compare
+    ):
+        details["spectral_model"] = "sole doublet common phase"
+    if partner is not None:
+        split = max(
+            float(np.max(row.energies[1::2] - row.energies[::2]))
+            for row in state.values()
+        )
+        details["max_doublet_splitting"] = split
+        details["unresolved_blocks"] = [
+            list(key)
+            for key, row in state.items()
+            if np.any(np.diff(row.energies)[1::2] <= 2 * (row.residual or 0))
+        ]
+
+    def prediction(power):
+        q = states.populations(
+            power,
+            dimension=dimension,
+            initial_index=plan.initial,
+            frame=frame,
+            partner=partner,
+        )
+        if scalar and partner is not None:
+            seed = q[plan.initial].copy()
+            q[:] = (1 - seed) / (dimension - 1)
+            q[plan.initial] = seed
+        return q
+
+    scratch = 128 * (n * dimension + m + 80 * dimension)
+    available = psutil.virtual_memory().available - 3 * 8 * (20 * dimension + 100) * len(
+        times
+    )
+    tile = min(plan.tile, available // scratch)
+    if tile < 1:
+        raise MemoryError("State inference exceeds available local memory")
+    values = {}
+    for start in range(0, len(times), tile):
+        interval = slice(start, start + tile)
+        t = times[interval]
+        rows = np.stack([row.populations[:, interval] for row in state.values()])
+        powers = _powers(ref.values(), t, generation) if ref else None
+        fixed = None
+        if law == "analytical":
+            fixed = _reference_power(generation, frame, t)
+        elif law == "fixed":
+            fixed, powers = powers.mean(axis=0), None
+        batch = joint_statistics(
+            rows,
+            initial=plan.initial,
+            partner=partner,
+            state_ids=list(state),
+            powers=powers,
+            reference_ids=list(ref) if powers is not None else (),
+            fixed=fixed,
+            predict=prediction if law else None,
+            compare=prediction(_reference_power(generation, frame, t))
+            if compare
+            else None,
+        )
+        for key, batch_values in batch.items():
+            if key not in values:
+                values[key] = np.empty((*batch_values.shape[:-1], len(times)))
+            values[key][..., interval] = batch_values
+    max_energy = max(float(abs(row.energies).max()) for row in state.values())
+    max_residual = max(row.residual or 0.0 for row in state.values())
+    values["phase_per_relative_epsilon"] = (
+        abs(times) * max_energy * float(np.finfo(generation.precision).eps)
+    )
+    values["residual_times_time"] = abs(times) * max_residual
+    details["observations_above_one"] = [
+        [list(k), np.flatnonzero((r.populations > 1).any(axis=0)).tolist()]
+        for k, r in state.items()
+        if (r.populations > 1).any()
+    ]
+    if partner is not None:
+        values["max_split_phase"] = abs(times) * split
+    if law:
+        details["invalid_prediction"] = np.flatnonzero(
+            ~np.isfinite(values["predicted_survival"])
+        ).tolist()
+        details["invalid_reason"] = "nonphysical or singular power, or split sole doublet"
+        details["divergent_kl"] = np.flatnonzero(np.isinf(values["kl"])).tolist()
+        details["unresolved_kl"] = np.flatnonzero(
+            np.isnan(values["kl"]) & np.isfinite(values["predicted_survival"])
+        ).tolist()
+    return StateResult(
+        parent_id=run.id,
+        membership=run.membership,
+        generation=generation,
+        retained=n,
+        times=times,
+        method="states-" + (law or "populations") + "-v3",
+        kind="prediction" if law else "estimate",
+        details=details,
+        values=values,
+        reference_ids=()
+        if reference is None or reference.id == run.id
+        else (reference.id,),
+    )
+
+
+def estimate(run: Run, *, statistic, uncertainty: str) -> StateResult:
+    if statistic != {"kind": "populations"} or uncertainty != "delete_draw":
+        raise ValueError("Request populations with whole-draw deletion")
+    return _evaluate(run)
+
+
+def predict(run: Run, *, model, reference: Run | None) -> StateResult:
+    law = model.get("law")
+    if law not in ("measured", "fixed", "analytical"):
+        raise ValueError("Choose measured, fixed or analytical calibration")
+    keys = {"law"}
+    scalar = False
+    if run.plan.generation.law == "SYK":
+        scalar = model.get("benchmark", "scalar") == "scalar"
+        if "benchmark" in model:
+            keys.add("benchmark")
+            if not scalar and (
+                model["benchmark"] != "partner" or run.plan.generation.multiplicity != 2
+            ):
+                raise ValueError("Specify scalar or a paired-sector partner benchmark")
+    if reference is not None:
+        keys.add("reference_id")
+        if (
+            law == "analytical"
+            or not isinstance(reference, Run)
+            or reference.id != model.get("reference_id")
+        ):
+            raise ValueError("Identify the exact measured reference run")
+    if "compare" in model:
+        if model["compare"] != "analytical" or law == "analytical":
+            raise ValueError(
+                "Compare a measured calibration with its analytical benchmark"
+            )
+        keys.add("compare")
+    if set(model) != keys:
+        raise ValueError(
+            "Use the measured physical times, raw energies and complete trace"
+        )
+    if reference is None and law != "analytical":
+        reference = run
+    return _evaluate(
+        run, law=law, reference=reference, scalar=scalar, compare=model.get("compare")
+    )

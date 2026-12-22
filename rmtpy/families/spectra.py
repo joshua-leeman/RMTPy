@@ -1,135 +1,362 @@
-import numpy as np
+from dataclasses import dataclass
 
-from ..draws import Draw, component_digest, level_fingerprint, matrix_fingerprint
-from ..power import estimate_power, trace_amplitude
+import attrs
+import numpy as np
+import psutil
+
+from ..coordinates import CountReference, distinct_gaps, map_levels
+from ..draws import Draw, check_input, component_digest
+from ..plans import ensemble_for
+from ..power import (
+    common_weights,
+    estimate_power,
+    level_weights,
+    trace_amplitude,
+    window_spec,
+)
 from ..records import Estimate, Observation, Plan, Prediction, Run
 from ..solves import eigensystem
-from ..theory.spectra import poisson_power
+from ..theory.spectra import (
+    bulk_connected,
+    full_power,
+    gaussian_bulk,
+    poisson_power,
+    uniform_window,
+)
 
 
 def measure(draw: Draw, *, plan: Plan, workspace: None = None) -> Observation:
-    if workspace is not None:
-        raise ValueError("Raw spectra do not use a shared workspace")
-    if draw.sequence != plan.sequence:
-        raise ValueError("Draw does not belong to this plan")
-
-    if plan.generation.law == "GUE":
-        matrix = draw.matrix
-        if (
-            matrix is None
-            or matrix.shape != (plan.dimension, plan.dimension)
-            or draw.key != plan.sequence.key(draw.index, 1)
-            or matrix_fingerprint(matrix) != draw.fingerprint
-        ):
-            raise ValueError("Missing or changed GUE input")
-        scale = max(float(np.abs(column).max()) for column in matrix.T)
-        spectrum = eigensystem(matrix, vectors=False)
-        return Observation(
-            index=draw.index,
-            fingerprint=draw.fingerprint,
-            energies=spectrum.energies,
-            key_digest=component_digest(draw.key),
-            status=spectrum.status,
-            reason=spectrum.reason,
-            scale=scale,
-        )
-
-    levels = draw.levels
-    if (
-        levels is None
-        or levels.shape != (plan.dimension,)
-        or levels.dtype != np.float64
-        or draw.key != plan.sequence.key(draw.index, 3)
-        or draw.frame_key != plan.sequence.key(draw.index, 4)
-        or level_fingerprint(levels) != draw.fingerprint
-        or not np.isfinite(levels).all()
-        or np.any(levels[:-1] > levels[1:])
-        or not np.array_equal(levels[::2], levels[1::2])
-    ):
-        raise ValueError("Missing or changed paired levels")
+    if workspace is not None or plan.experiment != "spectra":
+        raise ValueError("Require a spectrum plan without additional workspace")
+    check_input(draw, plan)
+    if draw.levels is None:
+        scale = max(float(np.abs(column).max()) for column in draw.matrix.T)
+        spectrum = eigensystem(draw.matrix, vectors=False)
+        levels, status, reason = spectrum.energies, spectrum.status, spectrum.reason
+    else:
+        levels, status, reason = draw.levels, None, "ok"
+        scale = float(np.abs(levels).max())
     return Observation(
         index=draw.index,
         fingerprint=draw.fingerprint,
-        energies=levels,
+        energies=levels.astype(float, copy=False),
         key_digest=component_digest(draw.key),
-        status=None,
-        reason="ok",
-        scale=float(np.abs(levels).max()),
-        frame_digest=component_digest(draw.frame_key),
+        status=status,
+        reason=reason,
+        scale=scale,
+        frame_digest=component_digest(draw.frame_key) if draw.frame_key else None,
+        coefficient_fingerprint=draw.coefficient_fingerprint,
     )
 
 
-def _time_grid(times) -> np.ndarray:
+def _time_grid(times):
     values = np.asarray(times)
     if values.dtype.kind not in "iuf" or values.ndim != 1 or not values.size:
-        raise ValueError("Supply physical times as a nonempty real vector")
+        raise ValueError("Supply times as a nonempty real vector")
     grid = values.astype(np.float64)
     if not np.isfinite(grid).all():
-        raise ValueError("Supply finite physical times")
+        raise ValueError("Supply finite times")
     return grid
+
+
+def _reference(generation, degree):
+    if degree is not None and (type(degree) is not int or degree < 1):
+        raise ValueError("Require a positive integer fit degree")
+    density = ensemble_for(generation).spectral_density
+    return CountReference(attrs.evolve(density, max_polynomial_degree=degree or 0))
+
+
+def _mapped(rows, coordinate, degree, eligible):
+    if coordinate not in ("raw", "ensemble", "fit") or (coordinate == "fit") != (
+        degree is not None
+    ):
+        raise ValueError("Specify raw, ensemble or fit with degree")
+    generation = rows.plan.generation
+    reference = None if coordinate == "raw" else _reference(generation, degree)
+    observations = rows.rows
+    if reference is not None:
+        k = reference.density.max_polynomial_degree + 1
+        interpolation = (
+            64 * k * (reference.density.num_lerp_pts + generation.dimension + k)
+        )
+        fitted = 128 * len(observations) * (generation.dimension + k)
+        if interpolation + fitted > psutil.virtual_memory().available:
+            raise MemoryError("Spectral coordinate workspace exceeds available memory")
+    if eligible is None:
+        eligible = range(len(observations))
+    selection = set(eligible)
+    if len(selection) != len(eligible) or any(
+        type(i) is not int or not 0 <= i < len(observations) for i in selection
+    ):
+        raise ValueError("Require unique positions in the parent run")
+    excluded = []
+    mapped = {}
+    diagnostics = []
+    for index, row in enumerate(observations):
+        if not row.valid or index not in selection:
+            excluded.append(row.reason if not row.valid else "outside selection")
+            diagnostics.append(None)
+            continue
+        result = map_levels(
+            row.energies,
+            coordinate=coordinate,
+            reference=reference,
+            degree=degree,
+            multiplicity=generation.multiplicity,
+        )
+        excluded.append(result.reason)
+        if result.reason is None:
+            mapped[index] = result.values
+        if coordinate != "raw":
+            diagnostics.append(
+                dict(
+                    coefficients=result.coefficients.tolist(),
+                    mass_residual=result.mass_residual,
+                    minimum_slope=result.minimum_slope,
+                    minimum_polynomial=result.minimum_polynomial,
+                    coordinates=None if result.values is None else result.values.tolist(),
+                )
+            )
+    details = dict(
+        coordinate=coordinate,
+        time_unit="1/E" if coordinate == "raw" else "1/state",
+        degree=degree,
+        excluded=excluded,
+        excluded_count=int(rows.valid.sum()) - len(mapped),
+    )
+    if reference is not None:
+        details.update(
+            basis={"SYK": "Q-Hermite", "Poisson": "Legendre"}.get(
+                generation.law, "Chebyshev U"
+            ),
+            calibration="fixed ensemble density"
+            if degree is None
+            else "per complete row",
+            support=list(reference.density.support),
+            integration="Simpson on equally spaced arcsine angles, PCHIP in energy, zero at E=0",
+            nodes=len(reference.grid),
+            maps=diagnostics,
+        )
+    return mapped, details
+
+
+def _block_diagnostics(mapped, g, times, precision):
+    evidence = []
+    latest = float(np.abs(times).max())
+    for index, x in mapped.items():
+        blocks = x.reshape(-1, g)
+        split = float(np.max(blocks[:, -1] - blocks[:, 0]))
+        gap = float(np.min(blocks[1:, 0] - blocks[:-1, -1])) if len(blocks) > 1 else None
+        evidence.append(
+            dict(
+                position=index,
+                largest_split=split,
+                minimum_interblock_gap=gap,
+                unresolved=gap is not None and gap <= split,
+                split_phase=split * latest,
+                phase_per_relative_epsilon=float(np.abs(x).max())
+                * latest
+                * float(np.finfo(precision).eps),
+            )
+        )
+    return evidence
+
+
+def _weights(levels, window, dimension, g, details):
+    if window is None:
+        details["normalization"] = dimension**2
+        return None, np.ones(len(levels)), dimension**2
+    windows = [level_weights(x, window=window) for x in levels]
+    factors, diagonal, shift = common_weights(windows)
+    total = float(diagonal.sum())
+    norm = dimension * g * total / len(levels) if total else None
+    scale2 = float(np.exp(2 * shift)) if shift is not None else 0.0
+    details.update(
+        normalization=norm * scale2 if norm and scale2 else None,
+        scaled_normalization=norm,
+        log_weight_scale=shift,
+        squared_weights=(scale2 * diagonal).tolist() if scale2 else None,
+        scaled_squared_weights=diagonal.tolist(),
+        nonempty=sum(bool(w.weights.any()) for w in windows),
+        support="unresolved Gaussian scale"
+        if shift is None
+        else "positive"
+        if total
+        else "empty",
+        largest_share=float(diagonal.max() / total) if total else None,
+        effective_rows=total**2 / float(diagonal @ diagonal) if total else None,
+        min_remaining_scaled_weight=float(np.delete(diagonal, diagonal.argmax()).sum())
+        if total
+        else None,
+    )
+    return windows, factors, norm
 
 
 def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
     if (
-        set(statistic) != {"kind", "times", "window"}
-        or statistic["kind"] != "power"
-        or statistic["window"] is not None
+        statistic.get("kind") != "power"
         or uncertainty != "delete_draw"
+        or not {"times", "window"} <= statistic.keys()
+        or statistic.keys()
+        - {"kind", "times", "window", "coordinate", "degree", "eligible", "single"}
     ):
-        raise ValueError("Request raw unwindowed power with whole-draw deletion")
+        raise ValueError("Request spectral power with whole-draw deletion")
     times = _time_grid(statistic["times"])
+    coordinate = statistic.get("coordinate", "raw")
+    mapped, details = _mapped(
+        rows, coordinate, statistic.get("degree"), statistic.get("eligible")
+    )
+    single = statistic.get("single")
+    if single is not None and (type(single) is not int or single not in mapped):
+        raise ValueError("Select a retained row position")
     generation = rows.plan.generation
-    energies = [row.energies for row in rows.rows if row.valid]
+    d, g = generation.dimension, generation.multiplicity
+    window = window_spec(statistic["window"])
+    if 256 * len(times) + 16 * d * len(mapped) > psutil.virtual_memory().available:
+        raise MemoryError("Insufficient room for spectral weights and output grid")
+    arguments = times if window is None else times / g
+    details.update(
+        window=window,
+        argument_divisor=1 if window is None else g,
+        blocks=_block_diagnostics(mapped, g, arguments, generation.precision),
+        single=single,
+    )
+    windows, factors, norm = _weights(mapped.values(), window, d, g, details)
+    common_phase = (
+        None
+        if window is not None
+        else np.array([x[0] == x[-1] for x in mapped.values()], dtype=bool)
+    )
     series = {name: np.empty_like(times) for name in Estimate.arrays if name != "times"}
-    for start in range(0, times.size, 128):
-        tile = slice(start, start + 128)
-        amplitudes = np.empty((len(energies), times[tile].size), dtype=np.complex128)
-        for index, levels in enumerate(energies):
-            amplitudes[index] = trace_amplitude(
-                levels,
+    extra = dict(ordinary_spread=np.full_like(times, np.nan))
+    if single is not None:
+        extra["single"] = np.full_like(times, np.nan)
+        position = list(mapped).index(single)
+    bytes_per_time = 256 * len(mapped) + 64 * d
+    tile_size = min(
+        128, (psutil.virtual_memory().available - 256 * len(times)) // bytes_per_time
+    )
+    if tile_size < 1:
+        raise MemoryError("Insufficient room for spectral inference")
+    for start in range(0, len(times), tile_size):
+        tile = slice(start, start + tile_size)
+        amplitudes = np.empty((len(mapped), times[tile].size), dtype=np.complex128)
+        for i, x in enumerate(mapped.values()):
+            amplitudes[i] = trace_amplitude(
+                x,
                 times=times[tile],
-                window=None,
-                multiplicity=generation.multiplicity,
+                window=None if windows is None else windows[i],
+                multiplicity=g,
                 widths=None,
             )
         power = estimate_power(
             amplitudes,
-            dimension=generation.dimension,
-            window=None,
-            multiplicity=generation.multiplicity,
+            dimension=d,
+            window=windows,
+            multiplicity=g,
             uncertainty=uncertainty,
+            common_phase=common_phase,
         )
         for name, values in series.items():
             values[tile] = getattr(power, name)
+        if norm:
+            powers = np.abs(amplitudes * factors[:, None]) ** 2 / norm
+            if common_phase is not None:
+                powers[common_phase] = 1.0
+            if len(mapped) > 1:
+                extra["ordinary_spread"][tile] = np.std(
+                    powers - powers[0], axis=0, ddof=1
+                )
+            if single is not None:
+                extra["single"][tile] = powers[position]
     return Estimate(
         parent_id=rows.id,
         membership=rows.membership,
         generation=generation,
-        retained=len(energies),
+        retained=len(mapped),
         times=times,
+        coordinate=coordinate,
+        time_unit=details["time_unit"],
+        details=details,
+        extra=extra,
         **series,
     )
 
 
 def predict(rows: Run, *, model, reference: None) -> Prediction:
-    generation = rows.plan.generation
     if (
-        set(model) != {"law", "times"}
-        or model["law"] != "paired_uniform"
-        or generation.law != "Poisson"
-        or generation.frame != "GSE"
-        or reference is not None
+        reference is not None
+        or not {"law", "times"} <= model.keys()
+        or model.keys() - {"law", "times", "coordinate", "window"}
     ):
-        raise ValueError(
-            "Paired uniform prediction requires raw Poisson doublets and no external reference"
-        )
+        raise ValueError("Specify a spectral law and grid without external calibration")
+    generation = rows.plan.generation
+    d, g = generation.dimension, generation.multiplicity
     times = _time_grid(model["times"])
-    ordinary, connected = poisson_power(
-        times,
-        dimension=generation.dimension,
-        multiplicity=generation.multiplicity,
-        radius=generation.radius,
-    )
+    coordinate = model.get("coordinate", "raw")
+    if coordinate not in ("raw", "ensemble"):
+        raise ValueError(
+            "Fitting each spectrum changes fluctuations. No prediction available"
+        )
+    window = window_spec(model.get("window"))
+    law = model["law"]
+    details = dict(window=window, coordinate=coordinate, model=law + "-v3")
+    if law in ("uniform", "paired_uniform"):
+        if generation.law != "Poisson" or (law == "paired_uniform" and g != 2):
+            raise ValueError("Require matching independent uniform energy blocks")
+        radius = generation.radius if coordinate == "raw" else d / 2
+        if window is None:
+            ordinary, connected = poisson_power(
+                times, dimension=d, multiplicity=g, radius=radius
+            )
+        else:
+            ordinary, connected = uniform_window(
+                times, dimension=d, multiplicity=g, radius=radius, window=window
+            )
+        details["assumptions"] = (
+            "Independent uniform blocks, one energy per symmetry block"
+        )
+    elif law == "bulk":
+        ensemble = ensemble_for(generation)
+        symmetry = ensemble.universality_class
+        if symmetry not in ("GOE", "GUE", "GSE") or (
+            coordinate == "raw" and generation.law != symmetry
+        ):
+            raise ValueError("Require a Wigner-Dyson comparison in its density domain")
+        if window is None:
+            parameters = dict(
+                symmetry=symmetry,
+                dimension=d,
+                coordinate=coordinate,
+                radius=generation.radius,
+            )
+            connected = bulk_connected(times, **parameters)
+            ordinary = full_power(times, **parameters)
+            details["assumptions"] = (
+                "Bulk approximation at band center. Unreliable at short times"
+            )
+            details["outside_unit_interval"] = np.flatnonzero(ordinary > 1).tolist()
+            details["log_singularity"] = np.flatnonzero(np.isnan(connected)).tolist()
+        elif (
+            coordinate == "ensemble"
+            and window["kind"] == "gaussian"
+            and window["center"] == 0
+        ):
+            ordinary = np.full_like(times, np.nan)
+            connected = gaussian_bulk(
+                times,
+                dyson_index=ensemble.dyson_index,
+                dimension=d,
+                width=window["width"],
+            )
+            details["assumptions"] = (
+                "Stationary Gaussian convolution at band center, connected only"
+            )
+        else:
+            raise ValueError("No bulk comparison for this window and coordinate")
+    else:
+        raise ValueError("Unknown spectral law")
+    details["argument_divisor"] = 1 if window is None else g
     return Prediction(
         parent_id=rows.id,
         membership=rows.membership,
@@ -138,4 +365,187 @@ def predict(rows: Run, *, model, reference: None) -> Prediction:
         times=times,
         ordinary=ordinary,
         connected=connected,
+        coordinate=coordinate,
+        time_unit="1/E" if coordinate == "raw" else "1/state",
+        details=details,
+    )
+
+
+@dataclass(frozen=True)
+class Histogram:
+    edges: np.ndarray
+    counts: np.ndarray
+    density: np.ndarray
+    se: np.ndarray
+    underflow: np.ndarray
+    overflow: np.ndarray
+    details: dict
+
+    def plot(self, axes):
+        steps = axes.stairs(self.density, self.edges, label=self.details["quantity"])
+        centers = (self.edges[:-1] + self.edges[1:]) / 2
+        axes.errorbar(
+            centers, self.density, yerr=self.se, fmt="none", color=steps.get_edgecolor()
+        )
+        axes.set_xlabel(self.details["units"])
+        axes.set_ylabel(
+            "Conditional density" if self.details["conditional"] else "Density"
+        )
+        if (
+            self.details["quantity"] == "levels"
+            and self.details["coordinate"] == "raw"
+            and axes.get_autoscaley_on()
+        ):
+            axes.set_ylim(
+                0,
+                max(
+                    3.25 / (np.pi * self.details["radius"]),
+                    float(np.max(self.density, initial=0)),
+                ),
+            )
+        return steps
+
+    def export(self, path):
+        _export_analysis(path, self)
+
+
+@dataclass(frozen=True)
+class Coefficients:
+    values: np.ndarray
+    mean: np.ndarray
+    spread: np.ndarray
+    se: np.ndarray
+    grid: np.ndarray
+    reference: np.ndarray
+    mean_profile: np.ndarray
+    details: dict
+
+    def plot(self, axes):
+        axes.set_xlabel("Energy")
+        axes.set_ylabel("Density")
+        return (
+            axes.plot(self.grid, self.reference, label="Reference")[0],
+            axes.plot(self.grid, self.mean_profile, label="Mean signed fit")[0],
+        )
+
+    def export(self, path):
+        _export_analysis(path, self)
+
+
+def _export_analysis(path, result):
+    import json
+
+    arrays = {k: v for k, v in vars(result).items() if k != "details"}
+    np.savez(path, details=json.dumps(result.details, allow_nan=False), **arrays)
+
+
+def coefficient_statistics(rows, *, degree, grid):
+    density = _reference(rows.plan.generation, None if degree == 0 else degree).density
+    grid = _time_grid(grid)
+    values = np.array(
+        [density.compute_variate_coeffs(row.energies) for row in rows.rows if row.valid]
+    )
+    if not len(values):
+        raise ValueError("No complete rows")
+    mean = values.mean(axis=0)
+    spread = values.std(axis=0, ddof=1) if len(values) > 1 else np.full_like(mean, np.nan)
+    details = dict(
+        parent_id=rows.id,
+        membership=rows.membership,
+        degree=degree,
+        units="E",
+        excluded=[None if row.valid else row.reason for row in rows.rows],
+    )
+    return Coefficients(
+        values,
+        mean,
+        spread,
+        spread / np.sqrt(len(values)),
+        grid,
+        density.weight_pdf(grid),
+        density.variate_pdf(grid, coeffs=mean),
+        details,
+    )
+
+
+def histogram(
+    rows,
+    *,
+    edges,
+    quantity="levels",
+    coordinate="raw",
+    degree=None,
+    coefficient=None,
+    conditional=False,
+    eligible=None,
+):
+    edges = np.array(edges, dtype=float, copy=True)
+    if (
+        edges.ndim != 1
+        or len(edges) < 2
+        or not np.isfinite(edges).all()
+        or np.any(np.diff(edges) <= 0)
+    ):
+        raise ValueError("Require finite increasing edges")
+    if quantity not in ("levels", "state_spacings", "distinct_gaps", "coefficient"):
+        raise ValueError("Unknown spectral observation")
+    mapped, details = _mapped(rows, coordinate, degree, eligible)
+    g = rows.plan.generation.multiplicity
+    units = "E" if coordinate == "raw" else "state"
+    if quantity == "coefficient":
+        if coordinate != "raw" or type(coefficient) is not int or coefficient < 0:
+            raise ValueError("Select a coefficient from the complete raw spectrum")
+        density = _reference(rows.plan.generation, coefficient or 1).density
+        units = "1"
+    if quantity in ("state_spacings", "distinct_gaps"):
+        diagnostics = _block_diagnostics(
+            mapped, g, np.array([0.0]), rows.plan.generation.precision
+        )
+        for item in diagnostics:
+            if item["unresolved"]:
+                index = item["position"]
+                del mapped[index]
+                details["excluded"][index] = "unresolved symmetry blocks"
+                details["excluded_count"] += 1
+        details["blocks"] = diagnostics
+    if 64 * (len(mapped) + 1) * (len(edges) + 1) > psutil.virtual_memory().available:
+        raise MemoryError("Histogram reduction exceeds available memory")
+    counts = np.zeros((len(mapped), len(edges) + 1), dtype=np.int64)
+    for i, levels in enumerate(mapped.values()):
+        sample = levels
+        if quantity == "coefficient":
+            sample = density.compute_variate_coeffs(levels)[[coefficient]]
+        if quantity in ("state_spacings", "distinct_gaps"):
+            gaps = distinct_gaps(levels, multiplicity=g)
+            sample = np.repeat(gaps / g, g) if quantity == "state_spacings" else gaps
+        counts[i] = np.bincount(
+            np.searchsorted(edges, sample, side="right"), minlength=len(edges) + 1
+        )
+    bins = counts[:, 1:-1]
+    totals = (bins if conditional else counts).sum(axis=1)
+    pooled = bins.sum(axis=0)
+    widths = np.diff(edges)
+    density_values = (
+        pooled / (totals.sum() * widths) if totals.sum() else np.full_like(widths, np.nan)
+    )
+    se = np.full_like(widths, np.nan)
+    if len(mapped) > 1 and (totals.sum() > totals).all():
+        deletions = (pooled - bins) / ((totals.sum() - totals[:, None]) * widths)
+        se = np.sqrt(len(mapped) - 1) * deletions.std(axis=0)
+    details.update(
+        parent_id=rows.id,
+        membership=rows.membership,
+        quantity=quantity,
+        units=units,
+        coefficient=coefficient,
+        conditional=conditional,
+        endpoints="[left,right)",
+        multiplicity=g,
+        radius=rows.plan.generation.radius,
+        global_spacing=2 * rows.plan.generation.radius / rows.plan.dimension
+        if coordinate == "raw"
+        else 1.0,
+    )
+    return Histogram(
+        edges, bins, density_values, se, counts[:, 0], counts[:, -1], details
     )

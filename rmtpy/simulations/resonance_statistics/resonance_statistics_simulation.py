@@ -18,7 +18,6 @@ from ..base_data import Data
 from ..base_plot import Plot
 from ..base_simulation import DEFAULT_OUTPUT_ROOT, Simulation
 from ..enums import ExecutionState
-from ..form_factors import FormFactorsData
 from ..scattering_correlations.fluctuation_statistics import to_jackknife_blocks
 from ..scattering_diagnostics import (
     accuracy_options,
@@ -31,6 +30,7 @@ from ..unfolding import (
     TruncatedPolynomialCDFFactory,
     truncated_polynomial_degree_range,
 )
+from ._form_factors import FormFactorsData
 from .complex_energy_histogram import (
     ComplexEnergyHistogram,
     ComplexEnergyHistogramPlot,

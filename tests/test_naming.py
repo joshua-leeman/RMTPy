@@ -6,13 +6,13 @@ from pathlib import Path
 import attrs
 import numpy as np
 
+from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GUE, SYK
 from rmtpy.naming import format_number, grid_label, indices_label, number_token
 from rmtpy.simulations import ScatteringCorrelationsSimulation
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import format_coupling_label
-from rmtpy.simulations.spectral_statistics import SpectralStatisticsSimulation
 from tests.scattering_support import build_scattering_simulation
 
 
@@ -33,7 +33,13 @@ class NamingTests(unittest.TestCase):
                     expected = Path(f"SYK_{q}_{parity}/Nm_12/J_p1/max_polydeg_0")
                     self.assertEqual(ensemble.to_path, expected)
                     compound = SYKCompoundEnsemble(ensemble=ensemble, num_open_channels=2)
-                    spectral = SpectralStatisticsSimulation(ensemble=ensemble, realizs=3)
+                    spec = api.plan(
+                        ensemble,
+                        "spectra",
+                        sequence=ensemble.sequence,
+                        measurements=dict(fields=("energies",), coordinate="raw"),
+                    )
+                    paths.setdefault("spectral", set()).add(Path(spec.id))
                     scattering = ScatteringCorrelationsSimulation(
                         compound=compound,
                         realizs=3,
@@ -45,7 +51,6 @@ class NamingTests(unittest.TestCase):
                     for name, path in (
                         ("ensemble", ensemble.to_path),
                         ("compound", compound.to_path),
-                        ("spectral", spectral.to_path),
                         ("scattering", scattering.to_path),
                     ):
                         self.assertIn(expected.as_posix(), path.as_posix())
@@ -171,15 +176,29 @@ class NamingTests(unittest.TestCase):
             interaction_strength=strength,
             max_spectral_polynomial_degree=2,
         )
-        simulation = SpectralStatisticsSimulation(
-            ensemble=ensemble, realizs=7, gaussian_window_width_fraction=width
+        spec = api.plan(
+            ensemble,
+            "spectra",
+            sequence=ensemble.sequence,
+            measurements=dict(fields=("energies",), coordinate="raw"),
         )
-        self.assertIn("J_p1d23457", simulation.to_path.parts)
-        self.assertIn("gaussian_width_fraction_p0d23457", simulation.to_path.parts)
-        for component in ("Nm_8", "max_polydeg_2", "realizs_7"):
-            self.assertIn(component, simulation.to_path.parts)
+        self.assertIn("J_p1d23457", ensemble.to_path.parts)
+        self.assertEqual(number_token(width), "p0d23457")
+        for component in ("Nm_8", "max_polydeg_2"):
+            self.assertIn(component, ensemble.to_path.parts)
         self.assertEqual(ensemble.interaction_strength, strength)
-        self.assertEqual(simulation.gaussian_window_width_fraction, width)
+        with tempfile.TemporaryDirectory() as root:
+            run = api.save(api.sample(spec, indices=range(1, 8), workers=1), store=root)
+            power = api.estimate(
+                run,
+                statistic=dict(
+                    kind="power",
+                    times=[0.0],
+                    window=dict(kind="gaussian", center=0.0, width=width),
+                ),
+                uncertainty="delete_draw",
+            )
+            self.assertEqual(power.details["window"]["width"], width)
         self.assertEqual(format_number(strength), "1.2346")
 
     def test_subdirectory_is_saved_separately_from_the_filename(self) -> None:

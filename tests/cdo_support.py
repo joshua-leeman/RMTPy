@@ -1,106 +1,52 @@
+import tempfile
 from pathlib import Path
-from typing import Literal, cast
+from unittest import TestCase
 
-import attrs
-import numpy as np
-
-from rmtpy.ensembles import SYK, ManyBodyEnsemble
-from rmtpy.simulations import SpectralStatisticsSimulation
-from rmtpy.simulations.cdo_estimate import CDOEstimateData
-from rmtpy.simulations.cdo_estimate.cdo_estimate.cdo_estimate_data import (
-    CDOFormFactor,
-    RealSeries,
-)
-from rmtpy.simulations.cdo_estimate.spectral_form_factors_references import (
-    SpectralReference,
-    _physical_configuration,
-)
-from rmtpy.simulations.form_factors import FormFactorsData
+from rmtpy import api
 
 
-def state_moments(
-    *,
-    dimension: int,
-    survival_probability: RealSeries,
-    survival_cross_products: RealSeries,
-    realizs: int,
-) -> CDOEstimateData:
-    probabilities = survival_probability
-    populations = np.broadcast_to(
-        (1 - probabilities) / (dimension - 1), (dimension, len(probabilities))
-    ).copy()
-    populations[0] = probabilities
-    data = CDOEstimateData(
-        dimension=dimension,
-        num_times=len(probabilities),
-        populations=populations,
-        survival_cross_products=survival_cross_products,
-        realizs=realizs,
-    )
-    data.compute_statistics()
-    return data
-
-
-def reference_curve(beta: int, values: RealSeries, errors: RealSeries) -> CDOFormFactor:
-    return CDOFormFactor(
-        role="ensemble",
-        label="input",
-        dyson_index=beta,
-        form_factor=values,
-        standard_error=errors,
-    )
-
-
-def prepared_data(state: CDOEstimateData) -> CDOEstimateData:
-    state.bind_form_factors(
-        tuple(
-            CDOFormFactor(
-                role=cast(Literal["ensemble", "GOE", "GUE", "GSE"], role),
-                label=role,
-                dyson_index=beta,
-                form_factor=np.full(state.num_times, 0.5),
-                standard_error=np.zeros(state.num_times),
-            )
-            for role, beta in (("ensemble", 2), ("GOE", 1), ("GUE", 2), ("GSE", 4))
+def state_plan(
+    law="GSE", *, frame=None, precision="float64", seed=123, stream=0, **options
+):
+    ensemble = (
+        dict(
+            law=law,
+            radius=2.0,
+            precision=precision,
+            energy_unit="E",
+            num_majoranas=6,
+            frame=frame,
         )
+        if isinstance(law, str)
+        else law
     )
-    return state
-
-
-def reference_for(ensemble: ManyBodyEnsemble) -> SpectralReference:
-    spectral = SpectralStatisticsSimulation(
-        ensemble=attrs.evolve(ensemble, seed=7451), realizs=2
+    measurements = dict(
+        fields=["energies", "populations"],
+        coordinate="raw",
+        initial=0,
+        times=[1.2, 0, -0.4, 3, 1.2],
+        tile=2,
     )
-    spectral.execute()
-    factors = {
-        (data.unfolding, data.polynomial_degree): data
-        for data in spectral
-        if isinstance(data, FormFactorsData) and data.gaussian_window_width is None
-    }
-    reference = SpectralReference(
-        label=type(ensemble).initialism,
-        dyson_index=ensemble.dyson_index,
-        directory=Path("/private/tmp/cdo-test-reference"),
-        configuration=_physical_configuration(ensemble),
-        unfoldings=tuple(factors),
+    return api.plan(
+        ensemble,
+        "states",
+        sequence=api.Sequence(seed, stream=stream),
+        measurements=measurements | options,
     )
-    object.__setattr__(reference, "form_factors", factors)
-    return reference
 
 
-def chosen_ensemble(*, degree: int = 2) -> SYK:
-    return SYK(num_majoranas=8, q=4, seed=23, max_spectral_polynomial_degree=degree)
+class SavedStates(TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.store = Path(scratch.name)
 
+    def save(self, plan=None, indices=(1, 2, 3, 4, 5)):
+        data = api.sample(plan or state_plan(), indices=indices, workers=1)
+        return api.save(data, store=self.store)
 
-def save_spectral(
-    root: Path,
-    ensemble: ManyBodyEnsemble,
-    *,
-    realizs: int = 3,
-    completion_time: str | None = None,
-) -> Path:
-    simulation = SpectralStatisticsSimulation(ensemble=ensemble, realizs=realizs)
-    simulation.execute()
-    if completion_time is not None:
-        simulation.manifest.execution["execution_time"] = completion_time
-    return simulation.save(root)
+    def predict(self, run, law="measured", reference=None, **keywords):
+        model = dict(law=law, **keywords)
+        if reference is not None:
+            model["reference_id"] = reference.id
+        return api.predict(run, model=model, reference=reference)

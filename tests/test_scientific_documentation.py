@@ -26,7 +26,7 @@ from rmtpy.simulations.transmission_coefficients import predict_transmission
 from rmtpy.simulations.transmission_coefficients.transmission_covariance import (
     coupling_matrix,
 )
-from rmtpy.universal import connected_bulk_sff
+from rmtpy.theory.spectra import gaussian_bulk
 
 
 def symplectic_form(dimension):
@@ -250,14 +250,14 @@ class WindowedReferenceControlsTests(unittest.TestCase):
         for result in ((float("nan"), 0.0), (1.0, float("inf")), (1.0, 1e-3)):
             with (
                 self.subTest(result=result),
-                patch("rmtpy.universal.quad", return_value=result),
+                patch("rmtpy.theory.spectra.quad", return_value=result),
                 self.assertRaisesRegex(RuntimeError, "did not converge"),
             ):
-                connected_bulk_sff(
+                gaussian_bulk(
                     np.array([0.0]),
                     dyson_index=4,
                     dimension=32,
-                    gaussian_window_width=6.4,
+                    width=6.4,
                 )
 
     def test_independent_convolution_singularities_tails_shapes_and_refinement(self):
@@ -277,40 +277,36 @@ class WindowedReferenceControlsTests(unittest.TestCase):
                 expected = np.array(
                     [independently_convolved_bulk(t, width, beta) for t in times]
                 )
-                actual = 32 * connected_bulk_sff(
-                    times, dyson_index=beta, dimension=32, gaussian_window_width=width
+                actual = 32 * gaussian_bulk(
+                    times, dyson_index=beta, dimension=32, width=width
                 )
                 np.testing.assert_allclose(actual, expected, atol=2e-10, rtol=2e-9)
-                negative = 32 * connected_bulk_sff(
-                    -times, dyson_index=beta, dimension=32, gaussian_window_width=width
+                negative = 32 * gaussian_bulk(
+                    -times, dyson_index=beta, dimension=32, width=width
                 )
                 np.testing.assert_array_equal(actual, negative)
                 with (
-                    patch("rmtpy.universal.WINDOW_CONVOLUTION_ATOL", 1e-12),
-                    patch("rmtpy.universal.WINDOW_CONVOLUTION_RTOL", 1e-10),
-                    patch("rmtpy.universal.WINDOW_GAUSSIAN_CUTOFF", 14.0),
+                    patch("rmtpy.theory.spectra.WINDOW_CONVOLUTION_ATOL", 1e-12),
+                    patch("rmtpy.theory.spectra.WINDOW_CONVOLUTION_RTOL", 1e-10),
+                    patch("rmtpy.theory.spectra.WINDOW_GAUSSIAN_CUTOFF", 14.0),
                 ):
-                    refined = 32 * connected_bulk_sff(
-                        times, dyson_index=beta, dimension=32, gaussian_window_width=width
+                    refined = 32 * gaussian_bulk(
+                        times, dyson_index=beta, dimension=32, width=width
                     )
                 np.testing.assert_allclose(actual, refined, atol=2e-10, rtol=2e-9)
                 self.assertTrue(np.isfinite(actual).all())
-        shaped = connected_bulk_sff(
+        shaped = gaussian_bulk(
             times[:6].reshape(2, 3),
             dyson_index=4,
             dimension=32,
-            gaussian_window_width=6.4,
+            width=6.4,
         )
         self.assertEqual(shaped.shape, (2, 3))
         for width in (0.0, -1.0, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
-                connected_bulk_sff(
-                    times, dyson_index=4, dimension=32, gaussian_window_width=width
-                )
+                gaussian_bulk(times, dyson_index=4, dimension=32, width=width)
         np.testing.assert_array_equal(
-            connected_bulk_sff(
-                times, dyson_index=0, dimension=32, gaussian_window_width=2.0
-            ),
+            gaussian_bulk(times, dyson_index=0, dimension=32, width=2.0),
             np.full(times.shape, 1 / 32),
         )
 
@@ -320,8 +316,8 @@ class WindowedReferenceControlsTests(unittest.TestCase):
             exact = step / math.sqrt(math.pi) * (-math.expm1(-1 / step**2)) + math.erfc(
                 1 / step
             )
-            actual = connected_bulk_sff(
-                np.array([0.0]), dyson_index=2, dimension=32, gaussian_window_width=width
+            actual = gaussian_bulk(
+                np.array([0.0]), dyson_index=2, dimension=32, width=width
             )[0]
             self.assertAlmostEqual(32 * actual, exact, delta=1e-11)
 

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from rmtpy import api
 from rmtpy.simulations import Simulation
 from slurm.cluster import SlurmConfig
 from slurm.configuration import ScientificSpec
@@ -68,9 +69,9 @@ def generated_job(spec: ScientificSpec, *, job_id: str = "offline-v02") -> Path:
         return Path(result.stdout.strip().splitlines()[-1])
 
 
-def fixture(directory, family="spectral-statistics", **request):
+def fixture(directory, family="partial-widths-statistics", **request):
     settings = {
-        "spectral-statistics": {},
+        "spectra": {},
         "partial-widths-statistics": {"width_indices": [[0, 0], [1, 1], [0]]},
         "resonance-statistics": {
             "epsilon_over_d": [-0.4, 0.0, 0.4],
@@ -97,7 +98,7 @@ def fixture(directory, family="spectral-statistics", **request):
     return ScientificSpec.create(
         simulation=family,
         ensemble={"name": "GOE", "N": 8, "max_degree": 0, "seed": 231, "stream": 0},
-        compound=None if family == "spectral-statistics" else {"Nf": 1, "v": 0.7},
+        compound=None if family == "spectra" else {"Nf": 1, "v": 0.7},
         simulation_arguments=settings[family],
         directory=directory,
         plot=False,
@@ -108,7 +109,7 @@ def fixture(directory, family="spectral-statistics", **request):
 class GeneratedSchedulerTests(unittest.TestCase):
     def test_generated_families_reopen_after_workspace_removal(self):
         layouts = {
-            "spectral-statistics": [[1], [2], [3], [], []],
+            "spectra": [[1], [2], [3], [], []],
             "elastic-enhancement-factor": [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11]],
             "resonance-statistics": [[1, 2], [3, 4]],
             "partial-widths-statistics": [[1, 2], [3, 4]],
@@ -123,6 +124,27 @@ class GeneratedSchedulerTests(unittest.TestCase):
                     Path(root) / "output", family, realizs=total, tasks=len(layout)
                 )
                 destination = generated_job(spec)
+                if family == "spectra":
+                    run = api.load(destination.name, store=spec.directory)
+                    self.assertEqual(run.plan, spec.manifest.plan())
+                    self.assertEqual([list(r.indices) for r in run.receipts], layout)
+                    self.assertEqual(
+                        [[row.index for row in r.observations] for r in run.receipts],
+                        layout,
+                    )
+                    self.assertEqual(
+                        [len(r.observations) for r in run.receipts],
+                        list(map(len, layout)),
+                    )
+                    serial = api.sample(
+                        spec.manifest.plan(), indices=spec.indices, workers=1
+                    )
+                    self.assertEqual(run.membership, serial.membership)
+                    self.assertEqual(
+                        [r.fingerprint for r in run.rows],
+                        [r.fingerprint for r in serial.rows],
+                    )
+                    continue
                 restored = Simulation.load(destination)
                 self.assertEqual(
                     restored.manifest.configuration, spec.manifest.configuration
@@ -153,7 +175,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
     def test_large_words_and_sparse_assignments(self):
         with tempfile.TemporaryDirectory() as root:
             spec = ScientificSpec.create(
-                simulation="spectral-statistics",
+                simulation="spectra",
                 ensemble={
                     "name": "GOE",
                     "N": 8,
@@ -167,15 +189,14 @@ class GeneratedSchedulerTests(unittest.TestCase):
                 tasks=2,
                 plot=False,
             )
-            merged = Simulation.load(generated_job(spec))
-            receipts = merged.manifest.execution["distributed"]["receipts"]
+            merged = api.load(generated_job(spec).name, store=spec.directory)
             self.assertEqual(
-                [r["observed"] for r in receipts], [[1, 2**32 - 1], [2**32 + 1]]
+                [list(r.indices) for r in merged.receipts], [[1, 2**32 - 1], [2**32 + 1]]
             )
-            (sequence,) = merged.manifest.rng["sequences"]
-            self.assertEqual(sequence["seed"], 2**127 + 231)
-            self.assertEqual(sequence["stream"], 2**110 + 19)
-            self.assertEqual(len({tuple(d["key"]) for d in sequence["draws"]}), 3)
+            sequence = merged.plan.sequence
+            self.assertEqual(sequence.master_seed, 2**127 + 231)
+            self.assertEqual(sequence.stream, 2**110 + 19)
+            self.assertEqual(len({row.key_digest for row in merged.rows}), 3)
 
 
 class SchedulerValidationTests(unittest.TestCase):

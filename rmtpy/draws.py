@@ -258,3 +258,55 @@ def draw(
         if coefficients is not None
         else None,
     )
+
+
+def check_input(draw: Draw, plan) -> None:
+    if draw.sequence != plan.sequence:
+        raise ValueError("Draw does not belong to this plan")
+    generation = plan.generation
+    dimension = generation.dimension
+    law = generation.law
+    component = {"Poisson": 3, "SYK": 2}.get(law, 1)
+    if draw.key != plan.sequence.key(draw.index, component):
+        raise ValueError("Incompatible component key")
+    if (law == "SYK") != (draw.coefficient_fingerprint is not None):
+        raise ValueError("Missing or unexpected coefficient evidence")
+    precision = np.dtype(generation.precision)
+    if law == "Poisson":
+        levels = draw.levels
+        if (
+            levels is None
+            or levels.shape != (dimension,)
+            or levels.dtype != precision
+            or draw.frame_key != plan.sequence.key(draw.index, 4)
+            or level_fingerprint(levels) != draw.fingerprint
+            or not np.isfinite(levels).all()
+            or np.any(levels[:-1] > levels[1:])
+            or np.max(np.abs(levels)) > generation.radius
+            or generation.multiplicity == 2
+            and not np.array_equal(levels[::2], levels[1::2])
+        ):
+            raise ValueError("Missing or changed Poisson levels")
+        if plan.experiment == "spectra":
+            if draw.matrix is not None or draw.frame_fingerprint is not None:
+                raise ValueError("Spectra require Poisson levels only")
+            return
+    elif any(
+        x is not None for x in (draw.levels, draw.frame_key, draw.frame_fingerprint)
+    ):
+        raise ValueError("Unexpected levels or frame")
+
+    real = (generation.frame or law) == "GOE" or generation.basis == "real-Majorana"
+    dtype = precision if real else np.dtype(precision.char.upper())
+    matrix = draw.matrix
+    fingerprint = draw.frame_fingerprint if law == "Poisson" else draw.fingerprint
+    if (
+        matrix is None
+        or matrix.shape != (dimension, dimension)
+        or matrix.dtype != dtype
+        or not matrix.flags.f_contiguous
+        or not matrix.flags.owndata
+        or not matrix.flags.writeable
+        or matrix_fingerprint(matrix) != fingerprint
+    ):
+        raise ValueError(f"Missing or changed {law} input")

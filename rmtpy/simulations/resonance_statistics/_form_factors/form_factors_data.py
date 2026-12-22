@@ -4,16 +4,16 @@ import attrs
 import numpy as np
 from scipy.special import jn_zeros
 
-from ...ensembles import ManyBodyEnsemble
-from ...grids import Support, array_of_floats, is_support, to_support_pair
-from ...validators import is_finite_number, validate_array
-from ..base_data import Data
-from ..statistics import (
+from ....ensembles import ManyBodyEnsemble
+from ....grids import Support, array_of_floats, is_support, to_support_pair
+from ....validators import is_finite_number, validate_array
+from ...base_data import Data
+from ...statistics import (
     merge_realization_cross_products,
     project_realization_cross_products,
     update_realization_cross_products,
 )
-from ..time_scales import LOG_D_TIME_SUPPORT, LOG_D_UNFOLDED_TIME_SUPPORT
+from ...time_scales import LOG_D_TIME_SUPPORT, LOG_D_UNFOLDED_TIME_SUPPORT
 
 type RealFloat1DSeries = np.ndarray[tuple[int], np.dtype[np.floating]]
 type RealFloat2DSeries = np.ndarray[tuple[int, int], np.dtype[np.floating]]

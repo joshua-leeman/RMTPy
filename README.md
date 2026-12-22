@@ -187,32 +187,22 @@ c_n^{(r)}=\frac1D\sum_{j=1}^{D}\widehat P_n(E_{rj}/E_0).
 The polynomial systems are normalized to their theoretical reference weights,
 and $`c_0=1`$. The SYK weight evaluates a 100-factor truncation of the
 $`q`$-Hermite infinite product. Legendre functions include $`\sqrt{2n+1}`$; odd
-coefficients retain asymmetry. `max_spectral_polynomial_degree=M` calculates
-every truncation from 1 through $`M`$ on the same spectra. Degree zero produces
-raw and weight-unfolded results only. Increasing the degree removes additional
-smooth fluctuations and can change long-range correlations. Agreement with a
-reference after unfolding must therefore be interpreted together with the chosen
-density fit.
-
-`DensityModel` evaluates PDFs, CDFs, and polynomials. Both reference and fitted
-CDFs use trapezoidal integration on a default 1000-point grid extending to
-$`\pm1.2E_0`$, followed by PCHIP interpolation with extrapolation. These CDFs
-are not renormalized to impose an exact unit endpoint mass. A truncated density
-can become negative; the implementation integrates the supplied expansion
-without enforcing positivity or monotonicity of the resulting map. Inspect
-fitted densities when increasing the degree. Coefficient histograms retain
-`average_coefficient` over all observations, including coefficients outside
-their displayed support; those means determine the fitted density drawn over the
-raw histogram.
+coefficients retain asymmetry. For a closed spectrum request a fit degree
+explicitly. The count map integrates in arcsine coordinates with Simpson
+quadrature and interpolates within the density support. Inspect
+`estimate.details["excluded"]` before comparing coordinates. An unsupported
+or decreasing map leaves the original energy row intact. Use `eligible`
+to select the intersection by position in the sorted run. The coefficient
+analysis includes samples beyond the plotted histogram range.
 
 Nearest-neighbor spacings probe correlations on the scale of one level
 separation. Wigner–Dyson references exhibit level repulsion, whereas the
 Poisson reference has finite density at zero spacing. RMTPy accounts for
-the declared eigenvalue degeneracy when forming spacings. For a declared
-doublet it discards within-pair gaps, divides each inter-pair gap by two, and
-counts it twice. Pairing is taken from sorted level order, without testing
-whether the degeneracy survives. Raw spacing plots divide by the nominal
-global spacing $`2E_0/D`$; unfolded plots use unit spacing. The Wigner surmises
+the declared eigenvalue degeneracy when forming spacings. For doublets,
+`distinct_gaps` uses adjacent block centers. `state_spacings` divides the
+gap by two and counts it twice. Inspect block splittings before interpreting
+those spacings. Use edges in the selected coordinate for closed histograms.
+The Wigner surmises
 are reference approximations to bulk spacing laws; particle-hole symmetry
 and spectral edges introduce additional structure.
 The classical ensemble framework and bulk two-level correlations originate in
@@ -221,87 +211,39 @@ The classical ensemble framework and bulk two-level correlations originate in
 
 ### Spectral form factors
 
-The spectral form factor resolves correlations in time. With declared
-level degeneracy $`g`$, RMTPy defines
+For each draw retain the complex amplitude until after pooling. The entire
+spectrum has unit weights, argument $`u=t`$ and normalization $`B=D^2`$.
+An explicit hard or Gaussian window uses $`u=t/g`$ and
+$`B=Dg\overline{\sum_j w_{rj}^2}`$, where $`g`$ counts exact multiplicity.
+Empty rows remain in the ensemble average.
 
 ```math
-Z_r(t)=\frac{1}{D\sqrt g}\sum_{j=1}^{D}e^{-iE_{rj}t/g},
-\qquad
-K(t)=\frac1R\sum_{r=1}^{R}|Z_r(t)|^2.
+Z_r=\sum_j w_{rj} e^{-i x_{rj}u},\qquad
+\widehat K=\frac{\overline{|Z|^2}}B,\qquad
+\widehat K_{\rm c}=\frac{\sum_r |Z_r-\overline Z|^2}{(R-1)B}.
 ```
 
-For unfolded results, $`E_{rj}`$ is replaced by $`x_{rj}`$.
-The coherent mean amplitude contains the Fourier transform of the smooth
-density. Subtracting it isolates fluctuations about that mean:
+Here $`R`$ counts retained Hamiltonians. The connected point needs two
+draws. Its plug-in version uses $`R`$ in place of $`R-1`$. A measured
+window denominator can still introduce ratio bias. Whole-draw deletion
+recomputes both the centering and the denominator. Zero support prevents
+the point, and a single supporting row can prevent its error bar alone.
 
-```math
-K_{\mathrm c}(t)=\frac{1}{R-1}\sum_{r=1}^{R}|Z_r(t)-\overline Z(t)|^2,
-\qquad
-\overline Z(t)=\frac1R\sum_{r=1}^{R}Z_r(t).
-```
+Use `coordinate="raw"` for energy, `"ensemble"` for the fixed count map or
+`"fit"` with a positive `degree` for a complete-row fit. Raw time has units
+of inverse energy. Unfolded arguments are conjugate to level counts.
+Use `window=None`, `dict(kind="hard", left=-1., right=1., closed=False)`
+or `dict(kind="gaussian", center=0., width=2.)`. The boundary flag applies
+to both endpoints. Width is the standard deviation of the amplitude weight.
 
-This is the unbiased sample variance for $`R>1`$; a one-realization run
-reports zero for the connected curve. The degeneracy convention gives a
-reference long-time plateau of $`1/D`$ when the assumed multiplets remain
-intact. Plots also retain $`|Z_1(t)|^2`$ to show fluctuations in one draw.
-The connected rise toward the plateau probes spectral rigidity over a range
-of separations, complementing the nearest-neighbor statistic.
+Complete GSE has unit ordinary power at zero and time average $`2/D`$
+for intact pairs without additional degeneracies. A constant nonzero window
+gives $`K(t/g)/g`$. Bulk comparisons describe the band center under a fixed
+density model. The disconnected transform depends on that density.
+A fitted map changes fluctuations. A stationary bulk curve cannot predict
+them without a model for fitting. Inspect analytical diagnostics near the
+origin and at the GSE logarithmic singularity.
 
-A Gaussian window restricts the calculation to a central spectral region.
-For unfolded levels, `gaussian_window_width_fraction=f` sets $`w=fD`$,
-with default $`f=0.2`$. Define
-
-```math
-a_w(x)=e^{-x^2/(2w^2)},\qquad
-B_r(t)=\sum_j a_w(x_{rj})e^{-ix_{rj}t/g},\qquad
-\overline A_2=\frac1R\sum_{r,j}a_w(x_{rj})^2.
-```
-
-The windowed curves are
-
-```math
-K_w(t)=\frac{R^{-1}\sum_r|B_r(t)|^2}{Dg\overline A_2},
-\qquad
-K_{\mathrm c,w}(t)=
-\frac{\sum_r|B_r(t)-\overline B(t)|^2}{(R-1)Dg\overline A_2}.
-```
-
-The normalization uses the ensemble-averaged squared window weight, so
-fluctuations in the weight contributed by individual spectra remain present.
-A numerically empty window requires a larger width. Unfolded buffers expose
-both ordinary and `gaussian_windowed_form_factors`; raw buffers contain the
-ordinary result. For intact multiplets, the distinct-level coordinate is
-$`y=x/g`$, so its Gaussian window has width $`w/g`$. The connected bulk
-reference assumes translation-invariant correlations in $`y`$. Integrating
-the product of two windows over their center coordinate multiplies the
-separation correlator at separation $`r`$ by
-$`\exp[-g^2r^2/(4w^2)]`$. Fourier transformation therefore convolves its
-unwindowed time dependence:
-
-```math
-K_{\mathrm c,w}^{\mathrm{bulk}}(t)=\frac1{\sqrt\pi}
-\int_{-\infty}^{\infty}e^{-u^2}
-K_{\mathrm c}^{\mathrm{bulk}}(t-gu/w)\,\mathrm du.
-```
-
-The degeneracy affects the convolution width as well as the measured phases.
-GOE, GUE, and GSE references use piecewise adaptive quadrature, split at the
-bulk-curve boundaries and the GSE logarithmic singularities. The Gaussian
-integration interval is $`[-12,12]`$. Convergence is checked on $`DK`$ with
-absolute tolerance `1e-11` and relative tolerance `1e-9`; failure raises an
-error. Poisson's constant connected reference is returned analytically.
-This convolution is a stationary bulk approximation. Density fitting, finite
-spectral extent, broken multiplets, and window normalization fluctuations
-still affect comparison with a finite ensemble.
-
-At the data level, `FormFactorsData` and the analytical reference functions
-accept an absolute `gaussian_window_width` in the measured $`x`$ coordinate.
-The stored time-grid scale is $`s=j_{1,1}/E_0`$ for raw data and $`s=2\pi`$
-for unfolded data; $`j_{1,1}`$ is the first positive zero of $`J_1`$.
-Raw figures display `times / (num_majoranas * scale)`, with $`t_0=N_ms`$;
-unfolded figures display `times / scale`. These display conventions do not
-change the phase time $`t/g`$ in the calculation. Raw delay and CDO figures
-use the same $`t_0`$ convention.
 
 ### Closed-state partial widths
 
@@ -539,48 +481,24 @@ finite-interval transformation.
 
 ### Ensemble dynamics and density-operator estimates
 
-`CDOEstimateSimulation` evolves a chosen basis state under each closed Hamiltonian:
+A basis seed $`i`$ evolves at physical time under the same Hamiltonian
+whose levels supply the reference. In the eigenbasis of $`H=VEV^\dagger`$,
 
 ```math
-|\psi_r(t)\rangle=e^{-iH_rt/g}|i_0\rangle,
-\qquad
-\overline{\varrho}(t)=\overline{|\psi_r(t)\rangle\langle\psi_r(t)|}.
+p_j(t)=\overline{\left|\sum_k V_{jk}\overline{V_{ik}}e^{-i E_k t}\right|^2}.
 ```
 
-The stored time coordinate follows the form-factor convention: physical
-evolution time is $`t/g`$. Unfolded evolution substitutes the mapped levels
-while retaining the eigenvectors. The simulation records mean basis
-populations $`p_i(t)`$, selected mean coherences,
-and survival probability $`p_{i_0}(t)`$. The calculation tests how much of
-the average evolution is captured by a density-operator estimate based on
-spectral correlations. Its reference states have the depolarizing form
+For an invariant frame independent of the energies, write $`F`$ for the
+ordinary complete raw power. A real GOE seed has predicted survival
+$`(2+DF)/(D+2)`$. Unitary and symplectic frames give $`(1+DF)/(D+1)`$.
+Share the remaining mass among the other allowed labels. In the symplectic
+basis the time-reversed partner receives zero. A sole pair evolves by a
+common phase. For Poisson use the selected frame and one uniform energy per
+block. The Majorana SYK scalar comparison is a benchmark.
 
-```math
-\sigma(t)=[1-a(t)]|i_0\rangle\langle i_0|+\frac{a(t)}{D}I,
-```
-
-where $`a(t)`$ is obtained from the ordinary, unwindowed spectral form factor
-and a symmetry-dependent eigenvector average. For the measured spectral
-reference, the implemented parameter is $`a=A_\beta(1-gK)`$, with
-$`A_\beta=D^2/[(D-1)(D+2/\beta)]`$ for $`\beta=1,2`$ and
-$`A_4=D^2/[(D+1)(D+1/2)]`$. The Poisson branch sets $`a=0`$ as an
-experimental placeholder, irrespective of its selected eigenvector ensemble.
-Runs use a frozen spectral reference.
-Applying these eigenvector averages to finite SYK is a model assumption that
-the measured populations and coherences can test.
-
-The saved `purity` and `von_neumann_entropy` are computed as
-$`\sum_i p_i^2`$ and $`-\sum_i p_i\ln p_i`$. They describe the diagonal
-mean-state representation used by this estimator. Selected coherences are
-stored separately and are not included in those formulas. Identifying them
-with full mean-state purity and entropy requires the ensemble mean to be
-diagonal in the chosen basis. Each realization remains pure under unitary
-evolution, so these quantities characterize mixing under ensemble averaging.
-
-Likewise, `mean_state_trace_distance` is
-$`\tfrac12\sum_i|p_i-\sigma_{ii}|`$, comparing the mean populations with
-the measured-form-factor estimate. It differs from the average distance
-between individual evolved states and an estimate. The other diagnostics
+The returned purity and entropy describe the diagonal mean. The population
+distance $`\frac12\sum_i |p_i-q_i|`$ is a trace distance when symmetry
+justifies diagonality. The other diagnostics
 compare each evolved pure state with a diagonal reference
 $`\operatorname{diag}(q_i)`$, then average the loss:
 
@@ -599,12 +517,9 @@ L_{\mathrm{HS}}-B_{\mathrm{HS}}=\sum_i(p_i-q_i)^2,\qquad
 L_{\mathrm{KL}}-H(p)=\sum_ip_i\ln(p_i/q_i).
 ```
 
-The empirical curve in the HS/KL figures uses $`q=p`$; GOE/GUE/GSE comparison
-curves use populations derived from their analytic, unwindowed form factors.
-The measured-form-factor estimate introduced above instead defines the saved
-`mean_state_trace_distance` diagnostic. Vanishing reference populations can
-produce infinite relative-entropy losses when $`p_i>0`$.
-Poisson and GSE CDO channel formulas are marked experimental in the plots.
+A common zero contributes zero. Positive mass outside predicted support
+makes the relative entropy divergent. Inspect leakage diagnostics and
+unavailable values before interpreting an apparent support failure.
 
 ## Historical illustrations
 
@@ -883,73 +798,52 @@ reuse across realizations.
 
 ### Execute, inspect, save, and reload
 
-The following calculation produces raw and weight-unfolded spectral
-statistics, including Gaussian-windowed form factors:
+The paired path saves every population and the exact raw levels used in
+the evolution. A separate spectra-only plan needs only the energies.
 
 ```python
-from pathlib import Path
+from tempfile import TemporaryDirectory
+from matplotlib.figure import Figure
+from rmtpy import api
+from rmtpy.ensembles import GSE
 
-from rmtpy.ensembles import SYK
-from rmtpy.simulations import SpectralStatisticsSimulation
-
-simulation = SpectralStatisticsSimulation(
-    ensemble=SYK(
-        q=4, num_majoranas=8, is_even_parity=True,
-        max_spectral_polynomial_degree=0, seed=7,
-    ),
-    realizs=64,
-)
-simulation.execute()
-
-levels = simulation.raw_buffers.levels
-print(levels.bins[:5], levels.histogram[:5])
-windowed = simulation.wgt_unfolded_buffers.gaussian_windowed_form_factors
-print(windowed.form_factor[:5])
-
-run_dir = simulation.save(Path("outputs"))
-simulation.plot(run_dir)  # Requires the TeX installation described above.
-restored = SpectralStatisticsSimulation.load(run_dir)
-print(restored.raw_buffers.levels.histogram[:5])
+source = GSE(num_majoranas=8, seed=7)
+times = [0., 0.2, 0.8, 2.]
+spec = api.plan(source, "states", sequence=source.sequence, measurements=dict(
+    fields=("energies", "populations"), coordinate="raw", initial=0, times=times))
+with TemporaryDirectory() as store:
+    run = api.save(api.sample(spec, indices=range(1, 9), workers=1), store=store)
+    empirical = api.estimate(run, statistic=dict(kind="populations"), uncertainty="delete_draw")
+    measured = api.predict(run, model=dict(law="measured"), reference=None)
+    estimate = api.load(api.attach(run, empirical), store=store)
+    prediction = api.load(api.attach(run, measured), store=store)
+    api.plot(estimate, predictions=[prediction], axes=Figure().subplots())
+    print(prediction.values["contrast"], prediction.values["contrast_se"])
 ```
-
-`execute()` fills the simulation in place and returns `None`. `save()`
-returns the exact run directory. Loading restores the finalized data and
-indexed draw records. The equivalent function interface exports
-`run_spectral_statistics_simulation`, `load_spectral_statistics_simulation`,
-and `plot_spectral_statistics_simulation`. Run helpers execute and save,
-return the completed simulation, and default to `plot=False`.
-
-To compare fitted-density truncations, set
-`max_spectral_polynomial_degree=2` and inspect
-`simulation.var_unfolded_buffers`, whose `polynomial_degree` values are 1
-and 2. `gaussian_window_width_fraction` controls the window for every unfolded
-view; `simulation.gaussian_window_width` reports its absolute width $`fD`$.
 
 ## Simulation reference
 
 ### Families and result access
 
-All classes below are exported by `rmtpy.simulations`. Every standalone
-family has matching `run_*_simulation`, `load_*_simulation`, and
-`plot_*_simulation` helpers.
+Use `rmtpy.api` for indexed spectra and states. Classes exported by
+`rmtpy.simulations` supply the remaining six families and their run,
+load and plot helpers.
 
 | Simulation | Required scientific inputs | Main products |
 | --- | --- | --- |
-| `SpectralStatisticsSimulation` | `ensemble`, `realizs` | Density coefficients, levels, spacings, ordinary and windowed form factors |
+| `"spectra"` | ensemble, sequence, indices | Complete levels, count maps, spacings, coefficients and powers |
 | `ResonanceStatisticsSimulation` | `compound`, `realizs` | Pole centers, widths, complex histogram, center form factors, Wigner delay and its correlations |
 | `PartialWidthsStatisticsSimulation` | `compound`, `width_indices`, `realizs` | Mean-scaled partial and total closed-state widths |
 | `TimeDelayStatisticsSimulation` | `compound`, `energies`, `realizs` | Proper-delay and collision-time histograms across a coupling sweep |
 | `TransmissionCoefficientsSimulation` | `compound`, `channel_indices`, `correlation_indices`, `realizs` | Channel transmissions, all-channel Weisskopf estimate, zero-separation correlations |
 | `ScatteringCorrelationsSimulation` | `compound`, `correlation_indices`, `epsilon_over_gamma_w`, `realizs` | Complex correlations and cross-section fluctuation diagnostics, with optional absorption |
 | `ElasticEnhancementFactorSimulation` | `compound`, `realizs` | Connected-variance ratios at $`E=0`$ across an opening scan |
-| `CDOEstimateSimulation` | `ensemble`, `spectral_reference`, `realizs` | Mean populations and selected coherences, survival, state estimates, and loss comparisons |
+| `"states"` | ensemble, sequence, indices, basis label, physical grid | Population rows, levels, paired reference and losses |
 
 A partial-width selector `(state, channel)` chooses $`\gamma_{na}`$;
 `(state,)` chooses $`\gamma_n`$. Selectors must be unique and in range.
-Spectral and resonance families expose `raw_buffers`,
-`wgt_unfolded_buffers`, and tuples of `var_unfolded_buffers`. CDO holds one
-archive per analysis in `raw_data`, `wgt_unfolded_data`, and
-`var_unfolded_data`. Elastic enhancement holds its complete scan in `data`.
+Resonances expose `raw_buffers`, `wgt_unfolded_buffers` and tuples of
+`var_unfolded_buffers`. Elastic enhancement holds its complete scan in `data`.
 The three scattering sweep families use the result mapping described next.
 
 ### Coupling sweeps
@@ -1036,11 +930,11 @@ realization-dependent references averaged for variate fits. The reference PDF
 is resolved up to its support edges and is not extended into the measured tails.
 `ylim` and `log_ylim` set upper- and lower-panel density limits in density units.
 
-Pass `spectral_statistics_directory` to the plotting helper or a run helper
-with `plot=True` to overlay matching spectral form factors. The ensemble
-configuration and analysis must match; seed and realization count may differ.
-The saved time ranges must overlap, and curves are never extrapolated.
-Form factors use separate logarithmic right axes in both panels.
+Pass `spectral_overlay={"store": str(store), "estimates": ids}` to the
+delay plotting helper. Select complete powers from one matching run for the
+raw and ensemble coordinates and each fitted degree. A positive part of
+each curve must overlap the displayed delay range. The overlay uses separate
+logarithmic right axes.
 
 ### Transmission predictions
 
@@ -1214,41 +1108,22 @@ custom horizontal limits must be within the precomputed support.
 
 ### CDO spectral references
 
-`CDOEstimateSimulation` requires a completed spectral reference through
-`spectral_reference`, as a reference object or saved-run path. The reference
-is checked for compatible configuration, unfoldings, and time grids and is
-frozen for the calculation. Its ordinary form factor is converted to the
-CDO normalization, including the declared degeneracy. `initial_state_index`
-defaults to zero; `coherence_indices` selects mean off-diagonal entries.
+With `reference=None`, `law="measured"` uses the vector solve from each
+state row. `law="analytical"` requests a distinct model prediction.
+An independent run or a partial overlap requires a loaded `reference` from
+the same store and an explicit `reference_id` in the model. Shared keys must
+identify the same state observations. `law="fixed"` conditions on a chosen
+calibration. It omits reference uncertainty.
 
-Form factors and CDO use 3,072 time points by default. Their time ranges are
-unchanged. A new CDO run needs a spectral reference on the same grid; saved
-6,144-point references do not match the new default.
-
-`CDOEstimateSimulation` and `run_cdo_estimate_simulation` accept
-`evolution_dtype="complex64"` (the default) or `"complex128"`, including the
-equivalent NumPy dtypes. Each realization's eigenvectors are converted once
-for CDO evolution and reused across unfoldings. Real eigensystems use the
-corresponding `float32` or `float64` arithmetic. Weighted phases and evolved
-amplitudes use that evolution precision; times and phase calculations remain
-double precision. Populations, moments, batch statistics, and other real
-accumulators remain `float64`, and coherence accumulators remain `complex128`.
-The ensemble setting still controls Hamiltonian and diagonalization precision
-(normally `complex128`). Use `evolution_dtype="complex128"` for double-precision
-evolution.
-The setting is saved in CDO manifests and must match when aggregating runs.
-Older CDO manifests without `evolution_dtype` are unsupported; no archive
-migration is performed.
-
-CDO population arrays are usually the largest persistent contribution.
-Its survival and analytic-reference
-curves have uncertainty estimates; purity, entropy, and mean-state trace
-distance have no standard-error bands. The empirical loss baselines remain
-`1 - purity` and entropy.
+Specify `tile` to bound the time workspace. `evolution="native"` uses the
+solver precision for multiplication. `"mixed"` switches the multiplication
+between single and double precision. Phases use binary64 energies. State
+rows retain the measured grid only. Use a new run for a different seed
+label or evolution grid.
 
 ### Execution lifecycle and direct accumulation
 
-Each simulation instance permits one execution attempt:
+Each simulation class in `rmtpy.simulations` permits one execution attempt.
 
 ```text
 NEW ──► RUNNING ──► COMPLETE
@@ -1365,10 +1240,9 @@ They do not account for correlations among delay modes from the same
 Hamiltonian, and should not be interpreted as realization-based Monte Carlo
 standard errors.
 
-Ordinary form-factor errors are the sample standard deviation of
-$`|Z_r(t)|^2`$ divided by $`\sqrt R`$. Connected form factors use a
-realization jackknife. Windowed form factors use a delta method that includes
-fluctuations in the measured window normalization. The conditional mean-width
+For indexed power use `ordinary_se` and `connected_se` from whole-draw
+deletions. The pole calculation retains its own window delta method.
+The conditional mean-width curve uses widths represented by occupied histogram bins and groups their
 curve uses widths represented by occupied histogram bins and groups their
 contributions by realization. Transmission errors propagate the joint
 covariance of the real and imaginary mean amplitude; Weisskopf errors also
@@ -1379,8 +1253,8 @@ errors, and remain unavailable near a noise-dominated zero mean amplitude.
 
 | Quantity | Standard-error property |
 | --- | --- |
-| Ordinary form factor | `form_factor_standard_error` |
-| Connected form factor | `connected_form_factor_standard_error` |
+| Closed spectral powers | `ordinary_se` and `connected_se` |
+| Pole powers | `form_factor_standard_error` and `connected_form_factor_standard_error` |
 | Conditional mean width | `conditional_average_vertical_values_standard_error` |
 | Pole-width PDF | `histogram_standard_error` |
 | Mean Wigner delay from poles | `standard_error` |
@@ -1404,50 +1278,33 @@ band or bar while retaining the measurement.
 Use `np.isfinite` when processing errors. Families with uncertainty rendering
 accept `show_uncertainty=False` in their plot methods and corresponding run
 helpers; custom plot objects also accept
-`uncertainty_band_alpha`. These controls change rendering only:
+`uncertainty_band_alpha`. For a saved indexed spectrum use the numerical
+arrays directly or draw the estimates with `api.plot`.
 
 ```python
-from tempfile import TemporaryDirectory
-
-import numpy as np
-
 from rmtpy.ensembles import Poisson
-from rmtpy.simulations import SpectralStatisticsSimulation
 
-with TemporaryDirectory() as output_root:
-    simulation = SpectralStatisticsSimulation(
-        ensemble=Poisson(num_majoranas=4, max_spectral_polynomial_degree=0, seed=123),
-        realizs=8,
-    )
-    simulation.execute()
-    directory = simulation.save(output_root)
-    restored = SpectralStatisticsSimulation.load(directory)
-    errors = restored.raw_buffers.form_factors.form_factor_standard_error
-    print(errors[np.isfinite(errors)][:5])
-    restored.plot(directory, show_uncertainty=False)
+source = Poisson(num_majoranas=4, seed=123, eigvec_ensemble_flag="GSE")
+levels = api.plan(source, "spectra", sequence=source.sequence,
+                  measurements=dict(fields=("energies",), coordinate="raw"))
+request = dict(kind="power", times=[0., 0.3, 1.], window=None)
+with TemporaryDirectory() as store:
+    run = api.save(api.sample(levels, indices=range(1, 9), workers=1), store=store)
+    result = api.estimate(run, statistic=request, uncertainty="delete_draw")
+    print(result.ordinary_se)
 ```
 
 ## Saved runs and plotting
 
 ### Archives and naming
 
-`save(root)` creates a path from the simulation family and physical parameters,
-ending in a UTC timestamp. A spectral run has a structure such as:
+Indexed runs, estimates and predictions use immutable manifests and
+numerical arrays under `objects/<id>/`. Keep the referenced parent objects
+together. `api.load(id, store=store)` verifies the dependencies. An export
+with `selection="values_and_errors"` is a summary table.
 
-```text
-outputs/
-└── spectral_statistics_simulation/
-    └── SYK_4_even/Nm_8/J_p1/max_polydeg_0/realizs_64/
-        └── gaussian_width_fraction_p0d2/
-            └── <UTC timestamp>/
-                ├── manifest.json
-                ├── spectral_histogram/
-                │   ├── spectral_histogram_data.npz
-                │   └── spectral_histogram_plot.png
-                └── spectral_form_factors_gaussian_windowed_weight_unfolded/
-                    ├── spectral_form_factors_gaussian_windowed_weight_unfolded_data.npz
-                    └── spectral_form_factors_gaussian_windowed_weight_unfolded_plot.png
-```
+For the remaining families `save(root)` builds a path from the simulation
+and physical parameters, ending in a UTC timestamp.
 
 SYK directory names such as `SYK_4_even` encode both the interaction order
 `q` and parity, so there is no additional `q_4` directory. The complete
@@ -1560,9 +1417,7 @@ Form-factor ordinates use the range $`D^{-2.2}`$ to $`D^{0.2}`$, with major
 ticks at $`D^{-2}`$, $`D^{-1}`$, and 1. Spacing plots display the normalized
 range 0 to 2.5. Pole-width plots display $`\Gamma/\Gamma_{\mathrm W}`$
 on linear axes, with a default visible range 0 to 5; plotting limits do
-not change saved bins or normalization. CDO purity and entropy figures
-pair the observable with its departure from $`1/D`$ or $`\ln D`$.
-Mean-survival filenames begin with `mean_survival_probability`.
+not change saved bins or normalization.
 
 Axes generally leave at least 5% padding beyond outer major ticks, measured in
 display coordinates. A nonnegative ordinate starting at zero retains that
@@ -1575,40 +1430,11 @@ measured in nats.
 
 ### CDO discrepancy plots
 
-The HS and KL divergence figures use the losses defined under
-[density-operator estimates](#ensemble-dynamics-and-density-operator-estimates).
-Upper panels show $`L_{\mathrm{HS}}/(1-1/D)`$ or $`L_{\mathrm{KL}}/\ln D`$;
-lower panels show $`D^2(L_{\mathrm{HS}}-B_{\mathrm{HS}})`$ or
-$`D(L_{\mathrm{KL}}-H(p))`$. Standalone ratio plots divide the absolute
-loss by its empirical baseline and report undefined zero-baseline ratios
-as `NaN`. These scalings change presentation, not the underlying estimates.
-When the full discrepancy range is at least ten times its late-time
-range, the lower panel automatically zooms its linear y-axis. The late-time
-interval starts at the logarithmic midpoint of the standard time range:
-`scale * sqrt(dimension)` for raw data, or `scale / sqrt(dimension)` for
-unfolded data, and extends to the plotted right edge. Custom horizontal limits
-do not move this midpoint. Curve and displayed uncertainty-band values at an
-unsampled midpoint are interpolated linearly in logarithmic time.
-The lower limit is the interval's minimum minus 10% of its span, including
-displayed uncertainty bands. The upper limit is 1.10 times the larger GOE/GUE
-central curve value at the midpoint, excluding uncertainty. No zero lower
-bound is imposed on the zoom. GSE-only plots and plots without usable GOE/GUE
-midpoint values retain their existing Heisenberg-time zoom bounds.
-Both panels retain the same time axis; an inset labeled "All times" preserves
-the early peak and uses integer y-tick labels without plus signs or decimals.
-Only the upper panel displays a legend; standalone excess plots retain theirs.
-Small-system figures with comparable peak and tail ranges keep their
-full-range presentation.
-
-For direct plotting, `CDOEstimatePlot` in
-`rmtpy.simulations.cdo_estimate.cdo_estimate.cdo_estimate_plot` accepts
-`scaled_excess_view="auto"` (the default), `"full"` to retain the full-range
-view, or `"late_time"` to request the zoom whenever usable late-time data exist.
-This also applies to standalone `mode="scaled_excess"` figures. Explicit
-`scaled_excess_ylim` in paired figures, or `ylim` in standalone figures, takes
-precedence and disables the zoom. Insufficient or constant late-time data fall
-back to the full-range view. Plotting from saved data needs no new realizations;
-the zoom preserves finite-sample discrepancies and overlapping uncertainty bands.
+Choose `quantity="contrast"` for the observed survival minus the calibrated
+prediction, `"distance"` for the mean population distance, `"hs"` or `"kl"`
+for absolute losses, or `"hs_excess"` and `"kl_excess"` for the respective
+empirical excesses. Pointwise errors refit the calibration and empirical
+baseline on matched deletions. They are descriptive at cusps or boundaries.
 
 ## Theory completion and aggregation
 
@@ -1658,22 +1484,24 @@ separately scheduled job.
 
 ### Pooling independent runs
 
-Call the desired family's `aggregate(superfolder, compute_theory=None)`
+For the six summary families call `aggregate(superfolder, compute_theory=None)`
 method on a directory whose immediate children are named
 `job_<integer>_outputs`. Each child must contain exactly one saved run of
 that family. Scientific settings and dtypes must match. Seeds, streams and
 realization counts may differ. Aggregation checks the numerical environment
 within each sequence and rejects overlapping index ranges for that sequence.
 
-```python
-from rmtpy.simulations import SpectralStatisticsSimulation
+For indexed spectra and states, combine verified rows before estimating.
 
-aggregate = SpectralStatisticsSimulation.aggregate("syk_cluster_results")
-directory = aggregate.save("syk_aggregated_outputs")
-aggregate.plot(directory)
+```python
+with TemporaryDirectory() as store:
+    first = api.save(api.sample(levels, indices=[1, 2], workers=1), store=store)
+    tail = api.continue_sequence(first, sequence=levels.sequence, count=3)
+    pooled = api.save(api.pool([first, tail]), store=store)
+    print(api.estimate(pooled, statistic=request, uncertainty="delete_draw").connected)
 ```
 
-The returned simulation is complete. Its realization count is the sum of
+In the summary families the returned simulation is complete. Its realization count is the sum of
 worker counts, and its curves and errors are calculated from pooled counts,
 moments, and covariance summaries. Between-worker mean differences enter
 the uncertainty calculation. The manifest records contributing directories,
@@ -1694,7 +1522,7 @@ This four-task spectral job divides eight draws evenly across the workers.
 
 ```bash
 python -m slurm \
-  --simulation spectral-statistics \
+  --simulation spectra \
   --ensemble "{'name': 'SYK', 'q': 4, 'N': 16, 'seed': 123}" \
   --realizs 8 \
   --directory outputs/slurm_tutorial \
@@ -1751,7 +1579,7 @@ Supply family options through `--simulation-args`:
 
 | `--simulation` | Required arguments and useful optional controls |
 | --- | --- |
-| `spectral-statistics` | No additional required inputs; optional `gaussian_window_width_fraction` |
+| `spectra` | Complete indexed levels. Plotting requires `times` and accepts `coordinate`, `degree` and `window` |
 | `resonance-statistics` | Optional window fraction, width support/bin count, center energy, separation grids, jackknife count, and theory controls |
 | `partial-widths-statistics` | `width_indices`, e.g. `[[0, 0], [0]]` |
 | `time-delay-statistics` | `energies`; optional sweep, delay ranges/bin count, and spectral overlay directory |
@@ -1796,8 +1624,8 @@ $`\binom{N_m}{q}`$ monomials, giving $`O(D\binom{N_m}{q})`$ storage. Constructor
 limits are broad bounds; an accepted configuration may still exceed a
 machine's available memory.
 
-Streams process one realization at a time. Histogram counts, form-factor
-moments, and uncertainty summaries avoid retaining all sampled spectra.
+Indexed spectra retain every level. State runs also retain a population for
+each draw, basis label and time. Summary families stream one draw at a time.
 Memory nevertheless grows with the selected grids, observables, channels,
 and coupling strengths. The Weisskopf covariance summary grows quadratically
 with channel count.
@@ -1815,8 +1643,9 @@ to zero and reject larger negative widths.
 
 Histogram supports are fixed and half-open. Inspect the relevant coverage
 counters and normalization before interpreting a truncated distribution.
-Ordinary level, spacing, and closed-state width PDFs normalize over captured
-counts, so their integral does not reveal omitted mass.
+Closed level and spacing histograms normalize over eligible values by default.
+Use `conditional=True` to normalize over captured values. Closed-state width
+PDFs normalize over captured counts.
 Coefficient histograms retain underflow and overflow for additive aggregation;
 delay histograms additionally distinguish rejected values and normalize by
 all samples. A wider plot axis cannot recover samples omitted by the saved

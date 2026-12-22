@@ -15,7 +15,6 @@ from ..grids import Support
 from ..plans import generation_for
 from ..polynomials import FloatFunction, OrthonormalPolynomials
 from ..universal import (
-    connected_bulk_sff,
     eigval_degeneracy,
     porter_thomas_distribution,
     universality_class,
@@ -237,20 +236,6 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         /,
     ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
         return wigner_surmise(spacings, dyson_index=self.dyson_index)
-
-    def universal_connected_bulk_sff(
-        self,
-        /,
-        times: np.ndarray[tuple[int], np.dtype[np.floating]],
-        *,
-        gaussian_window_width: float | None = None,
-    ) -> np.ndarray[tuple[int, ...], np.dtype[np.floating]]:
-        return connected_bulk_sff(
-            times,
-            dyson_index=self.dyson_index,
-            dimension=self.dimension,
-            gaussian_window_width=gaussian_window_width,
-        )
 
     def _allocate_empty_complex_hermitian_memory_for_matrix(
         self,

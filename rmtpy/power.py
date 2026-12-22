@@ -13,72 +13,166 @@ class Power:
     plugin: NDArray[np.float64]
 
 
-def _require_complete(dimension: int, multiplicity: int, window: None) -> None:
-    if window is not None:
-        raise ValueError("Only complete spectra are supported.")
+@dataclass(frozen=True, slots=True)
+class Window:
+    weights: np.ndarray
+    log_scale: float
+
+
+def window_spec(window):
+    if window is None:
+        return None
+    if not isinstance(window, dict):
+        raise ValueError("Supply a hard or Gaussian window")
+    kind = window.get("kind")
+    if kind == "hard":
+        if (
+            set(window) != {"kind", "left", "right", "closed"}
+            or type(window["closed"]) is not bool
+        ):
+            raise ValueError("Specify left, right and closed for both endpoints")
+        left, right = float(window["left"]), float(window["right"])
+        if not np.isfinite([left, right]).all() or left >= right:
+            raise ValueError("Require finite increasing boundaries")
+        return dict(kind=kind, left=left, right=right, closed=window["closed"])
+    if kind == "gaussian" and set(window) == {"kind", "center", "width"}:
+        center, width = float(window["center"]), float(window["width"])
+        if not np.isfinite([center, width]).all() or width <= 0:
+            raise ValueError(
+                "Require finite center and positive finite Gaussian standard deviation"
+            )
+        return dict(kind=kind, center=center, width=width)
+    raise ValueError("Unknown spectral window")
+
+
+def level_weights(levels, *, window) -> Window:
+    x = np.asarray(levels, dtype=float)
+    if window["kind"] == "hard":
+        left, right = window["left"], window["right"]
+        inside = (
+            (x >= left) & (x <= right) if window["closed"] else (x > left) & (x < right)
+        )
+        return Window(inside.astype(float), 0.0)
+    with np.errstate(over="ignore"):
+        logs = -0.5 * ((x - window["center"]) / window["width"]) ** 2
+    offset = float(logs.max())
+    if not np.isfinite(offset):
+        return Window(np.zeros_like(x), float("-inf"))
+    return Window(np.exp(logs - offset), offset)
+
+
+def _check_blocks(dimension: int, multiplicity: int) -> None:
     if multiplicity not in (1, 2) or dimension < 1 or dimension % multiplicity:
         raise ValueError("Expected a complete set of singlets or doublets.")
 
 
 def trace_amplitude(
-    x: NDArray[np.float64],
-    *,
-    times: NDArray[np.float64],
-    window: None,
-    multiplicity: int,
-    widths: None,
-) -> NDArray[np.complex128]:
-    energies = np.asarray(x, dtype=np.float64)
-    times = np.asarray(times, dtype=np.float64)
-    if widths is not None or energies.ndim != 1 or times.ndim != 1:
-        raise ValueError("Expected raw energies and times as vectors, without widths.")
-    _require_complete(energies.size, multiplicity, window)
-
+    x, *, times, window: Window | None, multiplicity: int, widths: None
+) -> np.ndarray:
+    levels = np.asarray(x, dtype=float)
+    times = np.asarray(times, dtype=float)
+    if widths is not None or levels.ndim != 1 or times.ndim != 1:
+        raise ValueError("Expected levels and times as vectors, without widths.")
+    _check_blocks(levels.size, multiplicity)
+    argument = times if window is None else times / multiplicity
     with np.errstate(over="ignore", invalid="ignore"):
-        phases = np.outer(times, energies)
+        phases = np.outer(argument, levels)
     if not np.isfinite(phases).all():
-        raise ValueError("Energy × time must be finite.")
-    return np.exp(-1j * phases).sum(axis=1)
+        raise ValueError("Level × argument must be finite.")
+    terms = np.exp(-1j * phases)
+    if window is not None:
+        if window.weights.shape != levels.shape or not np.isfinite(window.weights).all():
+            raise ValueError("Require one finite weight per level")
+        terms *= window.weights
+    return terms.sum(axis=1)
+
+
+def common_weights(windows):
+    offsets = np.array([w.log_scale for w in windows])
+    shift = float(offsets.max(initial=-np.inf))
+    if not np.isfinite(offsets).all():
+        return np.zeros(len(windows)), np.zeros(len(windows)), None
+    factors = np.exp(offsets - shift)
+    diagonal = np.array([w.weights @ w.weights for w in windows]) * factors**2
+    return factors, diagonal, shift
+
+
+def _spread(values):
+    shifted = values - values[0]
+    return np.sqrt(np.sum((shifted - shifted.mean(axis=0)) ** 2, axis=0))
+
+
+def _center(traces):
+    shifted = traces - traces[0]
+    return np.abs(shifted - shifted.mean(axis=0)) ** 2
 
 
 def estimate_power(
-    amplitudes: NDArray[np.complex128],
+    amplitudes,
     *,
     dimension: int,
-    window: None,
+    window: list[Window] | None,
     multiplicity: int,
     uncertainty: str,
+    common_phase: np.ndarray | None = None,
 ) -> Power:
-    _require_complete(dimension, multiplicity, window)
+    _check_blocks(dimension, multiplicity)
     if uncertainty != "delete_draw":
         raise ValueError("Power requires whole-draw deletion.")
-    traces = np.asarray(amplitudes, dtype=np.complex128)
-    if traces.ndim != 2 or not np.isfinite(traces).all():
+    rows = np.asarray(amplitudes, dtype=np.complex128)
+    if rows.ndim != 2 or not np.isfinite(rows).all():
         raise ValueError("Expected finite trace amplitudes indexed by draw and time.")
+    n, size = rows.shape
+    if window is not None and len(window) != n:
+        raise ValueError("Require one window per complete row")
+    missing = np.full(size, np.nan)
+    if n == 0:
+        return Power(*(missing.copy() for _ in range(5)))
+    if window is None:
+        traces = rows
+        denominator = dimension**2
+    else:
+        factors, diagonal, _ = common_weights(window)
+        traces = rows * factors[:, None]
+        denominator = dimension * multiplicity * diagonal.mean()
+        if denominator == 0:
+            return Power(*(missing.copy() for _ in range(5)))
 
-    n, num_times = traces.shape
-    unavailable = np.full(num_times, np.nan)
-    if not n:
-        return Power(*(unavailable.copy() for _ in range(5)))
-
-    normalization = dimension**2
-    powers = np.abs(traces) ** 2 / normalization
-    ordinary = powers.mean(axis=0)
-
-    shifted = traces - traces[0]
-    centered = shifted - shifted.mean(axis=0)
-    fluctuations = np.abs(centered) ** 2 / normalization
-    plugin = fluctuations.mean(axis=0)
+    powers = np.abs(traces) ** 2
+    if common_phase is not None:
+        if common_phase.shape != (n,) or common_phase.dtype != bool or window is not None:
+            raise ValueError("Identify common phases only on complete spectra")
+        powers[common_phase] = dimension**2
+    ordinary = powers.mean(axis=0) / denominator
+    fluctuations = _center(traces)
+    plugin = fluctuations.mean(axis=0) / denominator
     if n == 1:
-        return Power(
-            ordinary, unavailable, unavailable.copy(), unavailable.copy(), plugin
-        )
+        return Power(ordinary, missing, missing.copy(), missing.copy(), plugin)
+    connected = fluctuations.sum(axis=0) / ((n - 1) * denominator)
+    factor = np.sqrt((n - 1) / n)
+    connected_se = missing
+    if window is None:
+        ordinary_se = _spread(powers) / (np.sqrt(n * (n - 1)) * denominator)
+        if n >= 3:
+            connected_se = (
+                factor * _spread(fluctuations) * n / ((n - 1) * (n - 2) * denominator)
+            )
+        return Power(ordinary, connected, ordinary_se, connected_se, plugin)
 
-    connected = fluctuations.sum(axis=0) / (n - 1)
-    ordinary_se = powers.std(axis=0, ddof=1) / np.sqrt(n)
-    connected_se = unavailable
+    dominant = int(diagonal.argmax())
+    retained_windows = window[:dominant] + window[dominant + 1 :]
+    factors, remaining, _ = common_weights(retained_windows)
+    if remaining.sum() == 0:
+        return Power(ordinary, connected, missing, missing.copy(), plugin)
+    retained = np.delete(rows, dominant, axis=0) * factors[:, None]
+    totals = diagonal.sum() - diagonal
+    totals[dominant] = remaining.sum()
+    deleted_norm = dimension * multiplicity * totals[:, None] / (n - 1)
+    deleted_power = powers.sum(axis=0) - powers
+    deleted_power[dominant] = np.sum(np.abs(retained) ** 2, axis=0)
+    ordinary_se = factor * _spread(deleted_power / ((n - 1) * deleted_norm))
     if n >= 3:
-        deletion_deviations = n * (plugin - fluctuations) / ((n - 1) * (n - 2))
-        connected_se = np.sqrt((n - 1) / n * np.sum(deletion_deviations**2, axis=0))
-
+        deleted_scatter = fluctuations.sum(axis=0) - n / (n - 1) * fluctuations
+        deleted_scatter[dominant] = _center(retained).sum(axis=0)
+        connected_se = factor * _spread(deleted_scatter / ((n - 2) * deleted_norm))
     return Power(ordinary, connected, ordinary_se, connected_se, plugin)

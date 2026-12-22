@@ -9,10 +9,11 @@ import attrs
 import numpy as np
 from matplotlib import pyplot as plt
 
+from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, Poisson
 from rmtpy.naming import format_fixed_decimal
-from rmtpy.simulations import ResonanceStatisticsSimulation, SpectralStatisticsSimulation
+from rmtpy.simulations import ResonanceStatisticsSimulation
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.partial_widths_statistics.partial_width_histogram import (
@@ -33,7 +34,6 @@ from rmtpy.simulations.scattering_correlations.scattering_correlations import (
 from rmtpy.simulations.scattering_correlations.scattering_fluctuations import (
     ScatteringFluctuationsPlot,
 )
-from rmtpy.simulations.spectral_statistics.spectral_histogram import SpectralHistogramPlot
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogram,
     TimeDelayHistogramPlot,
@@ -171,7 +171,22 @@ class PlotNotationTests(PlotTestCase):
             (SYK(seed=123, num_majoranas=8, q=2, max_spectral_polynomial_degree=0), "QH"),
             (SYK(seed=123, num_majoranas=8, q=4, max_spectral_polynomial_degree=0), "QH"),
         ):
-            spectral = SpectralStatisticsSimulation(ensemble=ensemble, realizs=17)
+            with tempfile.TemporaryDirectory() as root:
+                spec = api.plan(
+                    ensemble,
+                    "spectra",
+                    sequence=ensemble.sequence,
+                    measurements=dict(fields=("energies",), coordinate="raw"),
+                )
+                run = api.save(
+                    api.sample(spec, indices=range(1, 18), workers=1), store=root
+                )
+                edges = np.linspace(*ensemble.spectral_density.plot_range, 9)
+                histogram = api.histogram(run, edges=edges)
+                profile = api.coefficient_statistics(run, degree=0, grid=edges)
+                np.testing.assert_allclose(
+                    profile.reference, ensemble.spectral_density.weight_pdf(edges)
+                )
             compound: CompoundEnsemble
             if isinstance(ensemble, Poisson):
                 compound = PoissonCompoundEnsemble(ensemble=ensemble, num_open_channels=2)
@@ -190,7 +205,7 @@ class PlotNotationTests(PlotTestCase):
                     ):
                         scale = np.pi * ensemble.spectral_radius
                         limits = (0.0, 2.5) if custom else (0.0, 3.25)
-                        plot: SpectralHistogramPlot | ResonanceHistogramPlot
+                        plot: ResonanceHistogramPlot
                         if resonant:
                             data = resonance.raw_buffers.resonance_centers
                             data.histogram[:] = peak / scale
@@ -198,11 +213,25 @@ class PlotNotationTests(PlotTestCase):
                                 data=data, context=resonance.manifest, ylim=limits
                             )
                         else:
-                            spectral_data = spectral.raw_buffers.levels
-                            spectral_data.histogram[:] = peak / scale
-                            plot = SpectralHistogramPlot(
-                                data=spectral_data, context=spectral.manifest, ylim=limits
+                            _, ax = plt.subplots()
+                            if custom:
+                                ax.set_ylim(0, limits[-1] / scale)
+                            displayed = histogram.density.copy()
+                            displayed[:] = peak / scale
+                            from dataclasses import replace
+
+                            step = replace(histogram, density=displayed).plot(ax)
+                            np.testing.assert_array_equal(
+                                step.get_data().values, displayed
                             )
+                            if custom:
+                                self.assertAlmostEqual(ax.get_ylim()[1] * scale, 2.5)
+                            else:
+                                self.assertGreaterEqual(
+                                    ax.get_ylim()[1] * scale, max(3.25, peak) - 1e-12
+                                )
+                            plt.close(ax.figure)
+                            continue
                         plot.set_derived_attributes()
                         upper = plot.ylim[1] * scale
                         if custom:

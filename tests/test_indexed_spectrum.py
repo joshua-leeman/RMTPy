@@ -81,17 +81,17 @@ def reference_matrix(index):
 
 
 class IndexedInputTests(unittest.TestCase):
-    def test_only_complete_raw_double_spectra(self):
+    def test_complete_native_spectra(self):
         for invalid in (
             dict(law="Poisson"),
-            dict(law="GOE"),
+            dict(law="other"),
             dict(frame="GSE"),
             dict(num_majoranas=True),
             dict(num_majoranas=7),
             dict(num_majoranas=2),
             dict(num_majoranas=34),
             dict(num_majoranas=8.0),
-            dict(precision="float32"),
+            dict(precision="float16"),
             dict(radius=0),
             dict(radius=-2),
             dict(radius=math.inf),
@@ -106,7 +106,15 @@ class IndexedInputTests(unittest.TestCase):
             ):
                 indexed_plan(GUE_INPUT | invalid)
         with self.assertRaises(ValueError):
-            indexed_plan(PAIRED_INPUT | dict(frame="GOE"))
+            indexed_plan(PAIRED_INPUT | dict(frame="other"))
+        for law in ("GOE", "GUE", "GSE", "BdGC", "BdGD"):
+            for inputs in (GUE_INPUT | dict(law=law), PAIRED_INPUT | dict(frame=law)):
+                for precision in ("float32", "float64"):
+                    spec = indexed_plan(inputs | dict(precision=precision))
+                    with self.subTest(inputs=inputs, precision=precision):
+                        self.assertTrue(
+                            api.sample(spec, indices=[1], workers=1).valid.all()
+                        )
         for experiment, changes in (
             ("states", {}),
             ("spectra", dict(fields=())),
@@ -408,7 +416,7 @@ class SpectrumLayoutTests(unittest.TestCase):
             patch("rmtpy.solves.zheev", return_value=failed) as solve,
         ):
             result = sampling.sample(spec, indices=(4,), workers=1)
-        calls.assert_called_once_with(spec.sequence, index=4)
+        calls.assert_called_once_with(spec.sequence, index=4, frame=False)
         solve.assert_called_once()
         (row,) = result.rows
         self.assertEqual(row.index, 4)

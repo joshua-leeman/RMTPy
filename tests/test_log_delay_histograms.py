@@ -19,14 +19,10 @@ from matplotlib.scale import LogTransform
 
 from rmtpy.simulations import (
     Simulation,
-    SpectralStatisticsSimulation,
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
-from rmtpy.simulations.time_delay_statistics.spectral_form_factors_overlay import (
-    SpectralFormFactorsOverlay,
-)
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
     UnfoldedTimeDelayHistogramPlot,
@@ -37,6 +33,7 @@ from tests.support import (
     build_compound,
     no_sampling,
 )
+from tests.test_time_delay_weisskopf import saved_overlay
 
 THEORY = "rmtpy.simulations.time_delay_statistics.time_delay_statistics_simulation.predict_transmission"
 
@@ -50,11 +47,8 @@ class DelayLogAxesTests(PlotTestCase):
             coupling_multipliers=(1,),
         )
         simulation.execute()
-        spectral = SpectralStatisticsSimulation(
-            ensemble=deepcopy(simulation.compound.ensemble), realizs=2
-        )
-        spectral.execute()
-        overlay = SpectralFormFactorsOverlay(simulation=spectral)
+        with tempfile.TemporaryDirectory() as root:
+            overlay = saved_overlay(root, simulation.compound.ensemble)
         default_size = np.asarray(plt.rcParams["figure.figsize"], dtype=float)
         for data in simulation:
             for selected in (None, overlay):

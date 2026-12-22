@@ -95,3 +95,31 @@ class UnfoldingBoundaryTests(unittest.TestCase):
         factory = TruncatedPolynomialCDFFactory(density=density, degrees=(2,))
         with self.assertRaises(ValueError):
             _ = factory.build_interpolators_from_coeffs(np.array([1.0, 0.0]))
+
+
+class CompleteCountTests(unittest.TestCase):
+    def test_order_support_and_reversals(self):
+        from rmtpy.coordinates import CountReference, map_levels
+
+        density = PoissonEnsemble(
+            num_majoranas=8, max_spectral_polynomial_degree=3
+        ).spectral_density
+        reference = CountReference(density)
+        x = np.linspace(-0.9, 0.9, 8) * density.support_radius
+        for degree in (3, 1, 2):
+            mapped = map_levels(x, coordinate="fit", reference=reference, degree=degree)
+            np.testing.assert_allclose(
+                mapped.coefficients, density.compute_variate_coeffs(x)[: degree + 1]
+            )
+        x = np.linspace(-0.95, -0.55, 8) * density.support_radius
+        failed = map_levels(x, coordinate="fit", reference=reference, degree=1)
+        self.assertEqual(failed.reason, "negative fitted density")
+        self.assertLess(failed.minimum_slope, 0)
+        y = x / density.support_radius
+        np.testing.assert_allclose(failed.values, 4 * y + 6 * y.mean() * y**2, atol=1e-7)
+        with self.assertRaises(ValueError):
+            map_levels(x[::-1], coordinate="ensemble", reference=reference)
+        outside = map_levels(x * 2, coordinate="ensemble", reference=reference)
+        self.assertEqual(outside.reason, "outside support")
+        self.assertIsNone(outside.values)
+        np.testing.assert_array_equal(map_levels(x * 2, coordinate="raw").values, x * 2)

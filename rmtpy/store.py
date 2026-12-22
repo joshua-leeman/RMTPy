@@ -12,17 +12,18 @@ from uuid import uuid4
 
 import numpy as np
 
-from .draws import Generation, Sequence
+from .draws import Generation, Sequence, SYKGeneration
 from .records import (
     Allocation,
     Estimate,
     Observation,
     Plan,
-    PowerResult,
     Prediction,
     Receipt,
+    Result,
     Run,
     StagedSample,
+    StateResult,
     canonical,
     validate_result,
 )
@@ -69,6 +70,20 @@ def pool(runs) -> StagedSample:
     return union
 
 
+def _solver(plan):
+    law = plan.generation
+    if law.law == "Poisson" and plan.experiment == "spectra":
+        return None
+    real = (law.frame or law.law) == "GOE" or (
+        isinstance(law, SYKGeneration) and law.model.dyson_index == 1
+    )
+    single = law.precision == "float32"
+    solver = (
+        ("ssyev" if single else "dsyev") if real else ("cheev" if single else "zheev")
+    )
+    return solver + "-lower-" + ("vectors" if plan.experiment == "states" else "values")
+
+
 def _run_record(data: StagedSample):
     generation = data.plan.generation
     membership = data.membership
@@ -82,6 +97,9 @@ def _run_record(data: StagedSample):
         "index": np.array([index for seed, stream, index in membership], dtype="<u8"),
         "valid": data.valid.astype("u1"),
     }
+    if data.plan.experiment == "states":
+        for name in ("populations", "norm_error", "leakage"):
+            arrays[name] = np.stack([getattr(row, name) for row in data.rows])
     positions = {key: i for i, key in enumerate(membership)}
     plans = {a.attempt: a.plan for a in data.allocations}
     receipts = []
@@ -99,6 +117,8 @@ def _run_record(data: StagedSample):
                     fingerprint=row.fingerprint,
                     key_digest=row.key_digest,
                     frame_digest=row.frame_digest,
+                    frame_fingerprint=row.frame_fingerprint,
+                    coefficient_fingerprint=row.coefficient_fingerprint,
                     scale=row.scale,
                     residual=row.residual,
                 )
@@ -116,12 +136,18 @@ def _run_record(data: StagedSample):
             )
         )
     manifest = dict(
-        schema="raw-spectrum-v1",
+        schema="indexed-v3",
         kind="run",
         parents=data.parents,
         measurement_id=data.plan.measurement_id,
-        method="complete_levels-v1",
-        solver="zheev-lower-values" if generation.law == "GUE" else None,
+        method=data.plan.experiment,
+        solver=_solver(data.plan),
+        storage_precision="float64",
+        block_index=tuple(
+            j // generation.multiplicity for j in range(generation.dimension)
+        ),
+        time_unit="1/E",
+        hbar=1,
         ordering="ascending",
         multiplicity=generation.multiplicity,
         energy_unit=generation.energy_unit,
@@ -137,18 +163,12 @@ def _run_record(data: StagedSample):
     return manifest, arrays
 
 
-def _result_record(result: PowerResult):
-    arrays = {name: getattr(result, name) for name in result.arrays}
-    statuses = {}
-    for quantity in ("ordinary", "connected"):
-        statuses[quantity] = result.status(quantity)
-        statuses[quantity + "_se"] = result.se_status(quantity)
-    if isinstance(result, Estimate):
-        statuses["plugin"] = result.status("ordinary")
+def _result_record(result: Result):
     manifest = dict(
-        schema="raw-spectrum-v1",
-        kind="estimate" if isinstance(result, Estimate) else "prediction",
-        parents=(result.parent_id,),
+        schema="indexed-v3",
+        kind=result.kind,
+        family="states" if isinstance(result, StateResult) else "spectra",
+        parents=(result.parent_id, *result.reference_ids),
         reference_ids=result.reference_ids,
         membership=result.membership,
         generation=asdict(result.generation),
@@ -158,42 +178,49 @@ def _result_record(result: PowerResult):
         uncertainty=result.uncertainty,
         sampling_unit="draw",
         coordinate=result.coordinate,
-        window=None,
-        widths=None,
+        details=result.details,
         hbar=1,
-        normalization=result.generation.dimension**2,
-        squared_weight_sum=result.generation.dimension,
         time_unit=result.time_unit,
         unit=result.unit,
         precision="float64",
         attempted=result.attempted,
-        eligible=result.retained,
         retained=result.retained,
         failed=result.failed,
-        excluded=0,
-        statuses=statuses,
+        excluded=result.excluded,
     )
-    return manifest, arrays
+    return manifest, result.payload
 
 
-def _check_parent(run: Run, result: PowerResult) -> None:
+def _check_parent(run: Run, result: Result) -> None:
     validate_result(result)
     if (
         result.parent_id != run.id
         or result.generation != run.plan.generation
         or result.membership != run.membership
-        or result.retained != int(run.valid.sum())
+        or result.retained + result.excluded != int(run.valid.sum())
     ):
         raise ValueError("Incompatible numerical parent or draw membership")
+    if isinstance(result, StateResult) and (
+        run.plan.experiment != "states"
+        or result.details.get("initial") != run.plan.initial
+        or not np.array_equal(result.times, run.plan.times)
+    ):
+        raise ValueError("Incompatible preparation or physical times")
 
 
-def _file_record(name: str, array: np.ndarray, payload: bytes) -> dict:
+def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict:
     if name == "energies":
         axes, unit = ("draw", "level"), "E"
+    elif manifest["kind"] == "run" and name == "populations":
+        axes, unit = ("draw", "basis", "time"), "1"
+    elif manifest["kind"] == "run" and name in ("norm_error", "leakage"):
+        axes, unit = ("draw", "time"), "1"
+    elif array.ndim == 2:
+        axes, unit = ("basis", "time"), "1"
     elif name in ("sequence", "index", "valid"):
         axes, unit = ("draw",), "1"
     else:
-        axes, unit = ("time",), "1/E" if name == "times" else "1"
+        axes, unit = ("time",), manifest["time_unit"] if name == "times" else "1"
     return dict(
         role=name,
         dtype=array.dtype.str,
@@ -207,14 +234,14 @@ def _file_record(name: str, array: np.ndarray, payload: bytes) -> dict:
     )
 
 
-def _encode_arrays(arrays):
+def _encode_arrays(arrays, manifest):
     payloads = {}
     inventory = {}
     for name, array in arrays.items():
         buffer = io.BytesIO()
         np.save(buffer, array, allow_pickle=False)
         payloads[name] = buffer.getvalue()
-        inventory[name] = _file_record(name, array, payloads[name])
+        inventory[name] = _file_record(name, array, payloads[name], manifest)
     return inventory, payloads
 
 
@@ -229,18 +256,24 @@ def _decode_scalar(fields):
 
 
 def _read_object(directory, object_id):
+    if not stat.S_ISDIR(directory.lstat().st_mode) or not stat.S_ISREG(
+        (directory / "manifest.json").lstat().st_mode
+    ):
+        raise ValueError("Require a local object directory and regular manifest")
     payload = (directory / "manifest.json").read_bytes()
     if sha256(payload).hexdigest() != object_id:
         raise ValueError(f"Wrong manifest for {object_id}")
     manifest = json.loads(payload, object_hook=_decode_scalar)
-    if canonical(manifest) != payload or manifest["schema"] != "raw-spectrum-v1":
+    if canonical(manifest) != payload or manifest["schema"] != "indexed-v3":
         raise ValueError("Unrecognized manifest encoding")
-    roles = {
-        "run": ("energies", "index", "sequence", "valid"),
-        "prediction": Prediction.arrays,
-        "estimate": Estimate.arrays,
-    }[manifest["kind"]]
     inventory = manifest.pop("inventory")
+    roles = set(inventory)
+    if not all(re.fullmatch("[a-zA-Z][a-zA-Z0-9_]*", name) for name in roles):
+        raise ValueError("Invalid array role")
+    if manifest["kind"] == "run":
+        roles = {"energies", "index", "sequence", "valid"}
+        if manifest["method"] == "states":
+            roles.update(("populations", "norm_error", "leakage"))
     files = {"manifest.json"} | {name + ".npy" for name in roles}
     entries = {path.name for path in directory.iterdir()}
     if directory.name == object_id and ".DS_Store" in entries:
@@ -249,8 +282,10 @@ def _read_object(directory, object_id):
             entries.remove(".DS_Store")
     if set(inventory) != set(roles) or entries != files:
         raise ValueError(f"Incomplete or foreign files for {object_id}")
+    if any(not stat.S_ISREG((directory / name).lstat().st_mode) for name in files):
+        raise ValueError("Expected regular object members")
     arrays = {}
-    for name in roles:
+    for name in sorted(roles):
         payload = (directory / (name + ".npy")).read_bytes()
         record = inventory[name]
         if (
@@ -262,7 +297,7 @@ def _read_object(directory, object_id):
         expected = {"index": "<u8", "sequence": "<u4", "valid": "|u1"}.get(name, "<f8")
         if array.dtype.str != expected or not array.flags.c_contiguous:
             raise ValueError(f"Wrong representation of {name}")
-        if canonical(_file_record(name, array, payload)) != canonical(record):
+        if canonical(_file_record(name, array, payload, manifest)) != canonical(record):
             raise ValueError(f"Wrong data or role for {name}")
         arrays[name] = array
     return manifest, arrays
@@ -271,20 +306,35 @@ def _read_object(directory, object_id):
 def _allocation(fields) -> Allocation:
     plan = fields["plan"]
     sequence = plan["sequence"]
-    generation = Generation(**sequence["generation"])
+    kind = SYKGeneration if sequence["generation"]["law"] == "SYK" else Generation
+    generation = kind(**sequence["generation"])
     bound = Sequence(**(sequence | {"generation": generation}))
-    spec = Plan(**(plan | {"sequence": bound, "fields": tuple(plan["fields"])}))
+    spec = Plan(
+        **(
+            plan
+            | {
+                "sequence": bound,
+                "fields": tuple(plan["fields"]),
+                "times": tuple(plan["times"]),
+            }
+        )
+    )
     return Allocation(
         spec, tuple(fields["indices"]), fields["workers"], fields["attempt"]
     )
 
 
-def _receipt(fields, energies) -> Receipt:
+def _receipt(fields, arrays) -> Receipt:
     observations = []
     for item in fields["observations"]:
         data = item.copy()
         position = data.pop("position")
-        observations.append(Observation(**data, energies=energies[position]))
+        payload = {
+            name: arrays[name][position]
+            for name in ("energies", "populations", "norm_error", "leakage")
+            if name in arrays
+        }
+        observations.append(Observation(**data, **payload))
     return Receipt(
         **(
             fields
@@ -321,9 +371,9 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
             parents=tuple(manifest["parents"]),
             sources=tuple(parent.store for parent in parents),
             allocations=tuple(map(_allocation, manifest["allocations"])),
-            receipts=tuple(_receipt(r, arrays["energies"]) for r in manifest["receipts"]),
+            receipts=tuple(_receipt(r, arrays) for r in manifest["receipts"]),
         )
-        validate_sample(data)
+        _validate_for_publication(data)
         _check_ancestry(data, parents)
         expected, observations = _run_record(data)
         for name, values in observations.items():
@@ -331,18 +381,32 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
             if values.shape != stored.shape or values.tobytes() != stored.tobytes():
                 raise ValueError(f"Invalid row coverage in {name}")
     else:
-        (parent,) = parents
-        result = Estimate if manifest["kind"] == "estimate" else Prediction
-        data = result(
+        parent, *references = parents
+        parameters = dict(
             id=object_id,
             parent_id=parent.id,
+            reference_ids=tuple(r.id for r in references),
             membership=parent.membership,
             generation=parent.plan.generation,
-            retained=int(parent.valid.sum()),
+            retained=manifest["retained"],
+            coordinate=manifest["coordinate"],
+            time_unit=manifest["time_unit"],
+            details=manifest["details"],
             computed_with=tuple(map(tuple, manifest["environment"])),
             calculation_digest=manifest["calculation_digest"],
-            **arrays,
         )
+        if manifest["family"] == "states":
+            data = StateResult(
+                **parameters,
+                times=arrays.pop("times"),
+                values=arrays,
+                method=manifest["method"],
+                kind=manifest["kind"],
+            )
+        else:
+            result = Estimate if manifest["kind"] == "estimate" else Prediction
+            series = {name: arrays.pop(name) for name in result.arrays}
+            data = result(**parameters, **series, extra=arrays)
         _check_parent(parent, data)
         expected, _ = _result_record(data)
     if canonical(expected) != canonical(manifest):
@@ -350,7 +414,7 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
     return data
 
 
-def load(id: str, *, store) -> Run | Estimate | Prediction:
+def load(id: str, *, store) -> Run | Result:
     try:
         return _load(id, Path(store).resolve(), frozenset())
     except (KeyError, IndexError, TypeError, struct.error, OverflowError) as error:
@@ -393,7 +457,7 @@ def _commit(stage: Path, destination: Path) -> None:
 
 
 def _publish(store: Path, manifest: dict, arrays: dict) -> str:
-    inventory, payloads = _encode_arrays(arrays)
+    inventory, payloads = _encode_arrays(arrays, manifest)
     encoded = canonical(manifest | {"inventory": inventory})
     object_id = sha256(encoded).hexdigest()
     destination = store / "objects" / object_id
@@ -448,13 +512,20 @@ def save(data: StagedSample, *, store) -> Run:
     return load(object_id, store=store)
 
 
-def attach(run: Run, result: PowerResult) -> str:
+def attach(run: Run, result: Result) -> str:
     _verify_run(run)
     _check_parent(run, result)
+    for key in result.reference_ids:
+        reference = load(key, store=run.store)
+        if (
+            not isinstance(reference, Run)
+            or reference.plan.generation != run.plan.generation
+        ):
+            raise ValueError("Incompatible reference run")
     if result.id is not None:
         committed = load(result.id, store=run.store)
         if (
-            not isinstance(committed, PowerResult)
+            not isinstance(committed, Result)
             or committed.calculation_digest != result.calculation_digest
         ):
             raise ValueError("Result does not match its committed ID")
