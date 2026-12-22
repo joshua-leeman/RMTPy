@@ -1,30 +1,62 @@
 import json
 import os
+import subprocess
+import sys
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 
 from rmtpy import api, sampling
-from rmtpy.records import Observation, Receipt, canonical, digest
+from rmtpy.records import Observation, Plan, Receipt, canonical, digest
 from rmtpy.simulations.realizations import payload_hash
 
 from .configuration import ScientificSpec, SpectralRequest
 
 
 def assignment_id(job: dict) -> str:
+    fields = {
+        name: job[name] for name in ("scheduler", "job_id", "allocation", "attempt")
+    }
+    if job.get("prefix") is not None:
+        fields["prefix"] = job["prefix"]
     return json.dumps(
-        {name: job[name] for name in ("scheduler", "job_id", "allocation", "attempt")},
+        fields,
         sort_keys=True,
         separators=(",", ":"),
     )
 
 
-def _metadata(receipt: Receipt, payloads: dict) -> dict:
+def _layout(plan: Plan, count: int) -> dict:
+    if not count:
+        return {}
+    d, t = plan.dimension, len(plan.times)
+    axes = {"energies": ("draw", "level")}
+    if plan.experiment == "states":
+        axes.update(
+            populations=("draw", "basis", "time"),
+            norm_error=("draw", "time"),
+            leakage=("draw", "time"),
+        )
+    sizes = dict(draw=count, level=d, basis=d, time=t)
+    return {
+        name: dict(
+            axes=labels,
+            shape=tuple(sizes[label] for label in labels),
+            dtype=np.dtype(np.float64).str,
+            order="C",
+        )
+        for name, labels in axes.items()
+    }
+
+
+def _metadata(receipt: Receipt, layout: dict, payloads: dict) -> dict:
     draws = []
     for row in receipt.observations:
         fields = vars(row).copy()
-        del fields["energies"]
+        for name in layout:
+            del fields[name]
         draws.append(fields)
     return {
         "attempt": receipt.attempt,
@@ -36,6 +68,7 @@ def _metadata(receipt: Receipt, payloads: dict) -> dict:
         "environment": dict(receipt.environment),
         "count": len(draws),
         "failures": [item for item in draws if item["reason"] != "ok"],
+        "layout": layout,
         "payloads": payloads,
         "rows": draws,
         "elapsed_ns": receipt.elapsed_ns,
@@ -43,16 +76,18 @@ def _metadata(receipt: Receipt, payloads: dict) -> dict:
     }
 
 
-def _read_levels(path: Path, count: int, dimension: int) -> np.ndarray:
+def _read_array(path: Path, layout: dict) -> np.ndarray:
     with path.open("rb") as stream:
-        levels = np.load(stream, allow_pickle=False)
+        values = np.load(stream, allow_pickle=False)
         if (
-            levels.shape != (count, dimension)
-            or levels.dtype != np.float64
+            not isinstance(values, np.ndarray)
+            or values.shape != layout["shape"]
+            or values.dtype.str != layout["dtype"]
+            or not values.flags.c_contiguous
             or stream.read(1)
         ):
-            raise ValueError("Invalid spectral payload.")
-        return levels
+            raise ValueError(f"Invalid worker payload {path.name}.")
+        return values
 
 
 def measure_rank(
@@ -63,39 +98,46 @@ def measure_rank(
         raise ValueError("Worker measurement differs from the prepared job.")
     task = sampling.Assignment(rank, assigned, assignment_id(job))
     receipt = sampling._worker(plan, task)
+    layout = _layout(plan, len(assigned))
     payloads = {}
-    if assigned:
-        levels = np.stack([row.energies for row in receipt.observations])
-        path = directory / "energies.npy"
+    for name, description in layout.items():
+        values = np.stack([getattr(row, name) for row in receipt.observations])
+        path = directory / f"{name}.npy"
         with path.open("xb") as output:
-            np.save(output, levels, allow_pickle=False)
+            np.save(output, values, allow_pickle=False)
             output.flush()
             os.fsync(output.fileno())
-        reopened = _read_levels(path, len(assigned), plan.dimension)
-        if reopened.tobytes() != levels.tobytes():
-            raise ValueError("Worker levels changed during staging.")
+        reopened = _read_array(path, description)
+        if reopened.tobytes() != values.tobytes():
+            raise ValueError(f"Worker {name} changed during staging.")
         payloads[path.name] = payload_hash(path)
-    return _metadata(receipt, payloads)
+    return _metadata(receipt, layout, payloads)
 
 
-def read_receipt(directory, job, rank, assigned, payloads, record, dimension):
-    expected = {"receipt.json", "energies.npy"} if assigned else {"receipt.json"}
+def read_receipt(directory, job, rank, assigned, payloads, record, plan):
+    layout = _layout(plan, len(assigned))
+    expected = {"receipt.json"} | {f"{name}.npy" for name in layout}
     if {path.name for path in directory.iterdir()} != expected:
-        raise ValueError("Unexpected spectral contribution.")
+        raise ValueError("Unexpected worker contribution.")
     if record.get("environment") != job["environment"]:
         raise ValueError("Worker environment differs from the prepared job.")
-    if assigned:
-        levels = _read_levels(directory / "energies.npy", len(assigned), dimension)
-    else:
-        levels = ()
+    arrays = {
+        name: _read_array(directory / f"{name}.npy", description)
+        for name, description in layout.items()
+    }
     try:
+        observations = []
+        for position, (index, fields) in enumerate(
+            zip(assigned, record["rows"], strict=True)
+        ):
+            if type(fields["index"]) is not int or fields["index"] != index:
+                raise ValueError("Observation outside the assigned position.")
+            values = {name: array[position] for name, array in arrays.items()}
+            observations.append(Observation(**fields, **values))
         receipt = Receipt(
             worker=rank,
             indices=assigned,
-            observations=tuple(
-                Observation(**data, energies=row)
-                for data, row in zip(record["rows"], levels, strict=True)
-            ),
+            observations=tuple(observations),
             attempt=assignment_id(job),
             plan_id=job["plan"],
             environment=tuple(sorted(job["environment"].items())),
@@ -103,29 +145,84 @@ def read_receipt(directory, job, rank, assigned, payloads, record, dimension):
             checksum=record["checksum"],
         )
     except (KeyError, TypeError) as error:
-        raise ValueError("Malformed spectral receipt.") from error
-    if canonical(record) != canonical(_metadata(receipt, payloads)):
-        raise ValueError(f"Invalid spectral receipt for rank {rank}.")
+        raise ValueError("Malformed worker receipt.") from error
+    if (
+        type(receipt.elapsed_ns) is not int
+        or canonical(record) != canonical(_metadata(receipt, layout, payloads))
+        or sampling._checksum(receipt) != receipt.checksum
+    ):
+        raise ValueError(f"Invalid worker receipt for rank {rank}.")
     return receipt
 
 
-def _save_power(run, arguments: dict, *, plot: bool) -> None:
-
-    statistic = {"kind": "power", "coordinate": "raw", "window": None, **arguments}
-    power = api.estimate(run, statistic=statistic, uncertainty="delete_draw")
-    identifier = api.attach(run, power)
-    print("Power estimate", identifier)
-    if not plot:
-        return
+def _plot(run, identifier, quantity):
     from matplotlib import pyplot as plt
 
     figure, axis = plt.subplots()
     try:
-        api.plot(api.load(identifier, store=run.store), axes=axis, predictions=())
-        with (run.store / f"{identifier}.png").open("xb") as file:
+        estimate = api.load(identifier, store=run.store)
+        api.plot(estimate, axes=axis, predictions=(), quantity=quantity)
+        destination = run.store / f"{identifier}.png"
+        with tempfile.NamedTemporaryFile(dir=run.store) as file:
             figure.savefig(file, format="png")
+            file.flush()
+            try:
+                os.link(file.name, destination)
+            except FileExistsError:
+                if destination.is_symlink() or payload_hash(destination) != payload_hash(
+                    Path(file.name)
+                ):
+                    raise
     finally:
         plt.close(figure)
+
+
+def _save_estimate(run, spec: ScientificSpec) -> None:
+    if run.plan.experiment == "states":
+        if not spec.plot:
+            return
+        statistic = {"kind": "populations"}
+        quantity = "survival"
+    else:
+        if not spec.plot_arguments:
+            return
+        statistic = {
+            "kind": "power",
+            "coordinate": "raw",
+            "window": None,
+            **spec.plot_arguments,
+        }
+        quantity = None
+    estimate = api.estimate(run, statistic=statistic, uncertainty="delete_draw")
+    identifier = api.attach(run, estimate)
+    print(statistic["kind"].capitalize(), "estimate", identifier)
+    if spec.plot:
+        _plot(run, identifier, quantity)
+
+
+def _contributions(sample) -> str:
+    return digest(
+        {
+            "allocations": [asdict(a) for a in sample.allocations],
+            "parents": sample.parents,
+            "checksums": [r.checksum for r in sample.receipts],
+        }
+    )
+
+
+def _verify_publication(run, sample) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "slurm.spectra",
+            str(run.store),
+            run.id,
+            _contributions(sample),
+        ],
+        check=True,
+    )
 
 
 def merge(
@@ -135,17 +232,24 @@ def merge(
     tasks = sampling._assignments(spec.indices, spec.tasks, attempt=assignment_id(job))
     sample = sampling._collect(plan, tasks, receipts)
     run = api.save(sample, store=spec.directory)
-    private = Path(tempfile.mkdtemp(dir=workspace.parent))
+    private = Path(tempfile.mkdtemp(prefix=f".{workspace.name}.", dir=workspace.parent))
     offline = workspace.rename(private / "offline")
     try:
+        if plan.experiment == "states":
+            _verify_publication(run, sample)
         reopened = api.load(run.id, store=spec.directory)
-        if reopened.allocations != sample.allocations or [
-            r.checksum for r in reopened.receipts
-        ] != [r.checksum for r in sample.receipts]:
-            raise ValueError("Published spectrum differs from worker contributions.")
+        if _contributions(reopened) != _contributions(sample):
+            raise ValueError("Published run differs from worker contributions.")
     finally:
         offline.rename(workspace)
         private.rmdir()
-    if spec.plot_arguments:
-        _save_power(reopened, spec.plot_arguments, plot=spec.plot)
+    _save_estimate(reopened, spec)
     return run.store / "objects" / run.id
+
+
+if __name__ == "__main__":
+    store, identifier, expected = sys.argv[1:]
+    saved = api.load(identifier, store=store)
+    if _contributions(saved) != expected:
+        raise ValueError("Independent reopen differs from worker contributions.")
+    print("Verified", identifier, "pid", os.getpid(), "contributions", expected)

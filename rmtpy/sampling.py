@@ -327,7 +327,7 @@ def sample(plan: Plan, *, indices, workers: int, store=None) -> StagedSample:
     return _collect(plan, tasks, receipts)
 
 
-def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSample:
+def continuation_indices(run: Run, *, sequence: Sequence, count: int) -> range:
     if not isinstance(run, Run) or not isinstance(sequence, Sequence):
         raise TypeError("Name a sequence from a saved run")
     validate_sample(run)
@@ -348,4 +348,10 @@ def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSamp
     stop = draw_index(len(prefix) + count)
     plan = replace(run.plan, sequence=sequence)
     validate_capacity(plan, workers=1, count=count)
-    return sample(plan, indices=range(len(prefix) + 1, stop + 1), workers=1)
+    return range(len(prefix) + 1, stop + 1)
+
+
+def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSample:
+    indices = continuation_indices(run, sequence=sequence, count=count)
+    bound = replace(sequence, generation=run.plan.generation)
+    return sample(replace(run.plan, sequence=bound), indices=indices, workers=1)

@@ -74,7 +74,7 @@ def amplitudes(levels, vectors, *, initial_index, times, tile, evolution="native
     weights = np.empty(shape, dtype=dtype, order="F")
     psi = np.empty_like(weights)
     for start in range(0, len(times), tile):
-        interval = slice(start, start + tile)
+        interval = slice(start, min(start + tile, len(times)))
         t = times[interval].astype(float)
         phase = phases[:, : len(t)]
         phase.real.fill(0)

@@ -9,7 +9,7 @@ from typing import cast
 import attrs
 import numpy as np
 
-from rmtpy import api
+from rmtpy import api, sampling
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.compounds.base_compound import COMPOUND_REGISTRY
 from rmtpy.conversion import AttrsFields, SourceDict, canonicalize_source_dict
@@ -18,7 +18,7 @@ from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, ManyBodyEnsemble, Po
 from rmtpy.ensembles.base_ensemble import ENSEMBLE_REGISTRY
 from rmtpy.plans import validate_capacity
 from rmtpy.power import window_spec
-from rmtpy.records import Plan
+from rmtpy.records import Plan, Run
 from rmtpy.sampling import ordered_indices, partition
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
@@ -92,6 +92,10 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
     "spectra": (
         {"coordinate", "window", "degree", "times"},
         set(),
+    ),
+    "states": (
+        {"fields", "coordinate", "initial", "times", "tile", "evolution"},
+        {"fields", "coordinate", "initial", "times"},
     ),
     "resonancestatistics": (
         {
@@ -341,6 +345,58 @@ class SpectralRequest:
         return plan
 
 
+def _state_plan(ensemble: ManyBodyEnsemble, measurements: dict) -> Plan:
+    measurements = validate_mapping(measurements, label="State measurements")
+    times = np.asarray(measurements.get("times"), dtype=object)
+    if times.ndim != 1 or any(
+        isinstance(time, bool)
+        or not isinstance(time, int | float | np.integer | np.floating)
+        or time != float(time)
+        for time in times
+    ):
+        raise ValueError("Provide physical times representable in binary64.")
+    return api.plan(
+        ensemble, "states", sequence=ensemble.sequence, measurements=measurements
+    )
+
+
+def _tail(store, prefix: str, plan: Plan, count: int) -> range:
+    if not isinstance(prefix, str) or not re.fullmatch("[a-f0-9]{64}", prefix):
+        raise ValueError("Name the saved prefix by its run ID.")
+    run = api.load(prefix, store=store)
+    if not isinstance(run, Run) or run.plan.measurement_id != plan.measurement_id:
+        raise ValueError("The saved prefix requires the same state measurement.")
+    return sampling.continuation_indices(run, sequence=plan.sequence, count=count)
+
+
+@attrs.frozen(kw_only=True, weakref_slot=False)
+class StateRequest(SpectralRequest):
+    measurements: dict
+    basis: str
+    time_unit: str
+    precision: str
+    prefix: str | None
+
+    def plan(self) -> Plan:
+        plan = _state_plan(_build_ensemble(self.ensemble), self.measurements)
+        if (
+            self.plan_id != plan.id
+            or self.basis != plan.generation.basis
+            or self.time_unit != f"1/{plan.generation.energy_unit}"
+            or self.precision != plan.generation.precision
+            or "tile" not in self.measurements
+            or "evolution" not in self.measurements
+        ):
+            raise ValueError("State request differs from its bound plan.")
+        return plan
+
+    def validate_prefix(self, store) -> None:
+        if self.prefix is not None and self.indices != tuple(
+            _tail(store, self.prefix, self.plan(), self.realizs)
+        ):
+            raise ValueError("Continuation indices must follow the named prefix.")
+
+
 @attrs.frozen(kw_only=True, eq=True, weakref_slot=False)
 class ScientificSpec:
     manifest: SimulationManifest | SpectralRequest = attrs.field(
@@ -368,9 +424,13 @@ class ScientificSpec:
                 or self.total_realizs != self.manifest.realizs
             ):
                 raise ValueError(
-                    "Spectral assignment requires sorted distinct indices and matching count."
+                    "Assignment requires sorted distinct indices and matching count."
                 )
             validate_capacity(self.manifest.plan(), workers=1, count=self.total_realizs)
+            if isinstance(self.manifest, StateRequest):
+                if validate_mapping(self.plot_arguments, label="Plot arguments"):
+                    raise ValueError("State figures use the measured physical grid.")
+                return
             arguments = validate_mapping(self.plot_arguments, label="Power")
             reject_unknown_keys(
                 arguments, SIMULATION_ARGUMENTS["spectra"][0], label="power"
@@ -510,6 +570,7 @@ class ScientificSpec:
         simulation_arguments: Mapping[str, object],
         realizs: int | None = None,
         indices: Sequence[int] | None = None,
+        prefix: str | None = None,
         tasks: int,
         directory: str | Path = "outputs",
         plot: bool = True,
@@ -527,6 +588,8 @@ class ScientificSpec:
             raise ValueError(f"Missing simulation arguments: `{tuple(sorted(missing))}`.")
         if (realizs is None) == (indices is None):
             raise ValueError("Specify either the total realizs or explicit indices.")
+        if prefix is not None and (simulation_name != "states" or indices is not None):
+            raise ValueError("Use a saved prefix with states and an additional count.")
         if indices is None:
             validate_positive_integer(realizs, label="realizs")
             realizs = draw_index(realizs)
@@ -541,6 +604,37 @@ class ScientificSpec:
         if "spectral_overlay" in arguments:
             plot_arguments["spectral_overlay"] = arguments.pop("spectral_overlay")
         ensemble_instance = _build_ensemble(ensemble)
+        if simulation_name == "states":
+            if compound is not None:
+                raise ValueError("States do not accept a compound input.")
+            plan = _state_plan(ensemble_instance, arguments)
+            validate_capacity(plan, workers=1, count=realizs)
+            if prefix is not None:
+                indices = _tail(directory, prefix, plan, realizs)
+            request = StateRequest(
+                ensemble=dict(ensemble),
+                indices=indices if indices is not None else range(1, realizs + 1),
+                realizs=realizs,
+                plan_id=plan.id,
+                measurements=dict(
+                    coordinate=plan.coordinate,
+                    fields=list(plan.fields),
+                    initial=plan.initial,
+                    times=list(plan.times),
+                    tile=plan.tile,
+                    evolution=plan.evolution,
+                ),
+                basis=plan.generation.basis,
+                time_unit=f"1/{plan.generation.energy_unit}",
+                precision=plan.generation.precision,
+                prefix=prefix,
+            )
+            return cls(
+                manifest=request,
+                tasks=tasks,
+                directory=str(directory),
+                plot=plot,
+            )
         if simulation_name == "spectra":
             if compound is not None:
                 raise ValueError("Spectra do not accept a compound input.")
@@ -588,9 +682,10 @@ class ScientificSpec:
             raise ValueError("The scientific specification is missing fields.")
         arguments = dict(value)
         manifest = validate_mapping(arguments["manifest"], label="Simulation manifest")
-        if set(manifest) == set(attrs.fields_dict(SpectralRequest)):
-            arguments["manifest"] = SpectralRequest(**manifest)
-            return cls(**arguments)
+        for request in (SpectralRequest, StateRequest):
+            if set(manifest) == set(attrs.fields_dict(request)):
+                arguments["manifest"] = request(**manifest)
+                return cls(**arguments)
         if set(manifest) != set(attrs.fields_dict(SimulationManifest)):
             raise ValueError("Manifest fields do not match the required structure.")
         arguments["manifest"] = cast(
@@ -620,7 +715,7 @@ class ScientificSpec:
 
     def create_simulation(self, *, rank: int | None = None) -> Simulation:
         if isinstance(self.manifest, SpectralRequest):
-            raise TypeError("Use the spectral measurement plan.")
+            raise TypeError("Use the indexed measurement plan.")
         if rank is None:
             return self.manifest.create_simulation()
 

@@ -21,32 +21,52 @@ def _partner(plan):
     return (plan.initial + plan.dimension // 2) % plan.dimension
 
 
-def populations(levels, vectors, *, initial_index, times, tile=128, evolution="native"):
-    result = np.empty((len(levels), len(times)))
-    completed = 0
-    for interval, state in amplitudes(
+def _population_tiles(levels, vectors, *, owner, **settings):
+    for interval, state in amplitudes(levels, vectors, **settings):
+        yield owner, interval, abs(state.astype(np.complex128, copy=False)) ** 2
+
+
+def populations(
+    levels, vectors, *, initial_index, times, tile=128, evolution="native", owner=None
+):
+    dimension, count = len(levels), len(times)
+    result = np.empty((dimension, count))
+    completed = np.zeros(count, dtype=bool)
+    for source, interval, block in _population_tiles(
         levels,
         vectors,
+        owner=owner,
         initial_index=initial_index,
         times=times,
         tile=tile,
         evolution=evolution,
     ):
         if (
-            interval != slice(completed, completed + tile)
-            or state.shape != result[:, interval].shape
+            source != owner
+            or not isinstance(interval, slice)
+            or type(interval.start) is not int
+            or type(interval.stop) is not int
+            or interval.step is not None
+            or not 0 <= interval.start < count
+            or interval.start % tile
+            or interval.stop != min(interval.start + tile, count)
+            or block.shape != (dimension, interval.stop - interval.start)
+            or block.dtype != np.float64
+            or completed[interval].any()
         ):
-            raise FloatingPointError("evolution")
-        completed += state.shape[1]
-        result[:, interval] = abs(state.astype(np.complex128, copy=False)) ** 2
-    if completed != len(times):
-        raise FloatingPointError("evolution")
+            raise ValueError("Foreign, invalid or duplicate state tile")
+        result[:, interval] = block
+        completed[interval] = True
+    if not completed.all():
+        result = result[:, completed]
     if not np.isfinite(result).all():
         raise FloatingPointError("nonfinite_population")
     precision = _precision(vectors.real.dtype, evolution)
     roundoff = max(np.finfo(vectors.real.dtype).eps, np.finfo(precision).eps)
-    if np.any(abs(result.sum(axis=0) - 1) > 64 * len(levels) * roundoff):
+    if np.any(abs(result.sum(axis=0) - 1) > 64 * dimension * roundoff):
         raise FloatingPointError("evolution")
+    if result.shape[1] != count:
+        raise ValueError("Incomplete state time grid")
     return result
 
 
@@ -69,6 +89,7 @@ def measure(draw: Draw, *, plan: Plan, workspace=None) -> Observation:
             p = populations(
                 energies,
                 V,
+                owner=(draw.key, plan),
                 initial_index=plan.initial,
                 times=plan.times,
                 tile=plan.tile,

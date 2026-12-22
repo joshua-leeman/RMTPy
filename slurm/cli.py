@@ -20,6 +20,7 @@ class SlurmArguments(argparse.Namespace):
     simulation_args: str = "{}"
     realizs: int | None = None
     indices: list[int] | None = None
+    prefix: str | None = None
     directory: str = "outputs"
     job_name: str | None = None
     output: Path | None = None
@@ -79,20 +80,24 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
     _ = parser.add_argument(
         "--simulation-args",
         default="{}",
-        help="Family-specific mapping such as energies or width/channel indices.",
+        help="For states supply fields, coordinate, initial and physical times, optionally tile and evolution.",
     )
     request = parser.add_mutually_exclusive_group(required=True)
     _ = request.add_argument(
         "--realizs",
         "-r",
         type=int,
-        help="Total number of realizations, starting at global index one.",
+        help="Number of realizations, starting at one or after the saved prefix.",
     )
     _ = request.add_argument(
         "--indices",
         nargs="+",
         type=int,
         help="Distinct positive global realization indices.",
+    )
+    _ = parser.add_argument(
+        "--prefix",
+        help="Saved state run ID in --directory. Schedule only the next --realizs draws.",
     )
     _ = parser.add_argument("--directory", "-dir", default="outputs")
     _ = parser.add_argument("--job-name")
@@ -225,6 +230,7 @@ def generate_from_arguments(
         simulation_arguments=simulation_arguments,
         realizs=arguments.realizs,
         indices=arguments.indices,
+        prefix=arguments.prefix,
         tasks=cluster.tasks,
         directory=arguments.directory,
         plot=not arguments.no_plot,

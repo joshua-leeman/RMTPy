@@ -24,7 +24,7 @@ from rmtpy.simulations.realizations import payload_hash, sample_digest, verify_p
 from rmtpy.simulations.resonance_statistics.weisskopf_reference import WeisskopfReference
 
 from . import spectra
-from .configuration import ScientificSpec, SpectralRequest
+from .configuration import ScientificSpec, SpectralRequest, StateRequest
 
 SPEC_FILE_NAME = "spec.json"
 WORKSPACE_MARKER = ".rmtpy-slurm-workspace"
@@ -72,6 +72,8 @@ def prepare_workspace(
     if isinstance(spec.manifest, SpectralRequest):
         plan = spec.manifest.plan()
         plan_id = plan.id
+        if isinstance(spec.manifest, StateRequest):
+            spec.manifest.validate_prefix(spec.directory)
         if scheduler == "local":
             validate_capacity(plan, workers=spec.tasks, count=spec.total_realizs)
         reserve = (
@@ -82,7 +84,7 @@ def prepare_workspace(
             while not root.exists():
                 root = root.parent
             if reserve > shutil.disk_usage(root).free:
-                raise OSError("Insufficient space for staged and published spectra.")
+                raise OSError("Insufficient space for staged and published rows.")
     else:
         simulation = spec.create_simulation()
         plan = _plan(spec.manifest)
@@ -116,6 +118,9 @@ def prepare_workspace(
             "sequence": None if simulation is None else digest(_sequence(spec.manifest)),
             "environment": dict(environment()),
             "reference": reference,
+            "prefix": spec.manifest.prefix
+            if isinstance(spec.manifest, StateRequest)
+            else None,
         },
     )
     return workspace
@@ -136,9 +141,16 @@ def _load_job(workspace: Path) -> tuple[ScientificSpec, dict]:
     ):
         raise ValueError("Workspace, job or allocation changed after preparation.")
     spec = ScientificSpec.from_json(path.read_text(encoding="utf-8"))
+    prefix = spec.manifest.prefix if isinstance(spec.manifest, StateRequest) else None
+    if job["prefix"] != prefix:
+        raise ValueError("Named prefix changed after preparation.")
     if isinstance(spec.manifest, SpectralRequest):
-        if job["plan"] != spec.manifest.plan().id or job["sequence"] is not None:
-            raise ValueError("Spectral plan changed after preparation.")
+        if (
+            job["plan"] != spec.manifest.plan().id
+            or job["sequence"] is not None
+            or job["reference"] is not None
+        ):
+            raise ValueError("Indexed plan changed after preparation.")
     elif job["plan"] != digest(_plan(spec.manifest)) or job["sequence"] != digest(
         _sequence(spec.manifest)
     ):
@@ -324,7 +336,7 @@ def _validate_production_ranks(
                     assigned,
                     payloads,
                     receipt,
-                    plan.dimension,
+                    plan,
                 )
             )
             continue
@@ -375,6 +387,8 @@ def merge_production(work_directory: str | Path, /) -> Path:
     workspace = Path(work_directory)
     spec, job = _load_job(workspace)
     try:
+        if isinstance(spec.manifest, StateRequest):
+            spec.manifest.validate_prefix(spec.directory)
         receipts = _validate_production_ranks(workspace, spec, job)
         if isinstance(spec.manifest, SpectralRequest):
             destination = spectra.merge(workspace, spec, job, receipts)

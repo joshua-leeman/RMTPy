@@ -73,6 +73,7 @@ def render_job_script(
         *(("",) if environment_lines else ()),
         'cd "$SLURM_SUBMIT_DIR"',
         "",
+        f'[[ "$SLURM_NTASKS" == "{spec.tasks}" ]] || exit 1',
         f"work_root={shlex.quote(str(work_root))}",
         'work_dir="${work_root}/${SLURM_JOB_ID}"',
         "",
