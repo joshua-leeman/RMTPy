@@ -18,7 +18,6 @@ from rmtpy.compounds import CompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE, SYK, ManyBodyEnsemble
 from rmtpy.simulations import (
-    ScatteringCorrelationsSimulation,
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.base_data import Data
@@ -37,15 +36,10 @@ type NumericArray = np.ndarray[
 ]
 
 
-type StatisticsSimulation = (
-    TimeDelayStatisticsSimulation | ScatteringCorrelationsSimulation
-)
-type SimulationFamily = Literal["delays", "correlations"]
+type StatisticsSimulation = TimeDelayStatisticsSimulation
+type SimulationFamily = Literal["delays"]
 
-FAMILIES: tuple[SimulationFamily, ...] = (
-    "delays",
-    "correlations",
-)
+FAMILIES: tuple[SimulationFamily, ...] = ("delays",)
 
 
 def assert_errorbar(value: object) -> ErrorbarContainer:
@@ -92,7 +86,7 @@ def build_simulation(
             q=4,
             seed=seed,
             dtype=dtype,
-            is_even_parity=family not in ("correlations",),
+            is_even_parity=True,
             max_spectral_polynomial_degree=max_degree,
         )
         if source == "SYK"
@@ -106,7 +100,7 @@ def build_simulation(
     compound = (
         SYKCompoundEnsemble(
             ensemble=ensemble,
-            num_free_complex_fermions=1 if family in ("correlations",) else 2,
+            num_free_complex_fermions=2,
         )
         if isinstance(ensemble, SYK)
         else CompoundEnsemble(num_free_complex_fermions=1, ensemble=ensemble)
@@ -118,19 +112,6 @@ def build_simulation(
             energies=np.array([-0.25, 0.25]),
             realizs=realizs,
         )
-    if family == "correlations":
-        return ScatteringCorrelationsSimulation(
-            compound=compound,
-            realizs=realizs,
-            coupling_multipliers=coupling_multipliers,
-            correlation_indices=((0, 0, 0, 0), (0, 1, 0, 1)),
-            epsilon_over_gamma_w=np.array([0.0, 0.5, 1.0]),
-            theory_epsilon_over_gamma_w=np.linspace(0, 1, 5),
-            theory_inner_order=8,
-            absorption=0.2,
-            jackknife_blocks=3,
-        )
-
     raise ValueError(f"Unknown simulation {family}")
 
 

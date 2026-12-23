@@ -44,7 +44,6 @@ from tests.test_time_delay_weisskopf import saved_overlay
 
 PLOTTERS: dict[SimulationFamily, Callable[..., None]] = {
     "delays": simulations.plot_time_delay_statistics_simulation,
-    "correlations": simulations.plot_scattering_correlations_simulation,
 }
 
 
@@ -468,5 +467,5 @@ class SweepPlotTests(PlotTestCase):
                     simulation.plot(destination)
                 self.assertEqual(
                     len(paths),
-                    {"correlations": 18, "delays": 30}[family],
+                    30,
                 )

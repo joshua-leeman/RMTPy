@@ -16,17 +16,6 @@ def initialize_accuracy(data, prefix, shape, *, work_shape=None):
         )
 
 
-def copy_accuracy(
-    data, result, *, prefix="theory", index=(), selection=(), work_index=None
-):
-    for suffix in ACCURACY_SUFFIXES:
-        getattr(data, f"{prefix}_{suffix}")[index] = getattr(result, suffix)[selection]
-    if work_index is not None:
-        getattr(data, f"{prefix}_inner_evaluations")[work_index] = (
-            result.inner_evaluations
-        )
-
-
 def reset_accuracy(data):
     """Integer diagnostic arrays use zero for pending/unverified results."""
     for name in data._statistics:
@@ -34,23 +23,3 @@ def reset_accuracy(data):
             getattr(data, name).fill(0)
         elif name.endswith("inner_error_estimate"):
             getattr(data, name).fill(np.nan)
-
-
-def accuracy_options(simulation):
-    return dict(
-        inner_mode=simulation.theory_inner_mode,
-        max_inner_order=simulation.theory_max_inner_order,
-        on_nonconvergence=simulation.theory_on_nonconvergence,
-    )
-
-
-def validate_accuracy_options(simulation):
-    cap = simulation.theory_max_inner_order
-    if cap is not None and (
-        isinstance(cap, bool)
-        or not isinstance(cap, int)
-        or cap < simulation.theory_inner_order
-    ):
-        raise ValueError(
-            "theory_max_inner_order must be an integer at least theory_inner_order."
-        )

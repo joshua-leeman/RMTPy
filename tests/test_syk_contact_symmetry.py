@@ -1,8 +1,6 @@
 """Physical contact symmetry and transmission controls independent of sector reduction."""
 
 import copy
-import json
-import shutil
 import tempfile
 import unittest
 from itertools import combinations, product
@@ -19,7 +17,6 @@ from rmtpy.compounds.syk_compound import (
 )
 from rmtpy.conversion import RMT_CONVERTER
 from rmtpy.ensembles import SYK
-from rmtpy.simulations import ScatteringCorrelationsSimulation
 from rmtpy.simulations.resonance_statistics.width_references import (
     width_reference_parameters,
 )
@@ -255,34 +252,38 @@ class SYKContactSymmetryTests(unittest.TestCase):
                     num_open_channels=3,
                     symmetry_preserving_contacts=preserve,
                 )
-                run = ScatteringCorrelationsSimulation(
-                    compound=c,
-                    correlation_indices=((0, 0, 0, 0),),
-                    epsilon_over_gamma_w=np.array([0.0, 0.5, 1.0]),
-                    realizs=4,
-                    coupling_multipliers=(1.0,),
-                    compute_theory=False,
+                from rmtpy import api
+
+                plan = api.plan(
+                    c.ensemble,
+                    "correlations",
+                    sequence=c.ensemble.sequence,
+                    measurements=dict(
+                        fields=["amplitudes"],
+                        coordinate="raw",
+                        contacts=c,
+                        multipliers=[1.0],
+                        pairs=[[0, 0, 0, 0]],
+                        gaps=[0.0, 0.5, 1.0],
+                        units="energy",
+                    ),
                 )
-                run.execute()
-                destination = run.save(directory)
-                if not preserve:
-                    manifest_path = destination / "manifest.json"
-                    original = manifest_path.read_text()
-                    legacy = json.loads(original)
-                    del legacy["configuration"]["parameters"]["compound"]["parameters"][
-                        "symmetry_preserving_contacts"
-                    ]
-                    manifest_path.write_text(json.dumps(legacy))
-                    with self.assertRaisesRegex(
-                        ValueError, "symmetry_preserving_contacts"
-                    ):
-                        ScatteringCorrelationsSimulation.load(destination)
-                    manifest_path.write_text(original)
-                restored = ScatteringCorrelationsSimulation.load(destination)
-                self.assertEqual(restored.compound.symmetry_preserving_contacts, preserve)
-                runs.append(destination)
-            jobs = Path(directory) / "mixed_jobs"
-            for index, source in enumerate(runs):
-                shutil.copytree(source, jobs / f"job_{index}_outputs")
-            with self.assertRaisesRegex(ValueError, "incompatible configuration"):
-                ScatteringCorrelationsSimulation.aggregate(jobs)
+                run = api.save(
+                    api.sample(plan, indices=range(1, 5), workers=1), store=directory
+                )
+                path = Path(directory) / "objects" / run.id / "manifest.json"
+                original = path.read_bytes()
+                path.write_bytes(original.replace(b"symmetry_preserving", b"missing"))
+                with self.assertRaises(ValueError):
+                    api.load(run.id, store=directory)
+                path.write_bytes(original)
+                restored = api.load(run.id, store=directory)
+                self.assertEqual(
+                    restored.plan.contacts.record["symmetry_preserving"], preserve
+                )
+                np.testing.assert_array_equal(
+                    restored.plan.contacts.matrix, c.contacts.matrix
+                )
+                runs.append(restored)
+            with self.assertRaisesRegex(ValueError, "Incompatible"):
+                api.pool(runs)

@@ -18,7 +18,6 @@ from rmtpy.conversion import RMT_CONVERTER
 from rmtpy.ensembles import GOE, GSE, Poisson
 from rmtpy.families import resonances
 from rmtpy.simulations import (
-    ScatteringCorrelationsSimulation,
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.resonance_statistics.width_references import (
@@ -341,34 +340,35 @@ class WindowedReferenceControlsTests(unittest.TestCase):
             self.assertAlmostEqual(32 * actual, exact, delta=1e-11)
 
     def test_support_validation_does_not_imply_local_stationarity(self):
-        import attrs
 
         e = GOE(seed=123, num_majoranas=4, max_spectral_polynomial_degree=0)
         center_energy = 0.5 * e.spectral_radius
-        prototype = ScatteringCorrelationsSimulation(
-            compound=CompoundEnsemble(ensemble=e, num_open_channels=2),
-            realizs=4,
-            correlation_indices=((0, 0, 0, 0),),
-            epsilon_over_gamma_w=[0, 1],
-            center_energy=center_energy,
-            coupling_multipliers=(1.0,),
-            compute_theory=False,
-        )
-        prototype._prepare_sampling()
+
+        def plan(gaps):
+            return api.plan(
+                e,
+                "correlations",
+                sequence=e.sequence,
+                measurements=dict(
+                    fields=["amplitudes"],
+                    coordinate="raw",
+                    contacts=CompoundEnsemble(ensemble=e, num_open_channels=2),
+                    pairs=((0, 0, 0, 0),),
+                    center=center_energy,
+                    multipliers=(1.0,),
+                    gaps=gaps,
+                ),
+            )
+
         endpoint = (
             2
             * (0.99 * e.spectral_radius - center_energy)
-            / next(iter(prototype)).weisskopf_width
+            / plan([0, 1]).binding["width"][0]
         )
         self.assertLess(endpoint, 5.5)
-        simulation = attrs.evolve(
-            prototype,
-            epsilon_over_gamma_w=[0, endpoint / 2, endpoint],
-            theory_epsilon_over_gamma_w=None,
+        energies = np.array(plan([0.0, endpoint / 2, endpoint]).energies).real
+        ratios = e.spectral_density.weight_pdf(energies) / e.spectral_density.weight_pdf(
+            np.array([0.0])
         )
-        simulation._prepare_sampling()
-        ratios = e.spectral_density.weight_pdf(
-            simulation.energies
-        ) / e.spectral_density.weight_pdf(np.array([0.0]))
         self.assertLess(float(ratios.min()), 0.2)
-        self.assertLess(float(abs(simulation.energies).max()), e.spectral_radius)
+        self.assertLess(float(abs(energies).max()), e.spectral_radius)

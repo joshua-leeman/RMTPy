@@ -853,6 +853,14 @@ class SweepConfigurationTests(unittest.TestCase):
         self.assertEqual(plan.multipliers, (10.0, 1.0, 0.1))
         self.assertEqual(plan.tile, 2)
         self.assertEqual(plan.pairs, ((0, 0, 0, 0),))
+        from tests.test_indexed_scheduler import fixture
+
+        with tempfile.TemporaryDirectory() as root:
+            sweep = fixture(root, "correlations", realizs=6, tasks=2)
+            self.assertEqual(
+                ScientificSpec.from_json(sweep.to_json()).manifest.plan(),
+                sweep.manifest.plan(),
+            )
         for family, args in (
             (
                 "time-delay-statistics",
@@ -860,16 +868,6 @@ class SweepConfigurationTests(unittest.TestCase):
                     energies=[0.0],
                     raw_log_delay_range=[-3, 3],
                     delay_num_bins=40,
-                ),
-            ),
-            (
-                "scattering-correlations",
-                dict(
-                    correlation_indices=[[0, 0, 0, 0]],
-                    epsilon_over_gamma_w=[0.0, 1.0],
-                    absorption=0.2,
-                    inelastic_indices=[],
-                    jackknife_blocks=3,
                 ),
             ),
         ):

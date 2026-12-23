@@ -10,7 +10,15 @@ import numpy as np
 import psutil
 
 from .draws import Generation, Sequence, SYKGeneration, unsigned
-from .records import ContactPlan, Plan, ResonancePlan, TransmissionPlan, WidthPlan
+from .records import (
+    AmplitudePlan,
+    ContactPlan,
+    Plan,
+    ResonancePlan,
+    SweepPlan,
+    TransmissionPlan,
+    WidthPlan,
+)
 
 
 def normal_scale(law: str, radius: float, dimension: int) -> float:
@@ -196,7 +204,7 @@ def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
         work += 8 * matrix + 96 * d * plan.contacts.channels + 4 * record_bytes
         receipts += (workers + 1) * record_bytes
         inference += 6 * count * plan.row_bytes
-    if isinstance(plan, TransmissionPlan):
+    if isinstance(plan, AmplitudePlan):
         channels = plan.contacts.channels
         tile = min(plan.tile, len(plan.energies))
         work += 256 * tile * channels**2
@@ -244,7 +252,7 @@ def validate_plan(plan: Plan) -> None:
             plan.initial is not None
             or plan.times
             or plan.evolution != "native"
-            or (plan.tile != 128 and not isinstance(plan, TransmissionPlan))
+            or (plan.tile != 128 and not isinstance(plan, AmplitudePlan))
             or plan.contact_record != _contact_record(plan.contacts)
         ):
             raise ValueError("Invalid physical contact request")
@@ -255,7 +263,19 @@ def validate_plan(plan: Plan) -> None:
         ):
             raise ValueError("Specify finite real amplitude multipliers")
         validate_multipliers(plan.contacts, plan.multipliers)
-    if isinstance(plan, TransmissionPlan):
+    if isinstance(plan, SweepPlan):
+        from . import probes
+
+        if (
+            plan.experiment not in ("correlations", "enhancement")
+            or plan.fields != ("amplitudes",)
+            or plan.slots
+            != _slots(plan.contacts.channels, plan.pairs, plan.directions, plan.slots)
+            or (plan.experiment == "enhancement" and plan.gaps != (0.0,))
+        ):
+            raise ValueError("Invalid directed amplitude request")
+        probes.validate(plan)
+    elif isinstance(plan, TransmissionPlan):
         from .families.transmission import slots
 
         if (
@@ -319,12 +339,100 @@ def _contact_record(contacts):
     )
 
 
+def _slots(channels, pairs, directions, requested):
+    for indices, length in ((pairs, 4), (directions, 2), (requested, 2)):
+        if type(indices) is not tuple or any(
+            type(row) is not tuple
+            or len(row) != length
+            or any(type(i) is not int or not 0 <= i < channels for i in row)
+            for row in indices
+        ):
+            raise ValueError("Specify ordered channel indices in range")
+    if any(a == b for a, b in directions):
+        raise ValueError("Enhancement requires distinct channels")
+    slots = dict.fromkeys(requested)
+    for a, b, c, f in pairs:
+        slots[a, b] = slots[c, f] = None
+    if directions:
+        slots.update(dict.fromkeys((i, i) for i in range(channels)))
+        slots.update(dict.fromkeys(directions))
+    if not slots:
+        raise ValueError("Specify measured channel pairs, directions or slots")
+    return tuple(slots)
+
+
+def require_slots(plan, selection, enhancement):
+    pairs = () if enhancement else selection
+    directions = selection if enhancement else ()
+    required = _slots(plan.contacts.channels, pairs, directions, ())
+    if enhancement:
+        if 0.0 not in plan.gaps:
+            raise ValueError("Enhancement requires a measured zero gap")
+        required = {(i, j) for a, b in directions for i, j in ((a, a), (b, b), (a, b))}
+    if not set(required).issubset(plan.slots):
+        raise ValueError("Comparison requires unmeasured channel slots")
+
+
+def _sweep(experiment, generation, contacts, multipliers, settings):
+    from . import probes
+    from .contacts import validate_multipliers
+    from .families.resonances import coordinates
+
+    def indices(name):
+        return tuple(
+            tuple(int(i) if isinstance(i, np.integer) else i for i in row)
+            for row in settings.get(name, ())
+        )
+
+    validate_multipliers(contacts, multipliers)
+    pairs, directions = indices("pairs"), indices("directions")
+    slots = _slots(contacts.channels, pairs, directions, indices("slots"))
+    for name in ("center", "loss", "gaps"):
+        if any(
+            isinstance(x, (bool, np.bool_))
+            for x in np.asarray(settings.get(name, ()), dtype=object).flat
+        ):
+            raise ValueError("Expected numerical probe coordinates")
+    gaps = coordinates(settings.get("gaps", (0.0,)))
+    if gaps.ndim != 1 or (experiment == "enhancement" and tuple(gaps) != (0.0,)):
+        raise ValueError(
+            "Enhancement measures only the center. Supply a vector of gaps for correlations"
+        )
+    center, loss = coordinates([settings.get("center", 0.0), settings.get("loss", 0.0)])
+    parameters = dict(
+        center=float(center),
+        loss=float(loss),
+        gaps=tuple(map(float, gaps)),
+        units=settings.get("units", "energy" if experiment == "enhancement" else "width"),
+        law=settings.get("law"),
+    )
+    binding = settings.get("binding")
+    if binding is None:
+        binding = probes.bind(
+            generation=generation,
+            contacts=contacts,
+            multipliers=multipliers,
+            **parameters,
+        )
+    return dict(
+        **parameters,
+        pairs=pairs,
+        directions=directions,
+        slots=slots,
+        tile=settings.get("tile", 128),
+        probe_record=json.dumps(
+            binding, allow_nan=False, sort_keys=True, separators=(",", ":")
+        ),
+    )
+
+
 def plan(
     ensemble,
     experiment: str,
     *,
     sequence: Sequence,
     measurements: Mapping,
+    _prepared_id: str | None = None,
 ) -> Plan:
     if not isinstance(sequence, Sequence):
         raise TypeError("An explicit sequence is required")
@@ -339,8 +447,31 @@ def plan(
     required = {"fields", "coordinate"}
     optional = set()
     settings = {}
-    if experiment in ("widths", "resonances", "transmission"):
+    if experiment in (
+        "widths",
+        "resonances",
+        "transmission",
+        "correlations",
+        "enhancement",
+    ):
         required.update(("contacts", "multipliers"))
+    if experiment in ("correlations", "enhancement"):
+        optional.update(
+            (
+                "center",
+                "gaps",
+                "units",
+                "loss",
+                "law",
+                "pairs",
+                "directions",
+                "slots",
+                "tile",
+                "normalize",
+            )
+        )
+        if _prepared_id is not None:
+            required.add("binding")
     if experiment == "transmission":
         required.add("energies")
         optional.update(("pairs", "columns", "tile"))
@@ -361,10 +492,23 @@ def plan(
             tile=measurements.get("tile", 128),
             evolution=measurements.get("evolution", "native"),
         )
-    if experiment in ("widths", "resonances", "transmission"):
+    if experiment in (
+        "widths",
+        "resonances",
+        "transmission",
+        "correlations",
+        "enhancement",
+    ):
         from .contacts import prepare
 
-        contacts = prepare(measurements["contacts"], ensemble=generation)
+        profile = measurements["contacts"]
+        if type(measurements.get("normalize", False)) is not bool:
+            raise ValueError("Specify whether to normalize the compound profile")
+        if measurements.get("normalize"):
+            from .contacts import normalize_compound_profile
+
+            profile = normalize_compound_profile(profile)
+        contacts = prepare(profile, ensemble=generation)
         multipliers = tuple(measurements["multipliers"])
         if any(
             isinstance(m, bool)
@@ -379,6 +523,16 @@ def plan(
             contact_record=_contact_record(contacts),
             multipliers=tuple(map(float, multipliers)),
         )
+        if experiment in ("correlations", "enhancement"):
+            settings.update(
+                _sweep(
+                    experiment,
+                    generation,
+                    contacts,
+                    settings["multipliers"],
+                    measurements,
+                )
+            )
         if experiment == "transmission":
             from .families.resonances import coordinates
 
@@ -405,6 +559,8 @@ def plan(
         "widths": WidthPlan,
         "resonances": ResonancePlan,
         "transmission": TransmissionPlan,
+        "correlations": SweepPlan,
+        "enhancement": SweepPlan,
     }.get(experiment, Plan)
     spec = plan_type(
         sequence=replace(sequence, generation=generation),
@@ -414,5 +570,7 @@ def plan(
         **settings,
     )
     validate_plan(spec)
+    if _prepared_id is not None and spec.id != _prepared_id:
+        raise ValueError("Physical preparation or selection changed")
     validate_capacity(spec, workers=1, count=1)
     return spec

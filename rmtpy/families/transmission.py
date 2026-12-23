@@ -2,7 +2,7 @@ import numpy as np
 
 from .. import contacts, solves
 from ..draws import Draw, check_input, component_digest
-from ..records import Observation, TransmissionPlan
+from ..records import AmplitudePlan, Observation, SweepPlan
 
 EVIDENCE = (
     "reason",
@@ -103,19 +103,37 @@ def _positions(values):
     return positions
 
 
+def _destinations(plan):
+    if isinstance(plan, SweepPlan):
+        positions = _positions(plan.requests)
+        destinations = {}
+        for (m, z), indices in positions.items():
+            destinations.setdefault(z, {})[m] = np.unravel_index(
+                indices, plan.amplitude_shape[:-1]
+            )
+        return destinations
+    strengths = _positions(map(abs, plan.multipliers))
+    return {
+        z: {m: np.ix_(rows, indices) for m, rows in strengths.items()}
+        for z, indices in _positions(plan.energies).items()
+    }
+
+
 def _measure(levels, projected, plan, work, amplitudes, evidence):
     if work is None:
         work = workspace(plan)
     if work.shape[1:] != (plan.contacts.channels,) * 2 or work.dtype != np.complex128:
         raise ValueError("Require a matching binary64 channel workspace")
-    energies = _positions(plan.energies)
-    strengths = _positions(map(abs, plan.multipliers))
+    destinations = _destinations(plan)
+    energies = tuple(destinations)
     probes = np.array(tuple(energies))
     outgoing, incoming = np.array(plan.slots).T
     for start in range(0, len(probes), work.shape[0]):
         tile = probes[start : start + work.shape[0]]
         reaction = solves.reactions(levels, projected, energies=tile, workspace=work)
-        for m, settings in strengths.items():
+        for m in dict.fromkeys(map(abs, plan.multipliers)):
+            if not any(m in destinations[z] for z in tile):
+                continue
             factor = m
             scaled = reaction
             if m and not 2.0**-500 <= m <= 2.0**500:
@@ -124,7 +142,9 @@ def _measure(levels, projected, plan, work, amplitudes, evidence):
                     levels, projected.astype(complex) * m, energies=tile, workspace=work
                 )
             for i, energy in enumerate(tile):
-                destination = np.ix_(settings, energies[energy])
+                if m not in destinations[energy]:
+                    continue
+                destination = destinations[energy][m]
                 try:
                     S = solves.amplitudes(
                         scaled[i : i + 1], multiplier=factor, workspace=work
@@ -143,8 +163,8 @@ def _measure(levels, projected, plan, work, amplitudes, evidence):
                 evidence[destination] = _evidence(probe)
 
 
-def measure(draw: Draw, *, plan: TransmissionPlan, workspace=None) -> Observation:
-    if not isinstance(plan, TransmissionPlan):
+def measure(draw: Draw, *, plan: AmplitudePlan, workspace=None) -> Observation:
+    if not isinstance(plan, AmplitudePlan):
         raise ValueError("Expected a transmission plan")
     check_input(draw, plan)
     scale = float(np.abs(draw.matrix).max())
@@ -185,7 +205,7 @@ def measure(draw: Draw, *, plan: TransmissionPlan, workspace=None) -> Observatio
     )
 
 
-def validate(row: Observation, plan: TransmissionPlan):
+def validate(row: Observation, plan: AmplitudePlan):
     S, evidence = row.amplitudes, row.evidence
     if (
         S is None
@@ -218,6 +238,7 @@ def validate(row: Observation, plan: TransmissionPlan):
         return
     eps = np.finfo(float).eps
     c = plan.contacts.channels
+    lossless = not isinstance(plan, SweepPlan) or plan.binding["shift"] == 0
     if (
         not np.isin(reason, (0, 3, 4, 5, 6, 7)).all()
         or not np.isin(route, (1, 2, 3)).all()
@@ -225,7 +246,8 @@ def validate(row: Observation, plan: TransmissionPlan):
         or not np.isin(count, (0, 1, 2)).all()
         or np.any((route == 1) != (fallback == 0))
         or np.any(valid & ((status != 0) | (count < 1)))
-        or not np.isfinite(evidence[valid, :9]).all()
+        or not np.isfinite(evidence[valid, :8]).all()
+        or np.any(valid & (lossless | (route != 1)) & ~np.isfinite(optical))
         or np.any(valid & ((size < 1) | (size > plan.dimension + c)))
         or np.any(valid & (condition <= size * eps))
         or np.any(
@@ -244,15 +266,17 @@ def validate(row: Observation, plan: TransmissionPlan):
         )
     ):
         raise ValueError("Invalid channel solve evidence")
-    for axis, coordinates in enumerate((map(abs, plan.multipliers), plan.energies)):
-        for positions in _positions(coordinates).values():
-            for i in positions[1:]:
-                for data in (S, evidence):
-                    if not np.array_equal(
-                        data.take(i, axis), data.take(positions[0], axis), equal_nan=True
-                    ):
-                        raise ValueError("Inconsistent repeated measurement")
-    zero = valid & (np.asarray(plan.multipliers)[:, None] == 0)
+    for settings in _destinations(plan).values():
+        for indices in settings.values():
+            for data in (S, evidence):
+                selected = data[indices].reshape(-1, data.shape[-1])
+                if len(selected) > 1 and not np.array_equal(
+                    selected, np.broadcast_to(selected[0], selected.shape), equal_nan=True
+                ):
+                    raise ValueError("Inconsistent repeated measurement")
+    zero = valid & (
+        np.asarray(plan.multipliers).reshape((-1,) + (1,) * (valid.ndim - 1)) == 0
+    )
     if np.any(S[zero] != np.array([a == b for a, b in plan.slots])):
         raise ValueError("Nontrivial scattering at zero opening")
     columns = [[] for _ in range(c)]
@@ -262,6 +286,6 @@ def validate(row: Observation, plan: TransmissionPlan):
         norm = np.sum(abs(S[..., column]) ** 2, axis=-1)
         tolerance = 256 * max(plan.dimension, c) * eps
         if np.any(norm > 1 + tolerance) or (
-            len(column) == c and np.any(norm < 1 - tolerance)
+            lossless and len(column) == c and np.any(norm < 1 - tolerance)
         ):
             raise ValueError("Inconsistent lossless flux")

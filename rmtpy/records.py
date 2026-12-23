@@ -163,7 +163,100 @@ class ContactPlan(Plan):
 
 
 @dataclass(frozen=True, kw_only=True)
-class TransmissionPlan(ContactPlan):
+class AmplitudePlan(ContactPlan):
+    @property
+    def evidence_shape(self):
+        from .families.transmission import EVIDENCE
+
+        return *self.amplitude_shape[:-1], len(EVIDENCE)
+
+    @property
+    def row_bytes(self):
+        return (
+            super().row_bytes
+            + 16 * math.prod(self.amplitude_shape)
+            + 8 * math.prod(self.evidence_shape)
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SweepPlan(AmplitudePlan):
+    center: float
+    gaps: tuple[float, ...]
+    units: str
+    loss: float
+    law: str | None
+    probe_record: str
+    slots: tuple[tuple[int, int], ...]
+    pairs: tuple[tuple[int, int, int, int], ...]
+    directions: tuple[tuple[int, int], ...]
+
+    @property
+    def binding(self):
+        return json.loads(self.probe_record)
+
+    @property
+    def energies(self):
+        return tuple(dict.fromkeys(z for m, z in self.probes))
+
+    @cached_property
+    def probes(self):
+        return tuple(dict.fromkeys(self.requests))
+
+    @property
+    def requests(self):
+        binding = self.binding
+        return tuple(
+            (abs(m), complex(z, binding["shift"]))
+            for m, grid in zip(self.multipliers, binding["energies"], strict=True)
+            for ends in grid
+            for z in ends
+        )
+
+    @property
+    def routes(self):
+        index = {probe: i for i, probe in enumerate(self.probes)}
+        return np.array([index[probe] for probe in self.requests]).reshape(
+            self.amplitude_shape[:-1]
+        )
+
+    @property
+    def amplitude_shape(self):
+        return len(self.multipliers), len(self.gaps), 2, len(self.slots)
+
+    @property
+    def measurement_id(self):
+        physical = {
+            k: v for k, v in self.binding.items() if k not in ("solvers", "diagnostics")
+        }
+        return digest(
+            dict(
+                method="directed-scattering-v1",
+                generation=asdict(self.generation),
+                experiment=self.experiment,
+                contacts=self.contact_record,
+                multipliers=self.multipliers,
+                slots=self.slots,
+                pairs=self.pairs,
+                directions=self.directions,
+                center=self.center,
+                gaps=self.gaps,
+                units=self.units,
+                loss=self.loss,
+                law=self.law,
+                physical=physical,
+            )
+        )
+
+    @property
+    def id(self):
+        return digest(
+            dict(physical=super().id, binding=self.probe_record, tile=self.tile)
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TransmissionPlan(AmplitudePlan):
     energies: tuple[float, ...]
     pairs: tuple[tuple[int, int, int, int], ...]
     columns: tuple[int, ...]
@@ -177,20 +270,6 @@ class TransmissionPlan(ContactPlan):
     @property
     def amplitude_shape(self):
         return len(self.multipliers), len(self.energies), len(self.slots)
-
-    @property
-    def evidence_shape(self):
-        from .families.transmission import EVIDENCE
-
-        return *self.amplitude_shape[:2], len(EVIDENCE)
-
-    @property
-    def row_bytes(self):
-        return (
-            super().row_bytes
-            + 16 * math.prod(self.amplitude_shape)
-            + 8 * math.prod(self.evidence_shape)
-        )
 
     @property
     def measurement_id(self):
@@ -383,7 +462,7 @@ class StagedSample:
 
     @property
     def amplitudes(self) -> np.ndarray:
-        if self.plan.experiment != "transmission":
+        if not isinstance(self.plan, AmplitudePlan):
             raise ValueError("No physical amplitudes in this measurement")
         return readonly(np.stack([row.amplitudes for row in self.rows]))
 
@@ -576,6 +655,22 @@ class StateResult(SeriesResult):
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
+class SweepResult(SeriesResult):
+    uncertainty = "delete_group"
+
+    def point_status(self, name):
+        if name == "times" or self.kind.endswith("_prediction"):
+            return np.where(
+                np.isfinite(self.payload[name]),
+                "ok",
+                self.details.get("reasons", {}).get(name, "unavailable"),
+            )
+        from .inference.ordered import point_status
+
+        return point_status(self, name)
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
 class TransmissionResult(SeriesResult):
     def point_status(self, name):
         if self.kind == "transmission_prediction":
@@ -711,6 +806,7 @@ def validate_result(result: Result) -> None:
         | Prediction
         | StateResult
         | ResonanceResult
+        | SweepResult
         | TransmissionResult
         | WidthResult,
     ):
@@ -722,9 +818,19 @@ def validate_result(result: Result) -> None:
         raise ValueError("Invalid record identifier")
     if result._digest() != result.calculation_digest:
         raise ValueError("Result differs from the bound calculation")
-    if isinstance(result, TransmissionResult):
+    if isinstance(result, TransmissionResult | SweepResult):
+        kinds = (
+            (
+                "correlations",
+                "enhancement",
+                "correlations_prediction",
+                "enhancement_prediction",
+            )
+            if isinstance(result, SweepResult)
+            else ("transmission", "transmission_prediction")
+        )
         if (
-            result.kind not in ("transmission", "transmission_prediction")
+            result.kind not in kinds
             or not result.method
             or not 0 <= result.retained <= result.attempted
             or not 0 <= result.excluded <= result.attempted - result.retained
@@ -735,7 +841,7 @@ def validate_result(result: Result) -> None:
             or result.times.dtype != np.float64
             or not np.isfinite(result.times).all()
         ):
-            raise ValueError("Invalid transmission record")
+            raise ValueError("Invalid scattering record")
         for name, values in result.values.items():
             axes = result.details["axes"][name]
             if (
@@ -747,7 +853,7 @@ def validate_result(result: Result) -> None:
                     and values.shape[axes.index("energy")] != len(result.times)
                 )
             ):
-                raise ValueError(f"Invalid transmission field {name}")
+                raise ValueError(f"Invalid scattering field {name}")
         return
     if isinstance(result, ResonanceResult):
         return _validate_resonance(result)

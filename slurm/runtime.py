@@ -398,13 +398,7 @@ def merge_production(work_directory: str | Path, /) -> Path:
 def _merge_summaries(
     workspace: Path, spec: ScientificSpec, job: dict, receipts: list[dict]
 ) -> Path:
-    parameters = spec.manifest.configuration["parameters"]
-    theory_policy = parameters.get("compute_theory")
-    if theory_policy is not None and not isinstance(theory_policy, bool):
-        raise TypeError("The aggregation theory policy must be a boolean.")
-    aggregate = Simulation.aggregate(
-        workspace / PRODUCTION_DIRECTORY_NAME, compute_theory=theory_policy
-    )
+    aggregate = Simulation.aggregate(workspace / PRODUCTION_DIRECTORY_NAME)
     (sequence,) = aggregate.manifest.rng["sequences"]
     if (
         aggregate.execution_state is not ExecutionState.COMPLETE

@@ -37,15 +37,12 @@ from tests.support import (
     no_sampling,
     simulation_ensemble,
 )
-from tests.test_elastic_enhancement_factor import build as build_enhancement
 
 RUNNERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "delays": simulations.run_time_delay_statistics_simulation,
-    "correlations": simulations.run_scattering_correlations_simulation,
 }
 LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "delays": simulations.load_time_delay_statistics_simulation,
-    "correlations": simulations.load_scattering_correlations_simulation,
 }
 
 
@@ -69,54 +66,47 @@ class PersistenceTests(unittest.TestCase):
                 compare_payload(self, data, api.load(key, store=root))
 
     def test_syk_round_trips_with_and_without_the_former_q_directory(self) -> None:
-        for family in ("correlations",):
-            with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                simulation = build_simulation(
-                    family, source="SYK", realizs=3, max_degree=0
-                )
-                simulation.execute()
-                directory = simulation.save(root)
-                parts = directory.relative_to(root).parts
-                self.assertFalse(any(part.startswith("q_") for part in parts))
-                with no_sampling(), no_references():
-                    restored = Simulation.load(directory)
-                self.assertEqual(restored.manifest, simulation.manifest)
-                for original, loaded in zip(simulation, restored, strict=True):
-                    assert_data_equal(self, original, loaded)
+        from rmtpy import api
+        from rmtpy.compounds import SYKCompoundEnsemble
+        from rmtpy.ensembles import SYK
 
-                split = parts.index("max_polydeg_0") + 1
-                legacy_directory = Path(root, *parts[:split], "q_4", *parts[split:])
-                legacy_directory.parent.mkdir(parents=True)
-                _ = directory.rename(legacy_directory)
+        e = SYK(
+            num_majoranas=8,
+            q=4,
+            seed=12,
+            is_even_parity=False,
+            max_spectral_polynomial_degree=0,
+        )
+        c = SYKCompoundEnsemble(ensemble=e, num_free_complex_fermions=1)
+        plan = api.plan(
+            e,
+            "correlations",
+            sequence=e.sequence,
+            measurements=dict(
+                fields=["amplitudes"],
+                contacts=c,
+                coordinate="raw",
+                multipliers=[1.0],
+                pairs=[(0, 0, 0, 0)],
+                units="energy",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            run = api.save(api.sample(plan, indices=[1, 2, 3], workers=1), store=root)
+            for folder in (Path(root), Path(root) / "q_4"):
                 with no_sampling(), no_references():
-                    restored = Simulation.load(legacy_directory)
-                self.assertEqual(restored.to_path, simulation.to_path)
-                self.assertEqual(restored.manifest, simulation.manifest)
-                parameters = manifest_section(
-                    restored.manifest.configuration, "parameters"
-                )
-                if family == "correlations":
-                    parameters = manifest_section(parameters, "compound", "parameters")
-                self.assertEqual(
-                    manifest_section(parameters, "ensemble", "parameters")["q"], 4
-                )
-                for original, loaded in zip(simulation, restored, strict=True):
-                    assert_data_equal(self, original, loaded)
+                    api.save(run, store=folder)
+                    saved = api.load(run.id, store=folder)
+                    self.assertEqual(saved.plan.generation.q, 4)
+                    np.testing.assert_array_equal(saved.amplitudes, run.amplitudes)
 
     def test_public_run_and_load_helpers_round_trip_every_family(self) -> None:
         fingerprints = []
-        for family in (*FAMILIES, "enhancement"):
+        for family in FAMILIES:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                if family == "enhancement":
-                    configuration = build_enhancement(degree=2, realizs=3, seed=123)
-                    run = simulations.run_elastic_enhancement_factor_simulation
-                    load = simulations.load_elastic_enhancement_factor_simulation
-                else:
-                    configuration = build_simulation(
-                        family, coupling_multipliers=(0.5, 1.0)
-                    )
-                    run = RUNNERS[family]
-                    load = LOADERS[family]
+                configuration = build_simulation(family, coupling_multipliers=(0.5, 1.0))
+                run = RUNNERS[family]
+                load = LOADERS[family]
                 arguments = {
                     field.name: getattr(configuration, field.name)
                     for field in cast(AttrsFields, attrs.fields(type(configuration)))
@@ -169,6 +159,24 @@ class PersistenceTests(unittest.TestCase):
 
         source = GOE(num_majoranas=8, seed=123)
         for family, fields in (
+            (
+                "enhancement",
+                dict(
+                    fields=("amplitudes",),
+                    contacts=np.eye(8, 2),
+                    multipliers=(1.0,),
+                    directions=((0, 1),),
+                ),
+            ),
+            (
+                "correlations",
+                dict(
+                    fields=("amplitudes",),
+                    contacts=np.eye(8, 2),
+                    multipliers=(1.0,),
+                    pairs=((0, 1, 0, 1),),
+                ),
+            ),
             (
                 "resonances",
                 dict(fields=("poles",), contacts=np.eye(8, 2), multipliers=(1.0,)),

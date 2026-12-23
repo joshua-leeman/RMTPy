@@ -70,16 +70,7 @@ def contact_compound(
     )
 
 
-def predict_contacts(
-    *,
-    ensemble,
-    contacts: Contacts,
-    multiplier: float,
-    energies,
-    reference_model: Literal["optical", "self_consistent"],
-) -> TransmissionPrediction:
-    if reference_model not in ("optical", "self_consistent"):
-        raise ValueError(f"Unknown transmission reference model: {reference_model}.")
+def channel_model(*, ensemble, contacts, multiplier):
     channel_indices = None
     if isinstance(contacts, Contacts) and contacts.record["model"] == "matrix":
         partners = contacts.record.get("partners")
@@ -94,6 +85,22 @@ def predict_contacts(
             )
             channel_indices = tuple(np.argsort(paired).tolist())
     compound = contact_compound(
+        ensemble=ensemble, contacts=contacts, multiplier=multiplier
+    )
+    return compound, channel_indices
+
+
+def predict_contacts(
+    *,
+    ensemble,
+    contacts: Contacts,
+    multiplier: float,
+    energies,
+    reference_model: Literal["optical", "self_consistent"],
+) -> TransmissionPrediction:
+    if reference_model not in ("optical", "self_consistent"):
+        raise ValueError(f"Unknown transmission reference model: {reference_model}.")
+    compound, channel_indices = channel_model(
         ensemble=ensemble, contacts=contacts, multiplier=multiplier
     )
     values = coordinates(energies)

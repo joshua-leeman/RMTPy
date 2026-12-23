@@ -94,12 +94,13 @@ def fixture(directory, family="time-delay-statistics", **request):
             "contacts": [[1.0, 0.0], [0.0, 1.0]] + [[0.0, 0.0]] * 6,
             "multipliers": [1.0],
         },
-        "elastic-enhancement-factor": {
-            "channel_pairs": [[0, 1]],
-            "jackknife_blocks": 4,
-            "coupling_multipliers": [0.25, 0.7],
-            "compute_theory": False,
-        },
+        "enhancement": dict(
+            coordinate="raw",
+            fields=["amplitudes"],
+            contacts=[[1.0, 0.0], [0.0, 1.0]] + [[0.0, 0.0]] * 6,
+            directions=[[0, 1]],
+            multipliers=[0.25, 0.7],
+        ),
         "time-delay-statistics": {"energies": [-0.25, 0.0, 0.25]},
         "transmission": dict(
             fields=["amplitudes"],
@@ -109,17 +110,28 @@ def fixture(directory, family="time-delay-statistics", **request):
             energies=[-0.31, 0.17, 0.42],
             pairs=[[0, 0, 0, 0]],
         ),
-        "scattering-correlations": {
-            "correlation_indices": [[0, 0, 0, 0]],
-            "epsilon_over_gamma_w": [0.0, 0.05, 0.1],
-            "compute_theory": False,
-        },
+        "correlations": dict(
+            coordinate="raw",
+            fields=["amplitudes"],
+            contacts=[[1.0, 0.0], [0.0, 1.0]] + [[0.0, 0.0]] * 6,
+            pairs=[[0, 0, 0, 0]],
+            gaps=[0.0, 0.05, 0.1],
+            multipliers=[1.0],
+        ),
     }
     return ScientificSpec.create(
         simulation=family,
         ensemble={"name": "GOE", "N": 8, "max_degree": 0, "seed": 231, "stream": 0},
         compound=None
-        if family in ("spectra", "widths", "resonances", "transmission")
+        if family
+        in (
+            "spectra",
+            "widths",
+            "resonances",
+            "transmission",
+            "enhancement",
+            "correlations",
+        )
         else {"Nf": 1, "v": 0.7},
         simulation_arguments=settings[family],
         directory=directory,
@@ -132,10 +144,10 @@ class GeneratedSchedulerTests(unittest.TestCase):
     def test_generated_families_reopen_after_workspace_removal(self):
         layouts = {
             "spectra": [[1], [2], [3], [], []],
-            "elastic-enhancement-factor": [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11]],
+            "enhancement": [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11]],
             "resonances": [[1, 2], [3, 4]],
             "widths": [[1, 2], [3, 4]],
-            "scattering-correlations": [[1, 2], [3, 4]],
+            "correlations": [[1, 2], [3, 4]],
             "time-delay-statistics": [[1, 2], [3, 4]],
             "transmission": [[1, 2], [3, 4]],
         }
@@ -146,7 +158,14 @@ class GeneratedSchedulerTests(unittest.TestCase):
                     Path(root) / "output", family, realizs=total, tasks=len(layout)
                 )
                 destination = generated_job(spec)
-                if family in ("spectra", "widths", "resonances", "transmission"):
+                if family in (
+                    "spectra",
+                    "widths",
+                    "resonances",
+                    "transmission",
+                    "enhancement",
+                    "correlations",
+                ):
                     run = api.load(destination.name, store=spec.directory)
                     self.assertEqual(run.plan, spec.manifest.plan())
                     self.assertEqual([list(r.indices) for r in run.receipts], layout)
@@ -171,7 +190,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
                             [bool(r.observations) for r in run.receipts],
                             list(map(bool, layout)),
                         )
-                    if family == "transmission":
+                    if family in ("transmission", "enhancement", "correlations"):
                         import numpy as np
 
                         np.testing.assert_array_equal(run.amplitudes, serial.amplitudes)

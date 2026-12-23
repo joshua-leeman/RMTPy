@@ -2,24 +2,34 @@ import itertools
 import tempfile
 import unittest
 import warnings
-from pathlib import Path
 from unittest.mock import patch
 
-import attrs
 import numpy as np
 from scipy.integrate import quad
 
-from rmtpy import solves
+from rmtpy import api, solves
 from rmtpy.compounds import CompoundEnsemble
 from rmtpy.ensembles import GSE, BdGC, BdGD
+from rmtpy.families import correlations
 from rmtpy.scattering import VWZ, EricsonCorrelation, GUECorrelation
-from rmtpy.simulations.base_data import Data
-from tests.scattering_support import (
-    build_scattering_simulation,
-    mock_references,
-    sample_data,
-)
+from tests.test_ordered_inference import analysis, fixture, physical
 from tests.test_scattering_estimator_bias import direct_gaussian_contraction
+
+
+def sample_data(samples, *, blocks=4):
+    data = np.stack([samples[:, ::-1], samples], axis=2)[:, None]
+    result = correlations.estimate(fixture(data), groups=blocks)
+    return {
+        name: values[0, :, 0]
+        for name, values in result.values.items()
+        if result.details["axes"][name] == ["multiplier", "gap", "pair"]
+    }
+
+
+def benchmark(run, branch, **settings):
+    return api.predict(
+        run, model=dict(law="optical", branch=branch, **settings), reference=None
+    )
 
 
 def explicit_values(samples, *, plugin=False):
@@ -99,41 +109,28 @@ class AbsorbingScatteringTests(unittest.TestCase):
                 )
 
     def test_absorption_energy_routing_and_stream(self):
-        base = build_scattering_simulation()
-        base._prepare_sampling()
-        for value in (None, 0.0, 0.7):
-            simulation = attrs.evolve(
-                base, absorption=value, inelastic_indices=(), jackknife_blocks=3
-            )
-            simulation._prepare_sampling()
-            self.assertEqual(np.iscomplexobj(simulation.energies), bool(value))
-            np.testing.assert_array_equal(simulation.energies.real, base.energies)
-            if value:
+        with tempfile.TemporaryDirectory() as root:
+            base = physical(root)
+            for value in (0.0, 0.7):
+                run = physical(root, loss=value)
+                energies = np.asarray(run.plan.energies)
+                np.testing.assert_array_equal(
+                    energies.real, np.asarray(base.plan.energies).real
+                )
                 np.testing.assert_allclose(
-                    simulation.energies.imag,
-                    value * simulation.mean_level_spacing / (4 * np.pi),
+                    energies.imag, value * run.plan.binding["spacing"] / (4 * np.pi)
                 )
-            reaction, _ = next(
-                simulation.compound.reaction_matrix_stream(
-                    (1,), energies=simulation.energies
-                )
+                np.testing.assert_equal(run.membership, base.membership)
+                for a, b in zip(run.rows, base.rows, strict=True):
+                    self.assertEqual(a.fingerprint, b.fingerprint)
+                S = run.amplitudes
+                self.assertLessEqual(np.max(abs(S)), 1 + 2.0e-13)
+            self.assertEqual(
+                physical(root, loss=0.0).plan.measurement_id, base.plan.measurement_id
             )
-            scattering = solves.amplitudes(
-                reaction,
-                workspace=solves.ChannelWorkspace(
-                    reaction.shape, simulation.compound.ensemble.complex_dtype
-                ),
-            )
-            self.assertLessEqual(
-                np.max(np.linalg.svd(scattering, compute_uv=False)), 1 + 2e-13
-            )
-        self.assertEqual(
-            attrs.evolve(base, absorption=None).to_path,
-            attrs.evolve(base, absorption=0.0).to_path,
-        )
-        for invalid in (-1, np.nan, np.inf, True):
-            with self.assertRaises((ValueError, TypeError)):
-                attrs.evolve(base, absorption=invalid)
+            for invalid in (-1, np.nan, np.inf, True):
+                with self.assertRaises((ValueError, TypeError)):
+                    physical(root, loss=invalid)
 
     def test_absorbing_reference_damping_symmetry_and_enhancement(self):
         for cls in (VWZ, GUECorrelation):
@@ -239,36 +236,30 @@ class FluctuationStatisticsTests(unittest.TestCase):
         expected = explicit_values(self.samples)
         for name, value in zip(
             (
-                "cross_section_correlation",
-                "gaussian_cross_section",
-                "non_gaussian_residual",
+                "intensity",
+                "gaussian",
+                "residual",
             ),
             expected,
             strict=True,
         ):
-            np.testing.assert_allclose(getattr(data, name)[0], value, atol=1e-16)
+            np.testing.assert_allclose(data[name], value, atol=1e-16)
         previous = explicit_values(self.samples, plugin=True)
-        np.testing.assert_allclose(
-            data.gaussian_cross_section_plugin[0], previous[1], atol=1e-16
-        )
-        np.testing.assert_allclose(
-            data.non_gaussian_residual_plugin[0], previous[2], atol=1e-16
-        )
+        np.testing.assert_allclose(data["gaussian_plugin"], previous[1], atol=1e-16)
+        np.testing.assert_allclose(data["residual_plugin"], previous[2], atol=1e-16)
         groups = np.arange(len(self.samples)) % 4
         replicates = [
             explicit_values(self.samples[groups != group]) for group in range(4)
         ]
         sizes = [np.count_nonzero(groups == group) for group in range(4)]
         for index, name in (
-            (0, "cross_section_standard_error"),
-            (2, "non_gaussian_standard_error"),
+            (0, "intensity_se"),
+            (2, "residual_se"),
         ):
             error = offline_error(
                 expected[index], [row[index] for row in replicates], sizes
             )
-            np.testing.assert_allclose(
-                getattr(data, name)[0], error, rtol=2e-13, atol=1e-16
-            )
+            np.testing.assert_allclose(data[name], error, rtol=2e-13, atol=1e-16)
 
     def test_full_gaussian_contraction_and_non_gaussian_control(self):
         nodes, weights = np.polynomial.hermite.hermgauss(4)
@@ -302,271 +293,179 @@ class FluctuationStatisticsTests(unittest.TestCase):
         samples = np.zeros((400, 5, 2, 2), complex)
         samples[:, :, 0, 1] = np.tile([1.0, -1.0], 200)[:, None]
         result = sample_data(samples)
-        self.assertTrue(np.all(result.non_gaussian_residual < -1.9))
+        self.assertTrue(np.all(result["residual"] < -1.9))
 
     def test_group_rotation_persistence_and_constant_storage(self):
-        direct = sample_data(self.samples)
-        merged = sample_data(self.samples[:7])
-        merged.add_data_contribution(sample_data(self.samples[7:12]))
-        merged.add_data_contribution(sample_data(self.samples[12:]))
-        merged.compute_statistics()
-        for name in direct._statistics:
-            np.testing.assert_allclose(
-                getattr(merged, name), getattr(direct, name), atol=1e-14
-            )
-        np.testing.assert_array_equal(merged.group_counts, direct.group_counts)
-
-        def size(data):
-            return sum(
-                getattr(data, field.name).nbytes
-                for field in attrs.fields(type(data))
-                if isinstance(getattr(data, field.name), np.ndarray)
-            )
-
-        self.assertEqual(size(sample_data(self.samples[:3])), size(direct))
-        self.assertFalse(
-            any("enhancement" in field.name for field in attrs.fields(type(direct)))
-        )
         with tempfile.TemporaryDirectory() as root:
-            direct.save(directory=root)
-            with np.load(Path(root) / direct.to_path, allow_pickle=False) as archive:
-                self.assertFalse(any("enhancement" in key for key in archive.files))
-            loaded = Data.load(Path(root) / direct.to_path)
-            for name in direct._statistics:
-                np.testing.assert_array_equal(
-                    getattr(loaded, name), getattr(direct, name)
+            direct = analysis(physical(root, indices=range(1, 20)), groups=4)
+            shards = [
+                physical(root, indices=indices)
+                for indices in (range(1, 8), range(8, 13), range(13, 20))
+            ]
+            run = api.save(api.pool(shards[::-1]), store=root)
+            result = analysis(run, groups=4)
+            loaded = api.load(api.attach(run, result), store=root)
+            for name in direct.values:
+                np.testing.assert_array_equal(loaded.values[name], direct.values[name])
+            self.assertFalse("F" in loaded.values)
+
+            def size(data):
+                return sum(
+                    array.nbytes
+                    for name, array in data.values.items()
+                    if "draw" not in data.details["axes"][name]
                 )
-        for changes in (
-            {"absorption": 0.2},
-            {"jackknife_blocks": 5},
-            {"inelastic_indices": ()},
-        ):
-            other = sample_data(self.samples)
-            for key, value in changes.items():
-                object.__setattr__(other, key, value)
-            with self.assertRaises(ValueError):
-                direct.validate_contribution(other)
+
+            self.assertEqual(size(direct), size(analysis(shards[0], groups=4)))
+            for options in (
+                dict(loss=0.2),
+                dict(gaps=(0.0, 0.5)),
+                dict(pairs=((0, 1, 0, 1),)),
+            ):
+                other = physical(root, indices=range(20, 24), **options)
+                with self.assertRaises(ValueError):
+                    api.pool([run, other])
+            self.assertEqual(analysis(run, groups=5).values["sizes"].shape[0], 5)
 
     def test_invalid_selections_and_missing_errors(self):
-        base = build_scattering_simulation()
-        for pairs in (((0, 0),), ((0, 1), (0, 1)), ((-1, 1),), ((True, 1),), ((0, 20),)):
-            with self.assertRaises((ValueError, TypeError)):
-                attrs.evolve(base, inelastic_indices=pairs)
-        for blocks in (True, 2, 2.5):
-            with self.assertRaises((ValueError, TypeError)):
-                attrs.evolve(base, jackknife_blocks=blocks)
+        with tempfile.TemporaryDirectory() as root:
+            run = physical(root)
+            for pairs in (
+                ((0, 0),),
+                ((0, 1, 0, 1), (0, 1, 0, 1)),
+                ((-1, 1, 0, 1),),
+                ((True, 1, 0, 1),),
+                ((0, 20, 0, 1),),
+            ):
+                with self.assertRaises((ValueError, TypeError)):
+                    analysis(run, pairs=pairs)
+            for blocks in (True, 2, 2.5):
+                with self.assertRaises((ValueError, TypeError)):
+                    analysis(run, groups=blocks)
         for n in (0, 1, 2):
             data = sample_data(self.samples[:n])
-            self.assertTrue(np.all(np.isnan(data.cross_section_standard_error)))
-            self.assertTrue(np.all(np.isnan(data.non_gaussian_standard_error)))
+            self.assertTrue(np.isnan(data["intensity_se"]).all())
+            self.assertTrue(np.isnan(data["residual_se"]).all())
         constant = sample_data(np.ones_like(self.samples))
-        np.testing.assert_array_equal(constant.cross_section_correlation, 0)
-        np.testing.assert_array_equal(constant.non_gaussian_residual, 0)
+        np.testing.assert_array_equal(constant["intensity"], 0)
+        np.testing.assert_array_equal(constant["residual"], 0)
 
 
 class FluctuationIntegrationTests(unittest.TestCase):
     def test_theory_call_count_is_independent_of_mc_jackknife_groups(self):
-        errors = []
-        for blocks in (3, 16):
-            simulation = attrs.evolve(
-                build_scattering_simulation(realizs=11), jackknife_blocks=blocks
-            )
-            original_goe, original_gue = VWZ.correlations, GUECorrelation.correlations
-            with (
-                mock_references(),
-                patch.object(
-                    VWZ, "correlations", autospec=True, side_effect=original_goe
-                ) as goe,
-                patch.object(
-                    GUECorrelation,
-                    "correlations",
-                    autospec=True,
-                    side_effect=original_gue,
-                ) as gue,
-            ):
-                simulation.execute()
-            strengths = 1
-            self.assertEqual(goe.call_count, strengths)
-            self.assertEqual(gue.call_count, strengths)
-            data = simulation.results[1.0].data
-            errors.append(
-                (data.real_standard_error.copy(), data.imag_standard_error.copy())
-            )
-        np.testing.assert_array_equal(errors[0], errors[1])
+        with tempfile.TemporaryDirectory() as root:
+            run = physical(root, indices=range(1, 12), loss=0.1)
+            for cls, branch in ((VWZ, "GOE"), (GUECorrelation, "GUE")):
+                with patch.object(
+                    cls, "correlations", autospec=True, side_effect=cls.correlations
+                ) as evaluate:
+                    theory = benchmark(run, branch)
+                    calls = evaluate.call_count
+                    self.assertEqual(calls, 6)
+                    for groups in (3, 4, 11):
+                        result = analysis(run, groups=groups)
+                        self.assertEqual(
+                            result.values["normal"].shape, theory.values["normal"].shape
+                        )
+                        self.assertEqual(evaluate.call_count, calls)
 
     def test_theory_evaluates_only_the_requested_theory_grid(self):
-        simulation = attrs.evolve(
-            build_scattering_simulation(realizs=11),
-            jackknife_blocks=4,
-            theory_epsilon_over_gamma_w=np.array([0.0, 0.2, 1.0]),
-            absorption=0.4,
-        )
-        original_goe, original_gue = VWZ.correlations, GUECorrelation.correlations
-        with (
-            mock_references(),
-            patch.object(
-                VWZ, "correlations", autospec=True, side_effect=original_goe
-            ) as goe,
-            patch.object(
-                GUECorrelation, "correlations", autospec=True, side_effect=original_gue
-            ) as gue,
-        ):
-            simulation.execute()
-        data = simulation.results[1.0].data
-        self.assertIn(0.0, data.epsilon_over_gamma_w)
-        self.assertIn(0.0, data.theory_epsilon_over_gamma_w)
-        for theory, reference in enumerate((goe, gue)):
-            self.assertEqual(reference.call_count, 1)
-            np.testing.assert_array_equal(
-                reference.call_args_list[0].args[1],
-                data.theory_epsilon_over_gamma_w * data.theory_weisskopf_estimate,
-            )
-            expected = (
-                data.theory_transmission_coefficients.sum()
-                / (
-                    theory
-                    + 1
-                    + 1j
-                    * data.theory_epsilon_over_gamma_w
-                    * data.theory_weisskopf_estimate
-                )
-                + data.theory_mean_s.sum() ** 2
-            )
-            np.testing.assert_allclose(
-                data.theory_correlation[theory],
-                np.broadcast_to(expected, data.theory_correlation[theory].shape),
-            )
+        with tempfile.TemporaryDirectory() as root:
+            run = physical(root, loss=0.4, indices=range(1, 12))
+            for cls, branch in ((VWZ, "GOE"), (GUECorrelation, "GUE")):
+                with patch.object(
+                    cls, "correlations", autospec=True, side_effect=cls.correlations
+                ) as evaluate:
+                    gaps = (0.0, 0.2, 0.7, 1.0)
+                    theory = benchmark(run, branch, gaps=gaps)
+                    np.testing.assert_array_equal(theory.times, gaps)
+                    np.testing.assert_allclose(
+                        [
+                            call.kwargs["epsilon_over_d"][0]
+                            for call in evaluate.call_args_list
+                        ],
+                        np.tile(gaps, 2) / run.plan.binding["spacing"],
+                    )
+                    self.assertEqual(theory.details["loss"], 0.4)
+                    self.assertTrue(theory.values["valid"].all())
 
     def test_theory_cross_sections_share_batched_components_and_sampling(self):
         indices = ((0, 0, 1, 1), (0, 1, 0, 1))
-        pairs = ((0, 1), (1, 0), (0, 2))
-        simulation = attrs.evolve(
-            build_scattering_simulation(realizs=9, indices=indices),
-            absorption=0.3,
-            jackknife_blocks=3,
-            inelastic_indices=pairs,
-        )
-        original_goe, original_gue = VWZ.correlations, GUECorrelation.correlations
-        with (
-            mock_references(),
-            patch.object(
-                VWZ, "correlations", autospec=True, side_effect=original_goe
-            ) as goe,
-            patch.object(
-                GUECorrelation, "correlations", autospec=True, side_effect=original_gue
-            ) as gue,
-        ):
-            simulation.execute()
-        expected_components = (*indices, (1, 0, 1, 0), (0, 2, 0, 2))
-        self.assertEqual(goe.call_args_list[0].args[2], expected_components)
-        self.assertEqual(gue.call_args_list[0].args[2], expected_components)
-        self.assertEqual(goe.call_count, 1)
-        self.assertEqual(gue.call_count, 1)
-        data = simulation.results[1.0].data
-        self.assertEqual(data.theory_cross_section_correlation.shape, (2, 3, 5))
-        for theory in (0, 1):
-            expected = (
-                np.sum(data.theory_transmission_coefficients)
-                / (
-                    theory
-                    + 1
-                    + 1j
-                    * data.theory_epsilon_over_gamma_w
-                    * data.theory_weisskopf_estimate
-                )
-                + np.sum(data.theory_mean_s) ** 2
+        pairs = (*indices, (1, 0, 1, 0), (0, 2, 0, 2))
+        with tempfile.TemporaryDirectory() as root:
+            run = physical(root, pairs=pairs, loss=0.3)
+            control = physical(root, pairs=indices, loss=0.3)
+            for cls, branch in ((VWZ, "GOE"), (GUECorrelation, "GUE")):
+                with patch.object(
+                    cls, "correlations", autospec=True, side_effect=cls.correlations
+                ) as evaluate:
+                    theory = benchmark(run, branch)
+                    self.assertEqual(evaluate.call_count, 6)
+                    for call in evaluate.call_args_list:
+                        self.assertEqual(call.kwargs["correlation_indices"], pairs)
+                    self.assertEqual(theory.values["normal"].shape, (2, 3, 4))
+                    self.assertTrue(np.isfinite(theory.values["outer_error"]).all())
+                    self.assertEqual(len(theory.details["messages"][0][0]), 4)
+            np.testing.assert_array_equal(run.plan.energies, control.plan.energies)
+            np.testing.assert_array_equal(
+                [r.fingerprint for r in run.rows], [r.fingerprint for r in control.rows]
             )
-            np.testing.assert_allclose(
-                data.theory_inelastic_correlation[theory],
-                np.broadcast_to(expected, (3, 5)),
+            np.testing.assert_array_equal(
+                analysis(run).values["normal"][:, :, :2],
+                analysis(control).values["normal"],
             )
-            np.testing.assert_allclose(
-                data.theory_cross_section_correlation[theory],
-                np.broadcast_to(abs(expected) ** 2, (3, 5)),
-            )
-            np.testing.assert_allclose(data.theory_inelastic_outer_error[theory], 1e-8)
-            self.assertEqual(len(data.theory_inelastic_messages[theory]), 3)
-        control = attrs.evolve(
-            build_scattering_simulation(realizs=9, indices=indices),
-            absorption=0.3,
-            jackknife_blocks=3,
-            inelastic_indices=(),
-        )
-        with mock_references():
-            control.execute()
-        np.testing.assert_array_equal(simulation.energies, control.energies)
-        np.testing.assert_array_equal(
-            data.connected_correlation,
-            control.results[1.0].data.connected_correlation,
-        )
-        self.assertEqual(
-            simulation.manifest.rng["sequences"], control.manifest.rng["sequences"]
-        )
-        self.assertEqual(
-            control.results[1.0].data.theory_cross_section_correlation.shape,
-            (2, 0, 5),
-        )
 
     def test_dense_cross_section_theory_matches_independent_scalar_evaluation(self):
-        simulation = attrs.evolve(
-            build_scattering_simulation(realizs=7, indices=((0, 0, 0, 0),)),
-            absorption=0.4,
-            jackknife_blocks=3,
-            inelastic_indices=((1, 0), (0, 2)),
-        )
-        simulation.execute()
-        data = simulation.results[1.0].data
-        for theory, cls in enumerate((VWZ, GUECorrelation)):
-            model = cls(
-                transmissions=data.theory_transmission_coefficients,
-                mean_s=data.theory_mean_s,
-                absorption=0.4,
-                inner_order=simulation.theory_inner_order,
-            )
-            for pair, (a, b) in enumerate(data.inelastic_indices):
-                expected = np.array(
-                    [
-                        model.correlation(
-                            float(epsilon * data.theory_weisskopf_estimate), a, b, a, b
-                        ).value
-                        for epsilon in data.theory_epsilon_over_gamma_w
-                    ]
-                )
-                np.testing.assert_allclose(
-                    data.theory_inelastic_correlation[theory, pair], expected, atol=1e-13
-                )
-                np.testing.assert_allclose(
-                    data.theory_cross_section_correlation[theory, pair],
-                    abs(expected) ** 2,
-                    atol=1e-13,
-                )
-            model.clear_cache()
-        self.assertGreater(
-            np.max(
-                abs(
-                    data.theory_cross_section_correlation[0]
-                    - data.theory_cross_section_correlation[1]
-                )
-            ),
-            1e-5,
-        )
+        pairs = ((1, 0, 1, 0), (0, 2, 0, 2))
+        predictions = []
+        with tempfile.TemporaryDirectory() as root:
+            run = physical(root, pairs=pairs, loss=0.4)
+            for cls, branch in ((VWZ, "GOE"), (GUECorrelation, "GUE")):
+                data = benchmark(run, branch, gaps=np.linspace(0.0, 1.0, 5)).values
+                for i, t in enumerate(data["T"]):
+                    model = cls(
+                        transmissions=t,
+                        mean_s=data["mean_s"][i],
+                        absorption=0.4,
+                        inner_order=64,
+                    )
+                    for j, pair in enumerate(pairs):
+                        expected = np.array(
+                            [
+                                model.correlation(
+                                    float(e), *pair, atol=1.0e-7, rtol=1.0e-6
+                                ).value
+                                for e in data["frequency"][i]
+                            ]
+                        )
+                        np.testing.assert_allclose(
+                            data["normal"][i, :, j], expected, atol=1.0e-13
+                        )
+                        np.testing.assert_allclose(
+                            abs(data["normal"][i, :, j]) ** 2,
+                            abs(expected) ** 2,
+                            atol=1.0e-13,
+                        )
+                    model.clear_cache()
+                predictions.append(abs(data["normal"]) ** 2)
+        self.assertGreater(np.max(abs(predictions[0] - predictions[1])), 1.0e-5)
 
     def test_both_cross_section_benchmarks_exist_for_other_ensembles(self):
-        for cls in (GSE, BdGC, BdGD):
-            simulation = attrs.evolve(
-                build_scattering_simulation(realizs=3, indices=((0, 0, 0, 0),)),
-                compound=CompoundEnsemble(
-                    num_free_complex_fermions=1, ensemble=cls(num_majoranas=8, seed=123)
-                ),
-                inelastic_indices=((0, 1),),
-                jackknife_blocks=3,
-            )
-            with mock_references():
-                simulation.execute()
-            self.assertTrue(
-                np.all(
-                    np.isfinite(
-                        simulation.results[1.0].data.theory_cross_section_correlation
-                    )
+        with tempfile.TemporaryDirectory() as root:
+            for cls in (GSE, BdGC, BdGD):
+                run = physical(
+                    root,
+                    ensemble=cls,
+                    indices=range(1, 4),
+                    pairs=((0, 1, 0, 1),),
+                    contacts=CompoundEnsemble(
+                        num_free_complex_fermions=1,
+                        ensemble=cls(num_majoranas=8, seed=231),
+                    ),
+                    multipliers=(1.0,),
+                    gaps=(0.0, 0.4),
+                    loss=0.1,
                 )
-            )
+                for branch in ("GOE", "GUE"):
+                    data = benchmark(run, branch)
+                    self.assertTrue(np.isfinite(abs(data.values["normal"]) ** 2).all())

@@ -121,7 +121,7 @@ def _checksum(receipt: Receipt) -> str:
 
 def _worker(plan: Plan, assignment: Assignment) -> Receipt:
     work = None
-    if plan.experiment == "transmission":
+    if plan.experiment in ("transmission", "correlations", "enhancement"):
         from .families.transmission import measure, workspace
 
         work = workspace(plan) if assignment.indices else None
@@ -185,7 +185,7 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             raise ValueError("Wrong frame key")
     elif row.frame_digest is not None:
         raise ValueError("Unexpected frame")
-    transmission = plan.experiment == "transmission"
+    transmission = plan.experiment in ("transmission", "correlations", "enhancement")
     if not transmission and row.amplitudes is not None:
         raise ValueError("Unexpected transmission payload")
     if plan.experiment == "resonances":
@@ -242,7 +242,12 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             "nonfinite",
             "unsorted",
             *(("evolution", "nonfinite_phase", "nonfinite_population") if state else ()),
-            *(("projection",) if plan.experiment in ("widths", "transmission") else ()),
+            *(
+                ("projection",)
+                if plan.experiment
+                in ("widths", "transmission", "correlations", "enhancement")
+                else ()
+            ),
         }
         or (row.status != 0) != (row.reason == "solver_status")
     ):

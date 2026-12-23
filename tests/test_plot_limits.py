@@ -21,19 +21,13 @@ from rmtpy.simulations.plot_axes import ConfigurableAxes, PlotAxes
 from rmtpy.simulations.resonance_statistics.resonance_spacing_histogram import (
     ResonanceSpacingHistogramPlot,
 )
-from rmtpy.simulations.scattering_correlations.scattering_correlations import (
-    ScatteringCorrelationsPlot,
-)
-from rmtpy.simulations.scattering_correlations.scattering_fluctuations import (
-    ScatteringFluctuationsPlot,
-)
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
     UnfoldedTimeDelayHistogramPlot,
 )
 from tests.resonance_support import estimate as pole_estimate
 from tests.resonance_support import figure_examples, saved
-from tests.scattering_support import build_scattering_simulation, mock_references
+from tests.scattering_support import mock_references
 from tests.support import (
     FAMILIES,
     PlotTestCase,
@@ -41,7 +35,6 @@ from tests.support import (
     no_references,
     no_sampling,
 )
-from tests.test_elastic_enhancement_factor import build as build_enhancement_simulation
 from tests.test_time_delay_weisskopf import saved_overlay
 
 
@@ -89,15 +82,6 @@ class PlotLimitTests(PlotTestCase):
             def save(figure: Figure, destination: str | Path, **_options: object) -> None:
                 self.draw(figure)
                 for axis in figure.axes:
-                    if isinstance(
-                        plot, (ScatteringCorrelationsPlot, ScatteringFluctuationsPlot)
-                    ):
-                        np.testing.assert_array_equal(axis.get_xlim(), (0.0, 5.5))
-                        np.testing.assert_array_equal(
-                            axis.get_xticks(), [0, 1, 2, 3, 4, 5]
-                        )
-                        self.assertFalse(plot._needs_ylim_padding)
-                        continue
                     self.assert_balanced(
                         axis,
                         nonnegative=(plot._nonnegative_ordinate and (axis is plot.ax)),
@@ -126,16 +110,6 @@ class PlotLimitTests(PlotTestCase):
                     patch.object(Plot, "finish_plot", new=inspect_output),
                 ):
                     simulation.plot(directory)
-
-        with tempfile.TemporaryDirectory() as root:
-            enhancement = build_enhancement_simulation(degree=1)
-            enhancement.execute()
-            directory = enhancement.save(root)
-            with (
-                no_sampling(),
-                patch.object(Plot, "finish_plot", new=inspect_output),
-            ):
-                enhancement.plot(directory)
 
         with (
             tempfile.TemporaryDirectory() as root,
@@ -460,27 +434,23 @@ class PlotLimitTests(PlotTestCase):
                     plt.close(figure)
 
     def test_scattering_limits_follow_only_displayed_valid_errors(self) -> None:
-        simulation = build_scattering_simulation()
-        with mock_references():
-            simulation.execute()
-        data = simulation.results[1.0].data
-        scale = data.num_open_channels
-        data.connected_correlation[0] = np.array([-2, 0, 3]) / scale
-        data.real_standard_error[0] = np.array([np.nan, -10, 3]) / scale
-        data.theory_correlation[:, 0] = np.linspace(-3, 4, 5) / scale
-        with tempfile.TemporaryDirectory() as root:
-            for uncertainty, expected in ((True, (-0.1, 6.6)), (False, (-0.1, 4.4))):
-                plot = ScatteringCorrelationsPlot(
-                    data=data, context=simulation.manifest, show_uncertainty=uncertainty
-                )
-                with patch.object(Figure, "savefig", autospec=True) as save:
-                    save.side_effect = lambda figure, path, **_kw: (
-                        self.draw(figure),
-                        Path(path).write_bytes(b"checked"),
-                    )
-                    plot.plot(Path(root) / str(uncertainty))
-                np.testing.assert_allclose(plot.ax.get_ylim(), expected)
-                self.assertEqual(plot.ax.get_yticks()[0], 0.0)
+        from matplotlib import pyplot as plt
+
+        from rmtpy import api
+        from tests.scattering_support import measured
+
+        data = measured(
+            normal=np.array([-2.0, 0.0, 3.0]) / 3,
+            real_se=np.array([10.0, np.nan, 20.0]) / 3,
+        )
+        for show in (False, True):
+            fig, ax = plt.subplots()
+            api.plot(data, axes=ax, predictions=(), show_uncertainty=show)
+            fig.canvas.draw()
+            lo, hi = ax.get_ylim()
+            self.assertEqual(lo <= -12, show)
+            self.assertEqual(hi >= 23, show)
+            plt.close(fig)
 
     def test_standalone_helper_includes_shared_data_and_uncertainty(self) -> None:
         figure, axes = plt.subplots(1, 2, sharey=True)

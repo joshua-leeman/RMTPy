@@ -15,8 +15,6 @@ from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompou
 from rmtpy.ensembles import GOE, GUE, SYK, Poisson
 from rmtpy.ensembles.many_body_ensemble import ManyBodyEnsemble
 from rmtpy.simulations import (
-    ScatteringCorrelationsSimulation,
-    Simulation,
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.coupling_sweep import CouplingResult
@@ -35,7 +33,7 @@ def compound(seed: int = 42, scalar: bool = False) -> CompoundEnsemble:
     )
 
 
-type Sweep = ScatteringCorrelationsSimulation | TimeDelayStatisticsSimulation
+type Sweep = TimeDelayStatisticsSimulation
 
 
 def build(
@@ -47,16 +45,6 @@ def build(
     scalar: bool = False,
 ) -> Sweep:
     baseline = compound(seed, scalar)
-    if kind == "correlation":
-        return ScatteringCorrelationsSimulation(
-            correlation_indices=((0, 0, 0, 0), (0, 1, 0, 1), (0, 0, 1, 1)),
-            epsilon_over_gamma_w=np.array([0.0, 0.5, 1.0]),
-            theory_epsilon_over_gamma_w=np.linspace(0, 1, 3),
-            theory_inner_order=8,
-            compound=baseline,
-            realizs=realizs,
-            coupling_multipliers=factors,
-        )
     return TimeDelayStatisticsSimulation(
         energies=np.array([-0.1, 0.0]),
         compound=baseline,
@@ -127,7 +115,7 @@ class SweepTests(unittest.TestCase):
                 baseline.ensemble, baseline, multipliers=(math.sqrt(0.1),)
             ).measurement_id,
         )
-        for kind in ("correlation", "delay"):
+        for kind in ("delay",):
             with self.subTest(kind=kind):
                 baseline = CompoundEnsemble(
                     num_free_complex_fermions=1,
@@ -198,34 +186,25 @@ class SweepTests(unittest.TestCase):
             _ = attrs.evolve(singleton, coupling_multipliers=(0.1, 1.0))
 
     def test_loading_rejects_duplicate_and_misplaced_alpha_archives(self) -> None:
-        with mock_references(), tempfile.TemporaryDirectory() as root:
-            simulation = build("correlation")
-            assert isinstance(simulation, ScatteringCorrelationsSimulation)
-            simulation.execute()
-            directory = simulation.save(root)
-            self.assertRegex(directory.name, r"^\d{8}T\d{12}Z$")
-            self.assertNotEqual(
-                directory.name, simulation.manifest.execution["execution_time"]
+        from pathlib import Path
+
+        from tests.scattering_support import sweep
+
+        with tempfile.TemporaryDirectory() as root:
+            run = api.save(api.sample(sweep(), indices=[1, 2], workers=1), store=root)
+            path = Path(root) / "objects" / run.id
+            original = path / "amplitudes.npy"
+            misplaced = path / "other.npy"
+            original.rename(misplaced)
+            with self.assertRaises(ValueError):
+                api.load(run.id, store=root)
+            shutil.copyfile(misplaced, original)
+            with self.assertRaises(ValueError):
+                api.load(run.id, store=root)
+            misplaced.unlink()
+            np.testing.assert_array_equal(
+                api.load(run.id, store=root).amplitudes, run.amplitudes
             )
-            self.assertEqual(len(tuple(directory.rglob("manifest.json"))), 1)
-            data = simulation.results[1.0].data
-            original = directory / data.to_path
-            misplaced = directory / "wrong_alpha" / original.name
-            misplaced.parent.mkdir()
-            _ = original.rename(misplaced)
-            with self.assertRaisesRegex(ValueError, "misplaced"):
-                _ = Simulation.load(directory)
-            _ = misplaced.rename(original)
-            duplicate = directory / "zz_duplicate" / original.name
-            duplicate.parent.mkdir()
-            _ = shutil.copyfile(original, duplicate)
-            with self.assertRaisesRegex(ValueError, "duplicated"):
-                _ = Simulation.load(directory)
-            duplicate.unlink()
-            restored = Simulation.load(directory)
-            self.assertEqual(len(tuple(restored)), len(tuple(simulation)))
-            with self.assertRaises(FileExistsError):
-                _ = simulation.save(root)
 
     def test_scaled_runs_match_all_three_sweeps_and_preserve_rng(self):
         original_stream = ManyBodyEnsemble.eigsys_stream
@@ -252,7 +231,7 @@ class SweepTests(unittest.TestCase):
                     sample.amplitudes[:, i], control.amplitudes[:, 0], atol=3e-11
                 )
             np.testing.assert_array_equal(source.couplings, baseline)
-            for kind in ("correlation", "delay"):
+            for kind in ("delay",):
                 with self.subTest(kind=kind, scalar=scalar), mock_references():
                     sweep = build(kind, factors=(0.01, 1, 100), scalar=scalar)
                     with patch.object(

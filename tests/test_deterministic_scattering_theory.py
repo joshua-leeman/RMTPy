@@ -1,38 +1,70 @@
 import copy
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import attrs
 import numpy as np
 
+from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble
 from rmtpy.ensembles import GOE
 from rmtpy.scattering import (
     VWZ,
+    AccuracyStatus,
     CorrelationGridResult,
     GUECorrelation,
 )
-from rmtpy.simulations.elastic_enhancement_factor import (
-    correlation_enhancement_reference,
-    elastic_enhancement_reference,
-)
-from rmtpy.simulations.elastic_enhancement_factor.couplings import theory_coupling_grid
 from rmtpy.simulations.scattering_theory import (
     ScatteringTheoryInputs,
     evaluate_scattering_correlations,
     predict_scattering_inputs,
 )
+from rmtpy.theory.bulk import elastic_enhancement_reference
+from rmtpy.theory.sweep import dense_multipliers
 from rmtpy.theory.transmission import (
     predict_transmission,
 )
 from rmtpy.theory.transmission_prediction import TransmissionPrediction
-from tests.scattering_support import build_scattering_simulation
 from tests.support import no_sampling
-from tests.test_elastic_enhancement_factor import build
 
-ENHANCEMENT_THEORY = (
-    "rmtpy.simulations.elastic_enhancement_factor.elastic_enhancement_factor_theory"
-)
+
+def compound_for(seed=123):
+    return CompoundEnsemble(
+        num_free_complex_fermions=1,
+        ensemble=GOE(num_majoranas=8, seed=seed),
+        couplings=[0.7, 1.2, 0.9, 1.5],
+    )
+
+
+def measured(root, *, seed=123, count=4, strengths=(1.0,), contacts=None):
+    compound = compound_for(seed)
+    plan = api.plan(
+        compound.ensemble,
+        "correlations",
+        sequence=compound.ensemble.sequence,
+        measurements=dict(
+            fields=("amplitudes",),
+            coordinate="raw",
+            contacts=compound if contacts is None else contacts,
+            multipliers=strengths,
+            gaps=(0.0, 0.5, 1.0),
+            pairs=((0, 0, 0, 0), (0, 1, 0, 1), (0, 0, 1, 1)),
+            directions=((0, 1), (2, 3), (1, 0), (2, 1)),
+        ),
+    )
+    return api.save(api.sample(plan, indices=range(1, count + 1), workers=1), store=root)
+
+
+def comparison(run, branch="GOE", **options):
+    with no_sampling():
+        return api.predict(
+            run,
+            model=dict(
+                law="self_consistent", branch=branch, **({"inner_order": 8} | options)
+            ),
+            reference=None,
+        )
 
 
 class DeterministicTheoryTests(unittest.TestCase):
@@ -61,7 +93,7 @@ class DeterministicTheoryTests(unittest.TestCase):
             )
 
     def test_single_energy_matches_grid_and_theory_never_samples_or_advances_rng(self):
-        compound = build_scattering_simulation().compound
+        compound = compound_for()
         state = copy.deepcopy(compound.ensemble.sequence)
         with no_sampling():
             inputs = predict_scattering_inputs(
@@ -111,87 +143,75 @@ class DeterministicTheoryTests(unittest.TestCase):
     def test_scattering_and_gaussian_inputs_are_independent(
         self,
     ):
-        first = build_scattering_simulation(realizs=4, seed=13)
-        second = attrs.evolve(
-            build_scattering_simulation(realizs=8, seed=91), jackknife_blocks=3
-        )
-        first.execute()
-        second.execute()
-        for a, b in zip(first, second, strict=True):
-            for name in a._statistics:
-                if name.startswith("theory_"):
-                    np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
-        data = first.results[1.0].data
-        saved = data.theory_correlation.copy()
-        data.mean_s[:] = 0
-        data.transmission_coefficients[:] = 1
-        first._finalize_result(data)
-        np.testing.assert_array_equal(data.theory_correlation, saved)
+        with TemporaryDirectory() as root:
+            first = measured(root, seed=13, count=4)
+            second = measured(root, seed=91, count=8)
+            for branch in ("GOE", "GUE"):
+                a, b = (
+                    comparison(run, branch, gaps=np.linspace(0, 1, 5))
+                    for run in (first, second)
+                )
+                for field in a.values:
+                    np.testing.assert_array_equal(a.values[field], b.values[field])
+                before = a.values["normal"].copy()
+                api.estimate(
+                    first,
+                    statistic=dict(kind="correlations", groups=3),
+                    uncertainty="delete_group",
+                )
+                np.testing.assert_array_equal(a.values["normal"], before)
 
     def test_enhancement_is_geometric_variance_ratio_and_independent_of_samples(self):
-        first, second = build(realizs=4, seed=15), build(realizs=7, seed=62)
-        first.execute()
-        second.execute()
-        for a, b in zip(first, second, strict=True):
-            np.testing.assert_array_equal(a.theory_enhancement, b.theory_enhancement)
-            np.testing.assert_allclose(
-                a.theory_enhancement,
-                np.sqrt(np.prod(a.theory_elastic_variance, axis=-1))
-                / a.theory_inelastic_variance,
-            )
-            np.testing.assert_array_equal(
-                a.theory_total_transmission,
-                a.theory_transmission_coefficients.sum(axis=-1),
-            )
-        data = first.data
-        for theory, cls in enumerate((VWZ, GUECorrelation)):
-            model = cls(
-                transmissions=data.theory_transmission_coefficients[0],
-                mean_s=data.theory_mean_s[0],
-                inner_order=8,
-            )
-            try:
-                reference = model.correlations(
-                    [0],
-                    [(1, 1, 1, 1), (0, 0, 0, 0), (1, 0, 1, 0)],
-                    atol=1e-9,
-                    rtol=1e-8,
-                )
-                variances = np.real(reference.value[:, 0])
+        with TemporaryDirectory() as root:
+            strengths = (0.2, 1.0, 3.0)
+            first = measured(root, seed=15, count=4, strengths=strengths)
+            second = measured(root, seed=62, count=7, strengths=strengths)
+            for branch, cls in (("GOE", VWZ), ("GUE", GUECorrelation)):
+                predictions = [
+                    comparison(run, branch, kind="enhancement") for run in (first, second)
+                ]
+                a, b = [p.values for p in predictions]
+                np.testing.assert_array_equal(a["F"], b["F"])
+                route = np.asarray(predictions[0].details["variance_indices"])
+                variances = a["variance"][:, route]
                 np.testing.assert_allclose(
-                    data.theory_elastic_variance[theory, 0, 2], variances[:2]
+                    a["F"],
+                    np.sqrt(np.prod(variances[..., :2], axis=-1)) / variances[..., 2],
                 )
-                np.testing.assert_array_equal(
-                    data.theory_elastic_outer_error[theory, 0, 2],
-                    reference.outer_error[:2, 0],
+                np.testing.assert_array_equal(a["total"], a["T"].sum(axis=-1))
+                model = cls(transmissions=a["T"][0], mean_s=a["mean_s"][0], inner_order=8)
+                try:
+                    reference = model.correlations(
+                        [0],
+                        [(1, 1, 1, 1), (0, 0, 0, 0), (1, 0, 1, 0)],
+                        atol=1e-9,
+                        rtol=1e-8,
+                    )
+                    direct = reference.value[:, 0].real
+                    np.testing.assert_allclose(variances[0, 2], direct)
+                    np.testing.assert_array_equal(
+                        a["outer_error"][0, route[2]], reference.outer_error[:, 0]
+                    )
+                    self.assertAlmostEqual(
+                        a["F"][0, 2], np.sqrt(direct[0] * direct[1]) / direct[2]
+                    )
+                    self.assertNotAlmostEqual(a["F"][0, 2], direct[0] / direct[2])
+                    self.assertAlmostEqual(a["F"][0, 0], a["F"][0, 2])
+                finally:
+                    model.clear_cache()
+            compound = attrs.evolve(compound_for(), couplings=[0, 1, 1, 1])
+            run = measured(root, contacts=compound)
+            for branch in ("GOE", "GUE"):
+                result = comparison(
+                    run,
+                    branch,
+                    kind="enhancement",
+                    directions=[(0, 1), (1, 0)],
+                    inner_order=16,
                 )
-                self.assertAlmostEqual(
-                    data.theory_enhancement[theory, 0, 2],
-                    float(np.sqrt(variances[0] * variances[1]) / variances[2]),
-                )
-                self.assertNotAlmostEqual(
-                    data.theory_enhancement[theory, 0, 2],
-                    float(variances[0] / variances[2]),
-                )
-                self.assertAlmostEqual(
-                    data.theory_enhancement[theory, 0, 0],
-                    data.theory_enhancement[theory, 0, 2],
-                )
-            finally:
-                model.clear_cache()
-        compound = attrs.evolve(first.compound, couplings=[0, 1, 1, 1])
-        with no_sampling():
-            reference = correlation_enhancement_reference(
-                compound=compound,
-                coupling_multipliers=[1],
-                channel_pairs=[(0, 1), (1, 0)],
-                inner_order=16,
-            )
-        self.assertTrue(np.all(np.isnan(reference.enhancement)))
+                self.assertTrue(np.all(np.isnan(result.values["F"])))
 
     def test_enhancement_deduplicates_components_and_keeps_both_elastic_diagnostics(self):
-        compound = build().compound
-        inputs = predict_scattering_inputs(compound=compound)
         components = (
             (0, 0, 0, 0),
             (1, 1, 1, 1),
@@ -204,50 +224,47 @@ class DeterministicTheoryTests(unittest.TestCase):
             value=np.array([[4], [9], [2], [3], [16], [6]], complex),
             outer_error=np.arange(1, 7, dtype=float)[:, None] * 1e-8,
             inner_order=8,
+            accuracy_status=np.full((6, 1), AccuracyStatus.CONVERGED),
             messages=tuple(((f"component {i}", "diagnostic"),) for i in range(6)),
         )
-        with (
-            no_sampling(),
-            patch(ENHANCEMENT_THEORY + ".predict_scattering_inputs", return_value=inputs),
-            patch(
-                ENHANCEMENT_THEORY + ".evaluate_scattering_correlations",
-                return_value=(grid, grid),
-            ) as evaluate,
-        ):
-            reference = correlation_enhancement_reference(
-                compound=compound,
-                coupling_multipliers=[1],
-                channel_pairs=[(0, 1), (1, 0), (2, 1)],
-                inner_order=8,
-            )
-        self.assertEqual(evaluate.call_args.kwargs["correlation_indices"], components)
-        self.assertEqual(evaluate.call_args.kwargs["epsilon_over_d"], (0.0,))
-        self.assertEqual(evaluate.call_count, 1)
-        for beta in range(2):
-            np.testing.assert_allclose(reference.enhancement[beta, 0], [3, 2, 2])
-            np.testing.assert_array_equal(
-                reference.elastic_variance[beta, 0], [[4, 9], [9, 4], [16, 9]]
-            )
-            np.testing.assert_array_equal(
-                reference.elastic_outer_error[beta, 0],
-                grid.outer_error[[[0, 1], [1, 0], [4, 1]], 0],
-            )
-            self.assertEqual(
-                reference.elastic_messages[beta][0],
-                (
-                    ("component 0\ndiagnostic", "component 1\ndiagnostic"),
-                    ("component 1\ndiagnostic", "component 0\ndiagnostic"),
-                    ("component 4\ndiagnostic", "component 1\ndiagnostic"),
-                ),
-            )
-            self.assertEqual(
-                reference.inelastic_messages[beta][0],
-                tuple(f"component {i}\ndiagnostic" for i in (2, 3, 5)),
-            )
+        with TemporaryDirectory() as root:
+            run = measured(root)
+            for branch, cls in (("GOE", VWZ), ("GUE", GUECorrelation)):
+                with patch.object(cls, "correlations", return_value=grid) as evaluate:
+                    result = comparison(
+                        run,
+                        branch,
+                        kind="enhancement",
+                        directions=[(0, 1), (1, 0), (2, 1)],
+                    )
+                self.assertEqual(
+                    evaluate.call_args.kwargs["correlation_indices"], components
+                )
+                self.assertEqual(evaluate.call_args.kwargs["epsilon_over_d"], (0.0,))
+                self.assertEqual(evaluate.call_count, 1)
+                rows = np.asarray(result.details["variance_indices"])
+                values = result.values
+                np.testing.assert_allclose(values["F"][0], [3, 2, 2])
+                np.testing.assert_array_equal(
+                    values["variance"][0, rows[:, :2]], [[4, 9], [9, 4], [16, 9]]
+                )
+                np.testing.assert_array_equal(
+                    values["outer_error"][0, rows[:, :2]],
+                    grid.outer_error[[[0, 1], [1, 0], [4, 1]], 0],
+                )
+                notes = np.array(["\n".join(m) for m in result.details["messages"][0]])
+                np.testing.assert_array_equal(
+                    notes[rows],
+                    [
+                        [f"component {i}\ndiagnostic" for i in row]
+                        for row in ((0, 1, 2), (1, 0, 3), (4, 1, 5))
+                    ],
+                )
 
     def test_enhancement_handles_zero_invalid_and_extreme_variances(self):
-        compound = build().compound
-        inputs = predict_scattering_inputs(compound=compound)
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        run = measured(root.name)
         for variances, expected in (
             ((4, 9, 2), 3),
             ((0, 9, 2), 0),
@@ -273,57 +290,47 @@ class DeterministicTheoryTests(unittest.TestCase):
                 outer_error=np.zeros((3, 1)),
                 inner_order=8,
                 messages=(((),),) * 3,
+                accuracy_status=np.full((3, 1), AccuracyStatus.CONVERGED),
             )
             with (
                 self.subTest(variances=variances),
                 np.errstate(all="raise"),
-                patch(
-                    ENHANCEMENT_THEORY + ".predict_scattering_inputs", return_value=inputs
-                ),
-                patch(
-                    ENHANCEMENT_THEORY + ".evaluate_scattering_correlations",
-                    return_value=(grid, grid),
-                ),
+                patch.object(VWZ, "correlations", return_value=grid),
             ):
-                reference = correlation_enhancement_reference(
-                    compound=compound,
-                    coupling_multipliers=[1],
-                    channel_pairs=[(0, 1)],
-                    inner_order=8,
-                )
-                np.testing.assert_allclose(reference.enhancement, expected)
+                result = comparison(run, kind="enhancement", directions=[(0, 1)])
+                np.testing.assert_allclose(result.values["F"], expected)
 
     def test_ideal_and_many_weak_channel_limits_and_quadrature_convergence(self):
-        compound = CompoundEnsemble(
-            num_free_complex_fermions=1, ensemble=GOE(num_majoranas=8, seed=4)
-        )
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        run = measured(root.name)
         for transmission, channels in ((1.0, 4), (0.002, 24)):
-            prediction = TransmissionPrediction(
-                mean_scattering_amplitudes=np.full(
-                    (channels, 1), np.sqrt(1 - transmission), complex
-                ),
-                transmission_coefficients=np.full((channels, 1), transmission),
-                diagnostics=np.zeros((1, 8)),
-                backend="diagonal",
-            )
-            inputs = ScatteringTheoryInputs(prediction=prediction, energy=0.0)
             references = []
             with patch(
-                "rmtpy.simulations.elastic_enhancement_factor.elastic_enhancement_factor_theory.predict_scattering_inputs",
-                return_value=inputs,
+                "rmtpy.theory.placement.solve",
+                return_value=(
+                    np.full(channels, np.sqrt(1 - transmission), complex),
+                    np.full(channels, transmission),
+                    np.zeros(8),
+                    {},
+                ),
             ):
                 for order in (64, 128):
                     references.append(
-                        correlation_enhancement_reference(
-                            compound=compound,
-                            coupling_multipliers=[1],
-                            channel_pairs=[(0, 1)],
-                            inner_order=order,
+                        np.array(
+                            [
+                                comparison(
+                                    run,
+                                    branch,
+                                    kind="enhancement",
+                                    directions=[(0, 1)],
+                                    inner_order=order,
+                                ).values["F"][0, 0]
+                                for branch in ("GOE", "GUE")
+                            ]
                         )
                     )
-            np.testing.assert_allclose(
-                references[0].enhancement, references[1].enhancement, atol=2e-6, rtol=2e-6
-            )
+            np.testing.assert_allclose(references[0], references[1], atol=2e-6, rtol=2e-6)
             expected = (
                 np.array([2.0, 1.0])
                 if transmission == 1
@@ -337,27 +344,24 @@ class DeterministicTheoryTests(unittest.TestCase):
                 )
             )
             np.testing.assert_allclose(
-                references[1].enhancement[:, 0, 0],
+                references[1],
                 expected,
                 atol=1e-10 if transmission == 1 else 0.005,
             )
 
     def test_dense_grid_boundary_singleton_and_validation(self):
-        default = attrs.evolve(build(), theory_coupling_multipliers=None)
-        grid = default.theory_coupling_multipliers
-        assert grid is not None
+        sampled = np.array([0.2, 1.0, 3.0])
+        grid = dense_multipliers(sampled, baseline_alpha=0)
         self.assertGreaterEqual(len(grid), 121)
-        self.assertTrue(np.all(np.isin(default.coupling_multipliers, grid)))
-        self.assertEqual(np.count_nonzero(default.data.theory_coupling_alphas == 0), 1)
-        np.testing.assert_array_equal(
-            theory_coupling_grid(None, sampled=np.array([2.0]), baseline_alpha=0), [2.0]
-        )
+        self.assertTrue(np.all(np.isin(sampled, grid)))
+        self.assertEqual(np.count_nonzero(2 * np.log10(grid) == 0), 1)
+        np.testing.assert_array_equal(dense_multipliers([2.0], baseline_alpha=0), [2.0])
         for values in ([1, 2], [0.2, 3, 1], [0.2, np.nan, 3], [-1, 3], [0.2, 0.2, 3], []):
             with self.assertRaises((ValueError, TypeError)):
-                theory_coupling_grid(
-                    values, sampled=np.array([0.2, 1, 3]), baseline_alpha=0
-                )
-        with self.assertRaises(ValueError):
-            attrs.evolve(build(), theory_inner_order=7)
-        with self.assertRaises(TypeError):
-            attrs.evolve(build(), theory_inner_order=True)
+                dense_multipliers(sampled, baseline_alpha=0, grid=values)
+        with TemporaryDirectory() as root:
+            run = measured(root)
+            with self.assertRaises(ValueError):
+                comparison(run, inner_order=7)
+            with self.assertRaises(TypeError):
+                comparison(run, inner_order=True)

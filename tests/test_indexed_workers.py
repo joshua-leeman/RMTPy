@@ -8,49 +8,32 @@ from unittest.mock import patch
 
 import numpy as np
 
-from rmtpy import api, draws, solves
+from rmtpy import api, sampling, solves
 from rmtpy.draws import Sequence
 from rmtpy.families import resonances
 from rmtpy.sampling import partition
-from rmtpy.simulations import Simulation
-from rmtpy.simulations.elastic_enhancement_factor import ElasticEnhancementFactorData
-from rmtpy.simulations.enums import ExecutionState
 from slurm import runtime
 from slurm.configuration import ScientificSpec
 
 from .test_indexed_generation import reference_goe
 from .test_indexed_scheduler import generated_job
 
-POINTS = (
-    "mean_s",
-    "transmission_coefficients",
-    "transmission_coefficients_plugin",
-    "total_transmission",
-    "total_transmission_plugin",
-    "enhancement_factor",
-    "enhancement_factor_plugin",
-    "group_amplitude_mean",
-    "group_diagonal_mean",
-)
-ERRORS = ("enhancement_standard_error", "total_transmission_standard_error")
+ERRORS = ("se", "sum_T_se")
 STRENGTHS = (0.25, 0.7)
 CONTROL_INDICES = range(1, 13)
 
 
 def fixture(root, tasks=1, indices=CONTROL_INDICES, stream=0, strengths=STRENGTHS):
     return ScientificSpec.create(
-        simulation="elastic-enhancement-factor",
+        simulation="enhancement",
         ensemble=dict(name="GOE", N=8, max_degree=0, seed=231, stream=stream),
-        compound=dict(Nf=1, v=0.7),
         simulation_arguments=dict(
-            coupling_multipliers=list(strengths),
-            channel_pairs=[[0, 1]],
-            jackknife_blocks=4,
-            ericson_t=[0.0, 1.0, 2.0, 4.0],
-            theory_coupling_multipliers=sorted(strengths),
-            theory_inner_order=8,
-            theory_inner_mode="fixed",
-            compute_theory=False,
+            fields=["amplitudes"],
+            coordinate="raw",
+            contacts=np.eye(8, 4) * np.sqrt(8.0),
+            multipliers=list(strengths),
+            directions=[[0, 1]],
+            slots=list(np.ndindex(4, 4)),
         ),
         indices=indices,
         tasks=tasks,
@@ -59,33 +42,38 @@ def fixture(root, tasks=1, indices=CONTROL_INDICES, stream=0, strengths=STRENGTH
     )
 
 
-def capture(simulation):
-    matrices, scattering = [], []
-    observe = Simulation._observe_draw
-    accumulate = ElasticEnhancementFactorData.accumulate_realization
+def capture(spec):
+    matrices = []
+    original = sampling.draw
 
-    def before_solve(run, draw):
+    def observe(*args, **kwargs):
+        draw = original(*args, **kwargs)
         matrices.append(draw.matrix.copy())
-        observe(run, draw)
+        return draw
 
-    def record(data, amplitudes):
-        values = [s.copy() for s in amplitudes]
-        scattering.append(values)
-        accumulate(data, values)
+    with patch.object(sampling, "draw", side_effect=observe):
+        run = api.save(
+            api.sample(spec.manifest.plan(), indices=spec.indices, workers=1),
+            store=spec.directory,
+        )
+    return (
+        run,
+        np.array(matrices),
+        run.amplitudes[:, :, 0, 0].reshape(len(matrices), -1, 4, 4),
+    )
 
-    with (
-        patch.object(Simulation, "_observe_draw", before_solve),
-        patch.object(ElasticEnhancementFactorData, "accumulate_realization", record),
-    ):
-        simulation.execute()
-    return np.asarray(matrices), np.asarray(scattering)
+
+def estimates(run):
+    return api.estimate(
+        run,
+        statistic=dict(kind="enhancement", groups=4, contrast=(1, 0)),
+        uncertainty="delete_group",
+    ).values
 
 
-def members(simulation):
+def members(run):
     return [
-        (s["seed"], s["stream"], draw)
-        for s in simulation.manifest.rng["sequences"]
-        for draw in s["draws"]
+        (key, row.fingerprint) for key, row in zip(run.membership, run.rows, strict=True)
     ]
 
 
@@ -129,12 +117,12 @@ def explicit_statistics(amplitudes):
     _, total_error, _ = jackknife(T.sum(axis=1), [t.sum(axis=1) for _, t in leave])
     return (
         {
-            "enhancement_factor": F[:, None],
-            "enhancement_factor_plugin": plugin[:, None],
-            "enhancement_standard_error": error[:, None],
-            "transmission_coefficients": T,
-            "total_transmission_standard_error": total_error,
-            "group_counts": sizes,
+            "F": F[:, None],
+            "plugin": plugin[:, None],
+            "se": error[:, None],
+            "T": T,
+            "sum_T_se": total_error,
+            "sizes": np.broadcast_to(sizes[:, None, None], (4, amplitudes.shape[1], 1)),
         },
         min(variances),
         pseudo,
@@ -152,13 +140,14 @@ def discrepancy(actual, expected, *, errors=False, dense=False):
 
 
 def compare_results(actual, control):
-    np.testing.assert_array_equal(actual.group_counts, control.group_counts)
+    a, b = estimates(actual), estimates(control)
+    np.testing.assert_array_equal(a["sizes"], b["sizes"])
     return [
-        max(
-            discrepancy(getattr(actual, key), getattr(control, key), errors=key in ERRORS)
-            for key in keys
+        max(discrepancy(a[k], b[k], errors=k in ERRORS) for k in keys)
+        for keys in (
+            ("F", "mean", "T", "plugin", "sum_T", "T_plugin", "pseudovalues"),
+            ERRORS,
         )
-        for keys in (POINTS, ERRORS)
     ]
 
 
@@ -169,14 +158,12 @@ class IndexedWorkerTests(unittest.TestCase):
         self.root = Path(temporary.name)
 
     def serial(self, **kwargs):
-        simulation = fixture(self.root, **kwargs).create_simulation()
-        H, amplitudes = capture(simulation)
-        return simulation, H, amplitudes
+        return capture(fixture(self.root, **kwargs))
 
     def test_complex_amplitudes_and_independent_reduction(self):
         run, H, amplitudes = self.serial()
-        contacts = run.compound
-        W = np.eye(8)[:, contacts._basis_contact_indices] * contacts.couplings
+        W = run.plan.contacts.matrix
+        data = estimates(run)
         np.testing.assert_array_equal(W, np.eye(8, 4) * np.sqrt(8))
         direct = np.empty_like(amplitudes)
         condition = residual = 0.0
@@ -193,9 +180,7 @@ class IndexedWorkerTests(unittest.TestCase):
         expected, smallest, pseudo = explicit_statistics(direct)
         self.assertGreater(smallest, 1e-6)
         diffs = {
-            key: discrepancy(
-                getattr(run.data, key), value, errors=key in ERRORS, dense=True
-            )
+            key: discrepancy(data[key], value, errors=key in ERRORS, dense=True)
             for key, value in expected.items()
         }
         _, _, measured = explicit_statistics(amplitudes)
@@ -204,9 +189,8 @@ class IndexedWorkerTests(unittest.TestCase):
         discrepancy(
             np.diff(measured, axis=1).std(ddof=1) / 2, paired_se, errors=True, dense=True
         )
-        discrepancy(
-            np.diff(run.data.enhancement_factor[:, 0]), contrast.mean(axis=0), dense=True
-        )
+        discrepancy(np.diff(data["F"][:, 0]), contrast.mean(axis=0), dense=True)
+        discrepancy(data["difference_se"], np.array([paired_se]), errors=True, dense=True)
         logging.info(
             "physics %s",
             json.dumps(
@@ -221,8 +205,8 @@ class IndexedWorkerTests(unittest.TestCase):
                     paired_difference=float(contrast.mean()),
                     paired_se=float(paired_se),
                     errors=diffs,
-                    F=run.data.enhancement_factor.tolist(),
-                    SE=run.data.enhancement_standard_error.tolist(),
+                    F=data["F"].tolist(),
+                    SE=data["se"].tolist(),
                 )
             ),
         )
@@ -260,21 +244,16 @@ class IndexedWorkerTests(unittest.TestCase):
                         if route == "local"
                         else generated_job(spec)
                     )
-                    result = Simulation.load(path)
+                    result = api.load(path.name, store=spec.directory)
                     self.assertEqual(members(result), members(serial))
-                    self.assertEqual(result.manifest.rng, serial.manifest.rng)
-                    self.assertEqual(
-                        result.manifest.configuration, spec.manifest.configuration
-                    )
-                    allocation = result.manifest.execution["distributed"]
-                    self.assertEqual(allocation["scheduler"], route)
-                    ranks = allocation["receipts"]
+                    self.assertEqual(result.plan, spec.manifest.plan())
+                    ranks = result.receipts
                     self.assertEqual(len(ranks), tasks)
                     self.assertEqual(
-                        [i for rank in ranks for i in rank["observed"]],
+                        [i for rank in ranks for i in rank.indices],
                         list(range(1, 13)),
                     )
-                    point, error = compare_results(result.data, serial.data)
+                    point, error = compare_results(result, serial)
                     logging.info(
                         "layout %s",
                         json.dumps(
@@ -282,7 +261,7 @@ class IndexedWorkerTests(unittest.TestCase):
                                 tasks=tasks,
                                 route=route,
                                 inputs=len(H),
-                                ranks=[rank["assigned"] for rank in ranks],
+                                ranks=[rank.indices for rank in ranks],
                                 point=point,
                                 se=error,
                             )
@@ -297,9 +276,7 @@ class IndexedWorkerTests(unittest.TestCase):
         single, _, one = self.serial(strengths=(0.7,))
         self.assertEqual(members(serial), members(reverse))
         self.assertEqual(members(serial), members(single))
-        self.assertNotEqual(
-            serial.manifest.rng["measurement"], reverse.manifest.rng["measurement"]
-        )
+        self.assertNotEqual(serial.plan.measurement_id, reverse.plan.measurement_id)
         np.testing.assert_array_equal(H, other)
         discrepancy(amplitudes, swapped[:, ::-1])
         discrepancy(one, amplitudes[:, 1:])
@@ -308,56 +285,59 @@ class IndexedWorkerTests(unittest.TestCase):
         def collect(item):
             observed.append((item.index, item.matrix.copy()))
 
-        list(serial.compound.ensemble.eigvals_stream(range(12, 0, -1), observe=collect))
+        from rmtpy.ensembles import GOE
+
+        list(
+            GOE(
+                num_majoranas=8, seed=231, max_spectral_polynomial_degree=0
+            ).eigvals_stream(range(12, 0, -1), observe=collect)
+        )
         for index, matrix in observed:
             self.assertEqual(H[index - 1].tobytes(), matrix.tobytes())
 
     def pool(self, name, *items):
-        directory = self.root / name
-        for i, item in enumerate(reversed(items)):
-            item.save(directory / f"job_{i}_outputs")
-        merged = Simulation.aggregate(directory)
-        return Simulation.load(merged.save(directory / "pooled"))
+        return api.save(api.pool(reversed(items)), store=self.root / name)
 
     def test_continue_repartition_and_nested_pool(self):
         serial, _, _ = self.serial()
         prefix, _, amplitudes = self.serial(indices=range(1, 6))
-        prefix = Simulation.load(prefix.save(self.root / "prefix"))
         A, B = Sequence(231), Sequence(231, stream=1)
-        tail = prefix.continue_sequence(sequence=A, count=7)
-        spec = fixture(self.root / "tail", tasks=3, indices=tail.indices)
+        tail = api.continue_sequence(prefix, sequence=A, count=7)
+        spec = fixture(self.root / "tail", tasks=3, indices=tail.allocations[0].indices)
         self.assertEqual(
             [spec.assigned_indices(r) for r in range(3)], [(6, 7, 8), (9, 10), (11, 12)]
         )
-        completed = Simulation.load(
-            runtime.run_local(spec, workspace=self.root / "workspace")
+        completed = api.load(
+            runtime.run_local(spec, workspace=self.root / "workspace").name,
+            store=spec.directory,
         )
+        np.testing.assert_array_equal(completed.amplitudes, tail.amplitudes)
         combined = self.pool("extension", prefix, completed)
         self.assertEqual(members(combined), members(serial))
-        compare_results(combined.data, serial.data)
+        compare_results(combined, serial)
         second, _, b = self.serial(indices=range(1, 8), stream=1)
         mixed = self.pool("mixed", prefix, second)
         self.assertEqual(members(mixed), members(prefix) + members(second))
         expected, _, _ = explicit_statistics(np.concatenate((amplitudes, b)))
         for key, value in expected.items():
-            discrepancy(getattr(mixed.data, key), value, errors=key in ERRORS)
+            discrepancy(estimates(mixed)[key], value, errors=key in ERRORS)
         for seq, start in ((A, 6), (B, 8)):
-            extension = mixed.continue_sequence(sequence=seq, count=2)
-            self.assertEqual(extension.indices, (start, start + 1))
-            _, more = capture(extension)
+            extension = api.continue_sequence(mixed, sequence=seq, count=2)
+            self.assertEqual(extension.allocations[0].indices, (start, start + 1))
+            more = extension.amplitudes[:, :, 0, 0].reshape(2, 2, 4, 4)
             nested = self.pool(f"nested-{start}", mixed, extension)
             ordered = (amplitudes, more, b) if seq == A else (amplitudes, b, more)
             expected, _, _ = explicit_statistics(np.concatenate(ordered))
             for key, value in expected.items():
-                discrepancy(getattr(nested.data, key), value, errors=key in ERRORS)
+                discrepancy(estimates(nested)[key], value, errors=key in ERRORS)
         for name, parent in (("nested-overlap", mixed), ("same", prefix)):
-            with self.assertRaisesRegex(ValueError, "Overlapping"):
+            with self.assertRaises(ValueError):
                 self.pool(name, parent, prefix)
         sparse, _, _ = self.serial(indices=[1, 7, 12])
         with self.assertRaisesRegex(ValueError, "prefix"):
-            sparse.continue_sequence(sequence=A, count=3)
+            api.continue_sequence(sparse, sequence=A, count=3)
         with self.assertRaises(ValueError):
-            prefix.continue_sequence(sequence=B, count=3)
+            api.continue_sequence(prefix, sequence=B, count=3)
 
     def test_unequal_groups_sparse_allocation_and_failure(self):
         for n, p, expected in [
@@ -378,27 +358,20 @@ class IndexedWorkerTests(unittest.TestCase):
         joined = self.pool("unequal", prefix, tail)
         expected, _, _ = explicit_statistics(np.concatenate((a, b)))
         for key, value in expected.items():
-            discrepancy(getattr(joined.data, key), value, errors=key in ERRORS)
-        run = fixture(self.root, indices=[2**32 - 1, 2**32 + 1]).create_simulation()
-        with (
-            patch.object(draws, "draw", wraps=draws.draw) as sampled,
-            patch.object(solves, "dsyev", return_value=(np.arange(8.0), np.eye(8), 17)),
-            self.assertRaises(solves.SolveError),
-        ):
-            run.execute()
-        self.assertEqual(sampled.call_count, 1)
-        self.assertEqual(run.data.realizs, 0)
-        self.assertEqual(run.execution_state, ExecutionState.FAILED)
-        self.assertEqual(len(members(run)), 1)
-        (failure,) = run.manifest.rng["failures"]
-        self.assertEqual((failure["index"], failure["status"]), (2**32 - 1, 17))
-        self.assertTrue(failure["reason"])
-        with self.assertRaises(RuntimeError):
-            run.save(self.root)
+            discrepancy(estimates(joined)[key], value, errors=key in ERRORS)
+        with patch.object(solves, "dsyev", return_value=(np.arange(8.0), np.eye(8), 17)):
+            failed, _, _ = self.serial(indices=[2**32 - 1, 2**32 + 1])
+        self.assertEqual([r.status for r in failed.rows], [17, 17])
+        self.assertTrue(np.isnan(failed.amplitudes).all())
+        self.assertFalse(failed.valid.any())
 
     def test_reject_failed_pole_solve_and_changed_groups(self):
-        run = fixture(self.root).create_simulation()
-        compound = run.compound
+        from rmtpy.compounds import CompoundEnsemble
+        from rmtpy.ensembles import GOE
+
+        compound = CompoundEnsemble(
+            ensemble=GOE(num_majoranas=8, seed=231), num_free_complex_fermions=1
+        )
         plan = api.plan(
             compound.ensemble,
             "resonances",
@@ -420,52 +393,47 @@ class IndexedWorkerTests(unittest.TestCase):
             self.assertFalse(row.valid)
             self.assertTrue(np.isnan(row.poles).all())
             self.assertEqual(resonances.opening(row, 0).reason, "solver_status")
-        run.execute()
-        run.data.group_counts[:2] = [2, 4]
-        with self.assertRaisesRegex(ValueError, "group counts"):
-            run.save(self.root)
-        other = fixture(self.root).create_simulation()
-        with (
-            patch.dict("os.environ", OMP_NUM_THREADS="3"),
-            self.assertRaisesRegex(ValueError, "environment"),
-        ):
-            other.execute()
-        self.assertEqual(members(other), [])
+        run, _, _ = self.serial()
+        statistic = api.estimate(
+            run, statistic=dict(kind="enhancement", groups=4), uncertainty="delete_group"
+        )
+        statistic.values["sizes"] = np.array([2, 4])
+        with self.assertRaises(ValueError):
+            api.attach(run, statistic)
 
     def test_preserve_environments_reject_substitution_and_copies(self):
+        from dataclasses import replace
+
         first, _, _ = self.serial(indices=(1, 2, 3))
-        folder = self.root / "copies"
-        source = first.save(folder / "job_0_outputs")
-        shutil.copytree(source, folder / "job_99_outputs")
-        with self.assertRaisesRegex(ValueError, "Overlapping"):
-            Simulation.aggregate(folder)
+        with self.assertRaises(ValueError):
+            self.pool("overlap", first, first)
         with patch.dict("os.environ", OMP_NUM_THREADS="2"):
             second, _, _ = self.serial(indices=(4, 5, 6))
             independent, _, _ = self.serial(indices=(1, 2, 3), stream=4)
             with self.assertRaisesRegex(ValueError, "environment"):
-                first.continue_sequence(sequence=Sequence(231), count=3)
-        with self.assertRaisesRegex(ValueError, "environments"):
+                api.continue_sequence(first, sequence=Sequence(231), count=3)
+        with self.assertRaisesRegex(ValueError, "environment"):
             self.pool("conflict", first, second)
         combined = self.pool("separate", independent, first)
-        self.assertNotEqual(
-            *[s["environment"] for s in combined.manifest.rng["sequences"]]
-        )
+        self.assertNotEqual(*[r.environment for r in combined.receipts])
         with self.assertRaisesRegex(ValueError, "environment"):
-            combined.continue_sequence(sequence=Sequence(231, stream=4), count=1)
-        with (
-            patch.dict(
-                first.manifest.configuration["parameters"], channel_pairs=[[1, 2]]
-            ),
-            self.assertRaisesRegex(ValueError, "original measurement"),
+            api.continue_sequence(combined, sequence=Sequence(231, stream=4), count=1)
+        allocation = first.allocations[0]
+        forged = replace(allocation, plan=replace(first.plan, directions=((1, 0),)))
+        receipt = first.receipts[0]
+        altered = replace(
+            receipt,
+            observations=(replace(first.rows[0], fingerprint="0" * 64), *first.rows[1:]),
+        )
+        for invalid in (
+            replace(first, allocations=(forged,)),
+            replace(first, receipts=(altered,)),
         ):
-            first.continue_sequence(sequence=Sequence(231), count=1)
-        draw = first.manifest.rng["sequences"][0]["draws"][0]
-        with (
-            patch.dict(draw, fingerprint="0" * 64),
-            self.assertRaisesRegex(ValueError, "sample identity"),
-        ):
-            first.continue_sequence(sequence=Sequence(231), count=1)
-        other = second.save(self.root / "other")
-        shutil.copyfile(other / second.data.to_path, source / first.data.to_path)
-        with self.assertRaisesRegex(ValueError, "payload"):
-            Simulation.load(source)
+            with self.assertRaises(ValueError):
+                api.continue_sequence(invalid, sequence=Sequence(231), count=1)
+        source = self.root / "objects"
+        shutil.copyfile(
+            source / second.id / "amplitudes.npy", source / first.id / "amplitudes.npy"
+        )
+        with self.assertRaises(ValueError):
+            api.load(first.id, store=self.root)

@@ -137,22 +137,27 @@ def estimates(numerators, n, denominator):
         )
 
 
-def _ordered_products(a, b, c, d):
+def ordered_products(a, b, c, d):
     return a * c + b * d, b * c - a * d
+
+
+def centered(n, real, imag, a, b, c, d):
+    p, q = ordered_products(a, b, c, d)
+    return n * real - p, n * imag - q
 
 
 def connected(x, y):
     n = len(x.real)
     draws = tuple(zip(x.real, x.imag, y.real, y.imag, strict=True))
-    products = [_ordered_products(*row) for row in draws]
+    products = [ordered_products(*row) for row in draws]
     real, imag = sum(p for p, _ in products), sum(q for _, q in products)
     a, b, c, d = sum(x.real), sum(x.imag), sum(y.real), sum(y.imag)
-    p, q = _ordered_products(a, b, c, d)
-    real_part, imag_part = [n * real - p], [n * imag - q]
+    p, q = centered(n, real, imag, a, b, c, d)
+    real_part, imag_part = [p], [q]
     for (u, v, w, z), (r, s) in zip(draws, products, strict=True):
-        p, q = _ordered_products(a - u, b - v, c - w, d - z)
-        real_part.append((n - 1) * (real - r) - p)
-        imag_part.append((n - 1) * (imag - s) - q)
+        p, q = centered(n - 1, real - r, imag - s, a - u, b - v, c - w, d - z)
+        real_part.append(p)
+        imag_part.append(q)
     denominator = x.denominator * y.denominator
     return tuple(
         zip(
@@ -172,63 +177,3 @@ def covariance(x, y, *, valid=None):
         np.array([complex(re.value, im.value) for re, im in statistics]),
         np.array([(re.error(), im.error()) for re, im in statistics]),
     )
-
-
-def correlation_standard_errors(
-    feature_mean: np.ndarray,
-    cross_products: np.ndarray,
-    realizs: int,
-    /,
-) -> tuple[np.ndarray, np.ndarray]:
-    from ..simulations.statistics import project_realization_cross_products
-
-    if realizs < 3:
-        return np.full(len(feature_mean), np.nan), np.full(len(feature_mean), np.nan)
-    first_real, first_imaginary = feature_mean[:, 0], feature_mean[:, 1]
-    second_real, second_imaginary = feature_mean[:, 2], feature_mean[:, 3]
-    unit_projection = np.ones_like(first_real)
-    zero_projection = np.zeros_like(first_real)
-    real_projection = np.column_stack(
-        (
-            -second_real,
-            -second_imaginary,
-            -first_real,
-            -first_imaginary,
-            unit_projection,
-            zero_projection,
-        )
-    )
-    imaginary_projection = np.column_stack(
-        (
-            second_imaginary,
-            -second_real,
-            -first_imaginary,
-            first_real,
-            zero_projection,
-            unit_projection,
-        )
-    )
-    normalization = realizs / ((realizs - 1) * (realizs - 2) ** 2)
-    real_variance = project_realization_cross_products(cross_products, real_projection)
-    imaginary_variance = project_realization_cross_products(
-        cross_products, imaginary_projection
-    )
-    return (
-        np.sqrt(normalization * real_variance),
-        np.sqrt(normalization * imaginary_variance),
-    )
-
-
-def correlation_features(first: np.ndarray, second: np.ndarray) -> np.ndarray:
-    product = first * second.conj()
-    return np.column_stack(
-        (first.real, first.imag, second.real, second.imag, product.real, product.imag)
-    )
-
-
-def connected_covariance(products: np.ndarray, realizs: int) -> np.ndarray:
-    if realizs < 2:
-        return np.zeros(products.shape[:-1], dtype=np.complex128)
-    return (
-        products[..., 2] + products[..., 8] + 1j * (products[..., 7] - products[..., 3])
-    ) / (realizs - 1)

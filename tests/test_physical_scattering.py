@@ -1,6 +1,5 @@
 """Physical-Hamiltonian scattering controls independent of reaction-matrix evaluation."""
 
-import copy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,17 +12,11 @@ from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompou
 from rmtpy.density import DensityModel
 from rmtpy.draws import component_digest
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, ManyBodyEnsemble, Poisson
-from rmtpy.simulations import (
-    ScatteringCorrelationsSimulation,
-)
 from rmtpy.simulations.unfolding import TruncatedPolynomialCDFFactory
 from tests.support import (
-    assert_data_equal,
-    assert_observed_draws,
     no_references,
     no_sampling,
 )
-from tests.test_elastic_enhancement_factor import build as build_enhancement
 from tests.test_transmission_measurement import experiment
 
 
@@ -128,7 +121,7 @@ def build_correlation(
     seed: int = 25,
     absorption: float = 0.35,
     factors: tuple[float, ...] = (0.4, 1.0),
-) -> ScatteringCorrelationsSimulation:
+):
     couplings = np.array([0.7, 1.2, 0.9, 1.5])
     if kind is SYK:
         ensemble = SYK(
@@ -150,18 +143,38 @@ def build_correlation(
             couplings=couplings,
             symmetry_preserving_contacts=False,
         )
-    return ScatteringCorrelationsSimulation(
-        compound=compound,
-        coupling_multipliers=factors,
-        realizs=realizs,
-        correlation_indices=((0, 0, 0, 0), (0, 1, 0, 1), (0, 0, 1, 1)),
-        inelastic_indices=((0, 1), (0, 2)),
-        epsilon_over_gamma_w=np.array([0.0, 0.23, 0.47, 0.8, 1.0]),
-        theory_epsilon_over_gamma_w=np.linspace(0, 1, 7),
-        center_energy=0.1 * ensemble.spectral_radius,
-        absorption=absorption,
-        jackknife_blocks=3,
-        theory_inner_order=8,
+    return compound, api.plan(
+        ensemble,
+        "correlations",
+        sequence=ensemble.sequence,
+        measurements=dict(
+            fields=["amplitudes"],
+            coordinate="raw",
+            contacts=compound,
+            multipliers=factors,
+            pairs=((0, 0, 0, 0), (0, 1, 0, 1), (0, 0, 1, 1), (0, 2, 0, 2)),
+            slots=tuple(np.ndindex(4, 4)),
+            gaps=(0.0, 0.23, 0.47, 0.8, 1.0),
+            center=0.1 * ensemble.spectral_radius,
+            loss=absorption,
+            units="energy" if kind is GSE else "width",
+        ),
+    )
+
+
+def build_enhancement(*, degree):
+    c = physical_compound(degree=degree)
+    return c, api.plan(
+        c.ensemble,
+        "enhancement",
+        sequence=c.ensemble.sequence,
+        measurements=dict(
+            fields=["amplitudes"],
+            coordinate="raw",
+            contacts=c,
+            directions=((0, 1),),
+            multipliers=(0.4, 1.0),
+        ),
     )
 
 
@@ -185,20 +198,6 @@ def dense_scattering(compound, levels, vectors, energies, multiplier):
 
 class PhysicalScatteringTests(unittest.TestCase):
     def test_dense_resolvents_observables_and_shared_sampling(self):
-        sampled = (
-            "mean_s",
-            "transmission_coefficients",
-            "connected_correlation",
-            "real_standard_error",
-            "imag_standard_error",
-            "inelastic_correlation",
-            "anomalous_correlation",
-            "cross_section_correlation",
-            "gaussian_cross_section",
-            "non_gaussian_residual",
-            "cross_section_standard_error",
-            "non_gaussian_standard_error",
-        )
         for kind in (GOE, GUE, GSE, SYK, Poisson):
             with self.subTest(family="transmission", kind=kind.__name__):
                 compound = physical_compound(kind)
@@ -245,109 +244,55 @@ class PhysicalScatteringTests(unittest.TestCase):
                 with self.subTest(
                     family="correlation", kind=kind.__name__, absorption=absorption
                 ):
-                    baseline = build_correlation(
-                        kind=kind, realizs=5, absorption=absorption
-                    )
-                    actual = attrs.evolve(baseline, compute_theory=False)
-                    control = copy.deepcopy(actual)
-                    control._prepare_sampling()
-                    ensemble = actual.compound.ensemble
-                    original = solves.reactions
-                    records = []
-
-                    def evaluate(
-                        levels,
-                        projected,
-                        *,
-                        energies,
-                        workspace,
-                        derivative,
-                        records=records,
-                        original=original,
-                    ):
-                        result = original(
-                            levels,
-                            projected,
-                            energies=energies,
-                            workspace=workspace,
-                            derivative=derivative,
-                        )
-                        records.append(
-                            (
-                                energies.copy(),
-                                levels.copy(),
-                                workspace.resolvent.dtype,
-                            )
-                        )
-                        return result
-
-                    rotate = contacts.project
+                    source, plan = build_correlation(kind=kind, absorption=absorption)
                     with (
                         patch.object(
-                            type(ensemble),
-                            "eigsys_stream",
-                            autospec=True,
-                            side_effect=type(ensemble).eigsys_stream,
-                        ) as stream,
+                            solves, "reactions", wraps=solves.reactions
+                        ) as calls,
                         patch.object(
-                            contacts,
-                            "project",
-                            autospec=True,
-                            side_effect=rotate,
-                        ) as rotations,
-                        patch.object(
-                            solves,
-                            "reactions",
-                            autospec=True,
-                            side_effect=evaluate,
-                        ),
+                            contacts, "project", wraps=contacts.project
+                        ) as projected,
                     ):
-                        actual.execute()
-                    self.assertEqual(stream.call_count, 1)
-                    self.assertEqual(rotations.call_count, actual.realizs)
-                    self.assertEqual(len(records), actual.realizs)
+                        sample = api.sample(plan, indices=indices, workers=1)
+                    self.assertEqual((calls.call_count, projected.call_count), (5, 5))
                     observed = []
-                    for realization, (levels, vectors) in enumerate(
-                        control.compound.ensemble.eigsys_stream(
-                            control.indices, observe=observed.append
-                        )
+                    probes = (
+                        np.array(plan.binding["energies"]) + 1j * plan.binding["shift"]
+                    )
+                    direct = np.empty_like(sample.amplitudes)
+                    for i, (levels, vectors) in enumerate(
+                        source.ensemble.eigsys_stream(indices, observe=observed.append)
                     ):
-                        np.testing.assert_array_equal(
-                            records[realization][0], control.energies
+                        for j, m in enumerate(plan.multipliers):
+                            direct[i, j] = dense_scattering(
+                                source, levels, vectors, probes[j].ravel(), m
+                            ).reshape(5, 2, 16)
+                    check_draws(sample.rows, observed)
+                    np.testing.assert_allclose(
+                        sample.amplitudes, direct, rtol=2e-9, atol=3e-11
+                    )
+                    with tempfile.TemporaryDirectory() as root:
+                        run = api.save(sample, store=root)
+                        data = api.estimate(
+                            run,
+                            statistic=dict(kind="correlations"),
+                            uncertainty="delete_group",
                         )
-                        np.testing.assert_array_equal(records[realization][1], levels)
-                        self.assertEqual(
-                            records[realization][2],
-                            ensemble.complex_dtype if absorption else ensemble.real_dtype,
+                    for j, (a, b, c, f) in enumerate(plan.pairs):
+                        x, y = (
+                            direct[:, :, :, 0, 4 * a + b],
+                            direct[:, :, :, 1, 4 * c + f],
                         )
-                        for multiplier in control.results:
-                            matrices = dense_scattering(
-                                control.compound,
-                                levels,
-                                vectors,
-                                control.energies,
-                                multiplier,
-                            )
-                            control._accumulate_scattering(
-                                matrices[
-                                    control.energy_routes[
-                                        tuple(control.results).index(multiplier)
-                                    ]
-                                ],
-                                control.results[multiplier].data,
-                            )
-                    assert_observed_draws(self, actual, observed)
-                    for measured, independent in zip(actual, control, strict=True):
-                        independent.compute_statistics()
-                        for name in sampled:
-                            # Exactly-real covariance projections can retain a sqrt(roundoff) floor.
-                            atol = 5e-8 if name == "imag_standard_error" else 2e-11
+                        for key, left, right in (
+                            ("normal", x, y.conj()),
+                            ("anomalous", x, y),
+                            ("intensity", abs(x) ** 2, abs(y) ** 2),
+                        ):
+                            expected = (
+                                (left - left.mean(0)) * (right - right.mean(0))
+                            ).sum(0) / 4
                             np.testing.assert_allclose(
-                                getattr(measured, name),
-                                getattr(independent, name),
-                                atol=atol,
-                                rtol=2e-9,
-                                err_msg=name,
+                                data.values[key][..., j], expected, atol=3e-11, rtol=2e-9
                             )
 
     def test_no_density_fits_or_cdfs_and_degree_independence(self):
@@ -382,32 +327,21 @@ class PhysicalScatteringTests(unittest.TestCase):
                     for field, x in physical_estimate(a).items():
                         np.testing.assert_array_equal(x, second[field])
                     continue
-                runs = [
-                    attrs.evolve(builder(degree=degree), compute_theory=False)
-                    for degree in (0, 4)
+                plans = [builder(degree=d)[1] for d in (0, 4)]
+                self.assertEqual(plans[0], plans[1])
+                a, b = [
+                    api.sample(plan, indices=range(1, 6), workers=1) for plan in plans
                 ]
-                for run in runs:
-                    run.execute()
-                    self.assertNotIn("unfolding_seconds", run.manifest.execution)
-                    self.assertTrue(
-                        all(
-                            data.unfolding == "raw" and data.polynomial_degree is None
-                            for data in run
+                np.testing.assert_array_equal(a.amplitudes, b.amplitudes)
+                from dataclasses import replace
+
+                for coordinate in ("weight", "variate"):
+                    with self.assertRaises(ValueError):
+                        api.sample(
+                            replace(plans[0], coordinate=coordinate),
+                            indices=[1],
+                            workers=1,
                         )
-                    )
-                self.assertEqual(
-                    runs[0].manifest.rng["sequences"], runs[1].manifest.rng["sequences"]
-                )
-                self.assertEqual(len(tuple(runs[0])), len(tuple(runs[1])))
-                for left, right in zip(*runs, strict=True):
-                    assert_data_equal(self, left, right)
-                    for metadata in (
-                        dict(unfolding="weight"),
-                        dict(unfolding="variate", polynomial_degree=1),
-                        dict(polynomial_degree=1),
-                    ):
-                        with self.assertRaises(ValueError):
-                            attrs.evolve(left, **metadata)
 
     def test_physical_results_agree_with_compound_stream_and_precision(self):
         for dtype in ("complex64", "complex128"):

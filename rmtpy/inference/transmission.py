@@ -7,6 +7,10 @@ from ..plans import ensemble_for
 from .connected import Statistic, components, connected, sample
 
 
+def deficit_numerator(count, background, real, imag, trace, correction):
+    return count * background - (real * real + imag * imag - correction * trace)
+
+
 def _deficits(x, *, diagonal=True):
     n = len(x.real)
     unit = x.denominator**2
@@ -18,11 +22,12 @@ def _deficits(x, *, diagonal=True):
         count = n * (n - correction)
         remaining = (n - 1) * (n - 1 - correction)
         yield Statistic(
-            count * background - (a * a + b * b - correction * trace),
+            deficit_numerator(count, background, a, b, trace, correction),
             count * unit,
             tuple(
-                remaining * background
-                - ((a - u) ** 2 + (b - v) ** 2 - correction * (trace - q))
+                deficit_numerator(
+                    remaining, background, a - u, b - v, trace - q, correction
+                )
                 for u, v, q in zip(x.real, x.imag, squares, strict=True)
             ),
             remaining * unit,
@@ -60,16 +65,6 @@ def kernel_variance(s, *, valid=None):
     if not np.isfinite(value):
         return nan, "numerical_failure"
     return value, "negative_variance" if value < 0 else "ok"
-
-
-def from_moments(mean, centered_norm_sum, count):
-    plugin = 1 - np.abs(mean) ** 2 if count else np.full(mean.shape, np.nan)
-    corrected = (
-        plugin + centered_norm_sum / (count * (count - 1))
-        if count >= 2
-        else np.full(mean.shape, np.nan)
-    )
-    return corrected, plugin
 
 
 def _sum_channels(series):

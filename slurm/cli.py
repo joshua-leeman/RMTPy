@@ -80,7 +80,7 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
     _ = parser.add_argument(
         "--simulation-args",
         default="{}",
-        help="For states supply fields, coordinate, initial and physical times, optionally tile and evolution. For widths supply raw fields, contacts, states, channels, multipliers, totals and a histogram for plotting. For transmission supply amplitudes in fields, raw coordinate, contacts, multipliers, energies and optionally pairs and columns. For resonances supply poles in fields, raw coordinate, contacts, multipliers and a power grid for plotting.",
+        help="For states supply fields, coordinate, initial and physical times, optionally tile and evolution. For widths supply raw fields, contacts, states, channels, multipliers, totals and a histogram for plotting. For transmission supply amplitudes in fields, raw coordinate, contacts, multipliers, energies and optionally pairs and columns. For correlations or enhancement supply amplitudes in fields, raw coordinate, contacts, multipliers and ordered pairs or directions. Gaps use units width, spacing or energy. Select a placement law for nonzero width-scaled gaps. For resonances supply poles in fields, raw coordinate, contacts, multipliers and a power grid for plotting.",
     )
     request = parser.add_mutually_exclusive_group(required=True)
     _ = request.add_argument(
@@ -97,7 +97,7 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
     )
     _ = parser.add_argument(
         "--prefix",
-        help="Saved state, transmission, resonance or width run ID in --directory. Schedule only the next --realizs draws.",
+        help="Saved state or contact measurement run ID in --directory. Schedule only the next --realizs draws.",
     )
     _ = parser.add_argument("--directory", "-dir", default="outputs")
     _ = parser.add_argument("--job-name")

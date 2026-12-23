@@ -30,6 +30,7 @@ def solve_gaussian_transmission(
     compound: CompoundEnsemble,
     channel_indices: tuple[int, ...],
     algebra: ApertureAlgebra | DiagonalAperture,
+    audit=None,
 ) -> TransmissionPrediction:
     indices = list(channel_indices)
     mean = np.ones((len(indices), len(energies)), dtype=complex)
@@ -45,7 +46,7 @@ def solve_gaussian_transmission(
     solver = _GaussianSolver(algebra)
 
     for energy in sorted({abs(float(value)) for value in scaled}):
-        cache[energy] = solver.refine_energy(energy)
+        cache[energy] = solver.refine_energy(energy, audit=audit)
     for column, energy in enumerate(scaled):
         amplitudes, values, row = cache[abs(float(energy))]
         mean[:, column] = (
@@ -68,7 +69,9 @@ class _GaussianSolver:
         self.seed_capacity = ENERGY_SEED_CACHE_BYTES // (16 * algebra.identity.size + 512)
         self.iterations = 0
 
-    def refine_energy(self, energy: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def refine_energy(
+        self, energy: float, *, audit=None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         self.iterations = 0
         scales = np.maximum(np.maximum(1.0, energy), self.aperture)
 
@@ -91,6 +94,8 @@ class _GaussianSolver:
                 initial = (scales / (energy + 1j * (eta + self.aperture))).ravel()
                 solution, error = self.solve(energy, scales, eta, initial)
             matrix = cast(ComplexArray, solution.reshape(self.shape) / scales)
+            if audit is not None:
+                audit(self.algebra, matrix, energy, eta, 0, None, self.iterations)
             b = self.algebra.contraction(matrix)
             amplitudes = 1 - 1j * b
 

@@ -2,10 +2,10 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from ..base_data import Data
-from ..base_plot import Plot
-from ..correlation_plotting import configure_correlation_y_axis
-from ..plot_axes import latex_tick_labels, nice_major_ticks
+from ...base_data import Data
+from ...base_plot import Plot
+from ...correlation_plotting import configure_correlation_y_axis
+from ...plot_axes import latex_tick_labels, nice_major_ticks
 
 
 def _configure_axes[PlotData: Data](

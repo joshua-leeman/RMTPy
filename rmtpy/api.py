@@ -5,7 +5,7 @@ from .plans import capacity, plan
 from .presentation import export, plot
 from .records import Result, Run, StagedSample
 from .sampling import sample
-from .store import _verify_run, attach, load, pool, save
+from .store import _verify_run, attach, check_reference, load, pool, save
 
 __all__ = [
     "Sequence",
@@ -35,6 +35,21 @@ def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSamp
 
 def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
     _verify_run(run)
+    if run.plan.experiment in ("correlations", "enhancement"):
+        from .families import correlations, enhancement
+
+        options = dict(statistic)
+        kind = options.pop("kind", None)
+        if uncertainty != "delete_group" or kind not in ("correlations", "enhancement"):
+            raise ValueError(
+                "Specify correlations or enhancement with whole-group deletion"
+            )
+        reference = options.get("reference")
+        if reference is not None:
+            _verify_run(reference)
+            check_reference(run, reference)
+        family = correlations if kind == "correlations" else enhancement
+        return family.estimate(run, **options)
     if run.plan.experiment == "transmission":
         from .inference import transmission
 
@@ -88,6 +103,12 @@ def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
 
 def predict(run: Run, *, model, reference: Run | None) -> Result:
     _verify_run(run)
+    if run.plan.experiment in ("correlations", "enhancement"):
+        from .theory import sweep
+
+        if reference is not None:
+            raise ValueError("Model comparisons use the recorded physical preparation")
+        return sweep.predict(run, **model)
     if run.plan.experiment == "transmission":
         from .theory import comparison
 

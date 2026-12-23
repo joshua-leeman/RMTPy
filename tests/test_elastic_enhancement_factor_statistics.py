@@ -1,23 +1,20 @@
 import math
 import tempfile
 import unittest
-from pathlib import Path
+from dataclasses import replace
 from typing import cast
 from unittest.mock import patch
 
-import attrs
 import numpy as np
 from scipy.integrate import quad
 
-from rmtpy.simulations.elastic_enhancement_factor import (
-    ElasticEnhancementFactorData,
-    elastic_enhancement_reference,
-)
-from tests.support import assert_data_equal
+from rmtpy import api
+from rmtpy.families import enhancement
+from rmtpy.theory.bulk import elastic_enhancement_reference
+from tests.test_ordered_inference import analysis, fixture, physical
 
-THEORY_MODULE = (
-    "rmtpy.simulations.elastic_enhancement_factor.elastic_enhancement_factor_theory"
-)
+THEORY_MODULE = "rmtpy.theory.bulk"
+PAIRS = ((0, 1), (2, 3), (1, 0))
 
 
 class EnhancementReferenceTests(unittest.TestCase):
@@ -106,24 +103,10 @@ class EnhancementReferenceTests(unittest.TestCase):
 def data_for(samples, *, blocks=4, multipliers=None):
     if samples.ndim == 3:
         samples = samples[:, None, :, :]
-    count = samples.shape[1]
-    coordinates = (
-        np.arange(1, count + 1, dtype=float)
-        if multipliers is None
-        else np.asarray(multipliers, dtype=float)
+    run = fixture(
+        np.repeat(samples[:, :, None, None], 2, axis=3), multipliers=multipliers
     )
-    data = ElasticEnhancementFactorData(
-        num_open_channels=4,
-        channel_pairs=((0, 1), (2, 3), (1, 0)),
-        coupling_multipliers=coordinates,
-        coupling_alphas=2 * np.log10(coordinates),
-        jackknife_blocks=blocks,
-        ericson_t=np.array([0.0, 4.0]),
-    )
-    for sweep in samples:
-        data.accumulate_realization(iter(sweep))
-    data.compute_statistics()
-    return data
+    return enhancement.estimate(run, groups=blocks).values
 
 
 def explicit(samples, pairs):
@@ -181,46 +164,37 @@ class EnhancementStatisticsTests(unittest.TestCase):
 
     def test_complete_sweep_variances_transmissions_and_paired_errors(self):
         data = data_for(self.samples)
-        expected = explicit(self.samples, data.channel_pairs)
-        for name, values in zip(
-            (
-                "mean_s",
-                "transmission_coefficients",
-                "elastic_variance",
-                "inelastic_variance",
-                "enhancement_factor_plugin",
-            ),
-            expected,
-            strict=True,
-        ):
-            np.testing.assert_allclose(
-                getattr(data, name), values, rtol=3e-14, atol=1e-16
-            )
-        np.testing.assert_allclose(data.total_transmission, np.sum(expected[1], axis=-1))
-        self.assertEqual(data.realizs, 19)
-        self.assertEqual(np.sum(data.group_counts), 19)
-        self.assertEqual(data.group_counts.shape, (4,))
-        self.assertEqual(data.group_amplitude_mean.shape, (4, 3, 3, 6))
-        self.assertEqual(data.group_amplitude_products.shape, (4, 3, 3, 21))
-        self.assertEqual(data.elastic_variance.shape, (3, 3, 2))
-        self.assertEqual(data.mean_s.shape, (3, 4))
-        self.assertEqual(data.enhancement_factor.shape, (3, 3))
+        expected = explicit(self.samples, PAIRS)
+        np.testing.assert_allclose(
+            data["mean"][:, ::5], expected[0], rtol=3e-14, atol=1e-16
+        )
+        actual = (
+            data["T"],
+            np.stack([data["variance_a"], data["variance_b"]], axis=-1),
+            data["denominator"],
+            data["plugin"],
+        )
+        for fields, values in zip(actual, expected[1:], strict=True):
+            np.testing.assert_allclose(fields, values, rtol=3e-14, atol=1e-16)
+        np.testing.assert_allclose(data["sum_T"], np.sum(expected[1], axis=-1))
+        np.testing.assert_equal(data["retained"], 19)
+        np.testing.assert_equal(data["sizes"].sum(axis=0), 19)
+        self.assertEqual(data["sizes"].shape, (4, 3, 3))
+        self.assertEqual(data["deleted"].shape, (4, 3, 3))
+        self.assertEqual(data["T"].shape, (3, 4))
+        self.assertEqual(data["F"].shape, (3, 3))
         groups = np.arange(len(self.samples)) % 4
-        deletions = [
-            explicit(self.samples[groups != g], data.channel_pairs) for g in range(4)
-        ]
+        deletions = [explicit(self.samples[groups != g], PAIRS) for g in range(4)]
         sizes = [np.count_nonzero(groups == g) for g in range(4)]
         weights = np.array(sizes) / len(self.samples)
         corrected = sum(
             expected[4] - (1 - weight) * row[4]
             for weight, row in zip(weights, deletions, strict=True)
         )
-        np.testing.assert_allclose(data.enhancement_factor, corrected, rtol=3e-13)
+        np.testing.assert_allclose(data["F"], corrected, rtol=3e-13)
+        np.testing.assert_allclose(data["bias"], expected[4] - corrected, atol=1e-14)
         np.testing.assert_allclose(
-            data.enhancement_bias_estimate, expected[4] - corrected, atol=1e-14
-        )
-        np.testing.assert_allclose(
-            data.transmission_coefficients_plugin,
+            data["T_plugin"],
             np.clip(1 - abs(expected[0]) ** 2, 0, 1),
         )
         w_error = offline_error(expected[4], [row[4] for row in deletions], sizes)
@@ -229,176 +203,134 @@ class EnhancementStatisticsTests(unittest.TestCase):
             [np.sum(row[1], axis=-1) for row in deletions],
             sizes,
         )
-        np.testing.assert_allclose(
-            data.enhancement_standard_error, w_error, rtol=3e-13, atol=1e-15
-        )
-        np.testing.assert_allclose(
-            data.total_transmission_standard_error, t_error, atol=1e-14
-        )
+        np.testing.assert_allclose(data["se"], w_error, rtol=3e-13, atol=1e-15)
+        np.testing.assert_allclose(data["sum_T_se"], t_error, atol=1e-14)
 
     def test_equal_diagonals_and_reversed_pairs(self):
         samples = self.samples.copy()
         samples[:, :, 1, 1] = samples[:, :, 0, 0] + 0.25j
         equal = data_for(samples)
         np.testing.assert_allclose(
-            equal.enhancement_factor_plugin[:, 0],
-            equal.elastic_variance[:, 0, 0] / equal.inelastic_variance[:, 0],
+            equal["plugin"][:, 0],
+            equal["variance_a"][:, 0] / equal["denominator"][:, 0],
         )
 
         samples[:, :, 1, 1] = 3 * samples[:, :, 0, 0] + 0.25j
         unequal = data_for(samples)
         np.testing.assert_allclose(
-            unequal.enhancement_factor_plugin[:, 0],
-            3 * unequal.elastic_variance[:, 0, 0] / unequal.inelastic_variance[:, 0],
+            unequal["plugin"][:, 0],
+            3 * unequal["variance_a"][:, 0] / unequal["denominator"][:, 0],
         )
         np.testing.assert_allclose(
-            unequal.elastic_variance[:, 0], unequal.elastic_variance[:, 2, ::-1]
+            unequal["variance_a"][:, 0], unequal["variance_b"][:, 2]
         )
         np.testing.assert_allclose(
-            unequal.enhancement_factor_plugin[:, 0] * unequal.inelastic_variance[:, 0],
-            unequal.enhancement_factor_plugin[:, 2] * unequal.inelastic_variance[:, 2],
+            unequal["plugin"][:, 0] * unequal["denominator"][:, 0],
+            unequal["plugin"][:, 2] * unequal["denominator"][:, 2],
         )
         self.assertGreater(
-            np.max(
-                np.abs(
-                    unequal.enhancement_factor[:, 0] - unequal.enhancement_factor[:, 2]
-                )
-            ),
+            np.max(np.abs(unequal["F"][:, 0] - unequal["F"][:, 2])),
             0.01,
         )
         samples[:, :, 1, 0] = samples[:, :, 0, 1]
         reciprocal = data_for(samples)
-        np.testing.assert_allclose(
-            reciprocal.enhancement_factor[:, 0], reciprocal.enhancement_factor[:, 2]
-        )
+        np.testing.assert_allclose(reciprocal["F"][:, 0], reciprocal["F"][:, 2])
 
     def test_unequal_contributions_pool_every_coordinate_and_group_assignment(self):
         first, second = data_for(self.samples[:5]), data_for(self.samples[5:])
-        wrong_average = (
-            5 * first.enhancement_factor + 14 * second.enhancement_factor
-        ) / 19
-        first.add_data_contribution(second)
-        self.assertFalse(first.statistics_computed)
-        first.compute_statistics()
+        wrong_average = (5 * first["F"] + 14 * second["F"]) / 19
         whole = data_for(self.samples)
-        for name in (
-            "group_counts",
-            "group_diagonal_mean",
-            "group_diagonal_norm_sum",
-            "group_amplitude_mean",
-            "group_amplitude_products",
-            "elastic_variance",
-            "inelastic_variance",
-            "enhancement_factor",
-            "enhancement_factor_plugin",
-            "enhancement_bias_estimate",
-            "enhancement_standard_error",
-            "transmission_coefficients",
-            "total_transmission",
-            "total_transmission_standard_error",
-        ):
-            np.testing.assert_allclose(
-                getattr(first, name), getattr(whole, name), rtol=5e-13, atol=1e-15
-            )
-        self.assertGreater(
-            np.max(np.abs(wrong_average - whole.enhancement_factor)), 0.001
-        )
-        for kwargs in (
-            {"coupling_multipliers": [1, 2, 4]},
-            {"coupling_alphas": [0, 1, 2]},
-            {"ericson_t": [0, 3]},
-        ):
-            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
-                first.add_data_contribution(attrs.evolve(second, **kwargs))
+        self.assertGreater(np.max(np.abs(wrong_average - whole["F"])), 0.001)
+        with tempfile.TemporaryDirectory() as root:
+            a = physical(root, "enhancement", indices=range(1, 6))
+            b = physical(root, "enhancement", indices=range(6, 20))
+            full = physical(root, "enhancement", indices=range(1, 20))
+            merged = api.save(api.pool([b, a]), store=root)
+            direct = analysis(full, groups=4)
+            pooled = analysis(merged, groups=4)
+            for key in direct.values:
+                np.testing.assert_array_equal(pooled.values[key], direct.values[key])
+            for kwargs in (dict(multipliers=(1, 2, 4)), dict(loss=0.2), dict(center=0.3)):
+                other = physical(root, "enhancement", indices=range(6, 10), **kwargs)
+                with self.assertRaises(ValueError):
+                    api.pool([a, other])
 
     def test_zero_denominators_small_samples_and_stable_centering(self):
         for count in (0, 1, 2):
             data = data_for(self.samples[:count])
-            self.assertTrue(np.all(np.isnan(data.enhancement_standard_error)))
-            self.assertTrue(np.all(np.isnan(data.total_transmission_standard_error)))
+            self.assertTrue(np.all(np.isnan(data["se"])))
+            self.assertTrue(np.all(np.isnan(data["sum_T_se"])))
             if count < 2:
-                self.assertTrue(np.all(np.isnan(data.enhancement_factor)))
+                self.assertTrue(np.all(np.isnan(data["F"])))
         data = data_for(np.broadcast_to(np.eye(4, dtype=complex), (8, 3, 4, 4)))
-        np.testing.assert_array_equal(data.transmission_coefficients, 0)
-        np.testing.assert_array_equal(data.total_transmission, 0)
-        self.assertTrue(np.all(np.isnan(data.enhancement_factor)))
+        np.testing.assert_array_equal(data["T"], 0)
+        np.testing.assert_array_equal(data["sum_T"], 0)
+        self.assertTrue(np.all(np.isnan(data["F"])))
         for channel in (0, 1):
             samples = self.samples.copy()
             samples[:, :, channel, channel] = 0.5 + 0.25j
             zero = data_for(samples)
-            np.testing.assert_array_equal(zero.enhancement_factor[:, (0, 2)], 0)
-            np.testing.assert_array_equal(zero.enhancement_standard_error[:, (0, 2)], 0)
+            np.testing.assert_array_equal(zero["F"][:, (0, 2)], 0)
+            np.testing.assert_array_equal(zero["se"][:, (0, 2)], 0)
         shifted = self.samples * 1e-8 + 0.5 + 0.2j
         actual = data_for(shifted)
         np.testing.assert_allclose(
-            actual.enhancement_factor_plugin,
-            explicit(shifted, actual.channel_pairs)[4],
+            actual["plugin"],
+            explicit(shifted, PAIRS)[4],
             rtol=2e-7,
         )
 
     def test_incomplete_or_invalid_sweeps_do_not_change_statistics(self):
         data = data_for(self.samples[:3])
-        before = data.group_amplitude_products.copy()
-        for sweep in (
-            self.samples[0, :2],
-            self.samples[0, [0, 1, 2, 0]],
-            np.full((3, 4, 4), complex(np.nan)),
-        ):
-            with self.assertRaises(ValueError):
-                data.accumulate_realization(iter(sweep))
-            self.assertEqual(data.realizs, 3)
-            np.testing.assert_array_equal(data.group_amplitude_products, before)
-            self.assertTrue(data.statistics_computed)
+        before = data["deleted"].copy()
+        with tempfile.TemporaryDirectory() as root:
+            run = physical(root, "enhancement", indices=range(1, 4))
+            for array in (
+                run.rows[0].amplitudes[:1],
+                np.repeat(run.rows[0].amplitudes, 2, axis=0),
+                np.full_like(run.rows[0].amplitudes, np.nan),
+            ):
+                receipt = run.receipts[0]
+                invalid = replace(
+                    receipt,
+                    observations=(
+                        replace(run.rows[0], amplitudes=array),
+                        *receipt.observations[1:],
+                    ),
+                )
+                with self.assertRaises(ValueError):
+                    analysis(replace(run, receipts=(invalid,)))
+                self.assertEqual(analysis(run).attempted, 3)
+                np.testing.assert_array_equal(data["deleted"], before)
 
     def test_archive_round_trip_and_fresh_layout_validation(self):
-        data = data_for(self.samples)
-        object.__setattr__(data, "ericson_messages", (("diagnostic", ""), ("", "")))
-        elastic_messages = tuple(
-            tuple(
-                tuple(
-                    (f"aa-{beta}-{strength}-{pair}", "bb diagnostic") for pair in range(3)
-                )
-                for strength in data.theory_coupling_multipliers
-            )
-            for beta in (1, 2)
-        )
-        object.__setattr__(data, "theory_elastic_messages", elastic_messages)
         with tempfile.TemporaryDirectory() as root:
-            data.save(directory=root)
-            path = Path(root) / data.to_path
-            restored = ElasticEnhancementFactorData.load(path)
-            assert_data_equal(self, data, restored)
-            with np.load(path, allow_pickle=False) as source:
-                payload = dict(source)
-            payload["coupling_multiplier"] = np.array(1.0)
-            np.savez(path, **payload)
-            with self.assertRaisesRegex(ValueError, "fields"):
-                ElasticEnhancementFactorData.load(path)
-        self.assertFalse(hasattr(data, "energy"))
-        self.assertFalse(hasattr(data, "coupling_multiplier"))
-        counts = data.group_counts.copy()
-        counts[0] += 1
-        with self.assertRaises(ValueError):
-            attrs.evolve(data, group_counts=counts)
-        products = data.group_amplitude_products.copy()
-        products[0, 0, 0, 11] = -1
-        with self.assertRaisesRegex(ValueError, "nonnegative"):
-            attrs.evolve(data, group_amplitude_products=products)
-        with self.assertRaisesRegex(ValueError, "both aa and bb"):
-            attrs.evolve(
-                data,
-                theory_elastic_messages=tuple(
-                    tuple(tuple((pair[0],) for pair in row) for row in theory)
-                    for theory in elastic_messages
-                ),
-            )
-        for pairs in (
-            (),
-            ((0, 0),),
-            ((True, 1),),
-            ((-1, 1),),
-            ((0, 4),),
-            ((0, 1), (0, 1)),
-        ):
-            with self.assertRaises((ValueError, TypeError)):
-                attrs.evolve(data, channel_pairs=pairs)
+            run = physical(root, "enhancement")
+            data = analysis(run, groups=4)
+            restored = api.load(api.attach(run, data), store=root)
+            for key in data.values:
+                np.testing.assert_array_equal(data.values[key], restored.values[key])
+            self.assertEqual(restored.details["groups"], 4)
+            self.assertNotIn("energy", data.payload)
+            self.assertNotIn("coupling_multiplier", data.payload)
+            for key in ("sizes", "variance_a", "deleted_denominator"):
+                with self.assertRaises(ValueError):
+                    restored.values[key].flat[0] = -1
+                with self.assertRaises(ValueError):
+                    api.attach(
+                        run, replace(data, values=data.values | {key: np.zeros((3,))})
+                    )
+            with self.assertRaises(ValueError):
+                api.attach(
+                    run, replace(data, details=data.details | {"diagnostic": "foreign"})
+                )
+            for pairs in (
+                (),
+                ((0, 0),),
+                ((True, 1),),
+                ((-1, 1),),
+                ((0, 4),),
+                ((0, 1), (0, 1)),
+            ):
+                with self.assertRaises((ValueError, TypeError)):
+                    analysis(run, directions=pairs)

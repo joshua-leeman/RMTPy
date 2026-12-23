@@ -9,12 +9,6 @@ from rmtpy.theory.transmission_prediction import DIAGNOSTIC_COLUMNS
 from ....grids import to_increasing_energy_grid
 from ....validators import is_finite_number
 from ...base_data import Data
-from ...scattering_correlations.fluctuation_statistics import (
-    jackknife_standard_error,
-    packed_entry,
-    pool_groups,
-    to_jackknife_blocks,
-)
 from ...scattering_diagnostics import initialize_accuracy, reset_accuracy
 from ...statistics import (
     merge_realization_cross_products,
@@ -23,6 +17,12 @@ from ...statistics import (
 from ..wigner_time_delay.wigner_time_delay_data import (
     FloatVector,
     pointwise_wigner_time_delay,
+)
+from .groups import (
+    jackknife_standard_error,
+    packed_entry,
+    pool_groups,
+    to_jackknife_blocks,
 )
 
 type RealArray = np.ndarray[tuple[int, ...], np.dtype[np.floating]]

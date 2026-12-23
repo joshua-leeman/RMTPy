@@ -22,8 +22,6 @@ from rmtpy.records import Plan, Run
 from rmtpy.sampling import ordered_indices, partition
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
-    ElasticEnhancementFactorSimulation,
-    ScatteringCorrelationsSimulation,
     Simulation,
     TimeDelayStatisticsSimulation,
 )
@@ -60,29 +58,10 @@ COMPOUND_TYPES: dict[str, type[CompoundEnsemble]] = {
 }
 
 SIMULATION_TYPES: dict[str, type[Simulation]] = {
-    "elasticenhancementfactor": ElasticEnhancementFactorSimulation,
     "timedelaystatistics": TimeDelayStatisticsSimulation,
-    "scatteringcorrelations": ScatteringCorrelationsSimulation,
 }
 
 SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
-    "elasticenhancementfactor": (
-        {
-            "compute_theory",
-            "channel_pairs",
-            "coupling_multipliers",
-            "jackknife_blocks",
-            "ericson_t",
-            "theory_coupling_multipliers",
-            "theory_inner_order",
-            "theory_inner_mode",
-            "theory_max_inner_order",
-            "theory_on_nonconvergence",
-            "theory_atol",
-            "theory_rtol",
-        },
-        set(),
-    ),
     "spectra": (
         {"coordinate", "window", "degree", "times"},
         set(),
@@ -140,27 +119,28 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
         },
         {"fields", "coordinate", "contacts", "multipliers", "energies"},
     ),
-    "scatteringcorrelations": (
-        {
-            "compute_theory",
-            "correlation_indices",
-            "epsilon_over_gamma_w",
-            "coupling_multipliers",
-            "center_energy",
-            "theory_epsilon_over_gamma_w",
-            "theory_inner_order",
-            "theory_inner_mode",
-            "theory_max_inner_order",
-            "theory_on_nonconvergence",
-            "theory_atol",
-            "theory_rtol",
-            "absorption",
-            "inelastic_indices",
-            "jackknife_blocks",
-        },
-        {"correlation_indices", "epsilon_over_gamma_w"},
-    ),
 }
+
+SWEEPS = ("correlations", "enhancement")
+CONTACT_EXPERIMENTS = ("resonances", "widths", "transmission", *SWEEPS)
+for experiment in SWEEPS:
+    required = {"fields", "coordinate", "contacts", "multipliers"}
+    SIMULATION_ARGUMENTS[experiment] = (
+        required
+        | {
+            "pairs",
+            "directions",
+            "slots",
+            "tile",
+            "center",
+            "gaps",
+            "units",
+            "loss",
+            "law",
+            "normalize",
+        },
+        required,
+    )
 
 
 def normalize_name(value: str, /) -> str:
@@ -402,18 +382,20 @@ class ContactRequest(SpectralRequest):
     prefix: str | None
 
     def plan(self):
-        if self.experiment not in ("resonances", "widths", "transmission"):
+        if self.experiment not in CONTACT_EXPERIMENTS:
             raise ValueError("Expected a physical contact measurement")
+        if self.experiment in SWEEPS and not isinstance(
+            self.measurements.get("binding"), dict
+        ):
+            raise ValueError("A scheduled sweep needs its prepared probe binding")
         ensemble = _build_ensemble(self.ensemble)
-        plan = api.plan(
+        return api.plan(
             ensemble,
             self.experiment,
             sequence=ensemble.sequence,
             measurements=self.measurements,
+            _prepared_id=self.plan_id,
         )
-        if plan.id != self.plan_id:
-            raise ValueError("Physical preparation or selection changed")
-        return plan
 
     def validate_prefix(self, store):
         if self.prefix is not None and self.indices != tuple(
@@ -490,7 +472,7 @@ class ScientificSpec:
                 return
             if isinstance(self.manifest, StateRequest) or (
                 isinstance(self.manifest, ContactRequest)
-                and self.manifest.experiment == "transmission"
+                and self.manifest.experiment in ("transmission", *SWEEPS)
             ):
                 if validate_mapping(self.plot_arguments, label="Plot arguments"):
                     raise ValueError("These figures use the measured physical grid.")
@@ -657,11 +639,10 @@ class ScientificSpec:
         if (realizs is None) == (indices is None):
             raise ValueError("Specify either the total realizs or explicit indices.")
         if prefix is not None and (
-            simulation_name not in ("states", "widths", "resonances", "transmission")
-            or indices is not None
+            simulation_name not in ("states", *CONTACT_EXPERIMENTS) or indices is not None
         ):
             raise ValueError(
-                "Use a saved prefix with states, widths, resonances or transmission and an additional count."
+                "Use a saved prefix with states or a contact measurement and an additional count."
             )
         if indices is None:
             validate_positive_integer(realizs, label="realizs")
@@ -677,7 +658,7 @@ class ScientificSpec:
         if "spectral_overlay" in arguments:
             plot_arguments["spectral_overlay"] = arguments.pop("spectral_overlay")
         ensemble_instance = _build_ensemble(ensemble)
-        if simulation_name in ("widths", "resonances", "transmission"):
+        if simulation_name in CONTACT_EXPERIMENTS:
             if compound is not None:
                 raise ValueError("Supply realized contacts in the measurement")
             plot_arguments = arguments.pop(
@@ -698,6 +679,25 @@ class ScientificSpec:
                 contacts=plan.contacts.record,
                 multipliers=list(plan.multipliers),
             )
+            if simulation_name in SWEEPS:
+                if plot and not (
+                    plan.pairs if simulation_name == "correlations" else plan.directions
+                ):
+                    raise ValueError(
+                        "Specify ordered channels for scheduled plots or use --no-plot"
+                    )
+                measurements.update(
+                    center=plan.center,
+                    gaps=list(plan.gaps),
+                    units=plan.units,
+                    loss=plan.loss,
+                    law=plan.law,
+                    pairs=list(map(list, plan.pairs)),
+                    directions=list(map(list, plan.directions)),
+                    slots=list(map(list, plan.slots)),
+                    tile=plan.tile,
+                    binding=plan.binding,
+                )
             if simulation_name == "transmission":
                 measurements.update(
                     energies=list(plan.energies),
@@ -845,11 +845,9 @@ class ScientificSpec:
         assigned = self.assigned_indices(rank)
         if not assigned:
             raise ValueError("An empty rank has no simulation.")
-        parameters = self.manifest.configuration["parameters"]
         return self.manifest.create_simulation(
             realizs=len(assigned),
             indices=assigned,
-            compute_theory=False if "compute_theory" in parameters else None,
         )
 
     def to_dict(self) -> dict[str, object]:

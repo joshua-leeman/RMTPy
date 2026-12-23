@@ -1,6 +1,6 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import cast
 
 import attrs
 import numpy as np
@@ -19,7 +19,6 @@ from ..scattering import (
     GUECorrelation,
     RealSeries,
 )
-from .base_data import Data
 from .coupling_sweep import normalize_coupling_multipliers
 
 
@@ -35,43 +34,6 @@ class ScatteringTheoryInputs:
     @property
     def transmissions(self) -> RealSeries:
         return cast(RealSeries, self.prediction.transmission_coefficients[:, 0])
-
-
-class _StoredScatteringInputs(Protocol):
-    theory_mean_s: np.ndarray
-    theory_transmission_coefficients: np.ndarray
-    theory_transmission_diagnostics: np.ndarray
-    theory_backend: str
-    theory_model_identifier: str
-
-
-def stored_scattering_inputs(
-    data: Data, index: int | None = None
-) -> ScatteringTheoryInputs:
-    if not getattr(data, "transmission_theory_computed", False):
-        raise ValueError(
-            "Scattering correlations require completed transmission references."
-        )
-    reference = cast(_StoredScatteringInputs, cast(object, data))
-    means = reference.theory_mean_s
-    transmissions = reference.theory_transmission_coefficients
-    diagnostics = reference.theory_transmission_diagnostics
-    if index is not None:
-        means, transmissions, diagnostics = (
-            means[index],
-            transmissions[index],
-            diagnostics[index],
-        )
-    return ScatteringTheoryInputs(
-        prediction=TransmissionPrediction(
-            mean_scattering_amplitudes=means[:, None],
-            transmission_coefficients=transmissions[:, None],
-            diagnostics=diagnostics[None, :],
-            backend=reference.theory_backend,
-            model_identifier=reference.theory_model_identifier,
-        ),
-        energy=float(getattr(data, "theory_reference_energy", 0.0)),
-    )
 
 
 def predict_scattering_inputs(

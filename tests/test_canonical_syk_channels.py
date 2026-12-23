@@ -19,7 +19,6 @@ from rmtpy.fermions import (
     MajoranaFermionBasis,
     build_charge_conjugation_unitary_from_majoranas,
 )
-from rmtpy.simulations.correlation_statistics import validate_correlation_compound
 from rmtpy.simulations.resonance_statistics.width_references import (
     width_reference_parameters,
 )
@@ -96,7 +95,7 @@ class CanonicalSYKChannelTests(unittest.TestCase):
                     couplings=strengths,
                 )
                 c.validate_canonical_channels()
-                validate_correlation_compound(None, None, c)
+                self.assertEqual(contacts.prepare(c, ensemble=e).channels, len(strengths))
                 w = c.conjugated_coupling_matrix.toarray()
                 tolerance = 3e-6 if dtype == "complex64" else 2e-12
                 np.testing.assert_allclose(

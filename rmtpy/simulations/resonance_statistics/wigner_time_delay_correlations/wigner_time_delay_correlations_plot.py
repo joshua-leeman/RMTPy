@@ -7,7 +7,7 @@ import numpy as np
 from ....naming import format_fixed_decimal
 from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
 from ...plot_legend import PlotLegend
-from ...scattering_correlations._plotting import _configure_axes
+from .axes import _configure_axes
 from .wigner_time_delay_correlations_data import WignerTimeDelayCorrelationsData
 
 

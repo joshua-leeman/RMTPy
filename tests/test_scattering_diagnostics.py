@@ -8,15 +8,14 @@ from pathlib import Path
 import attrs
 import numpy as np
 
+from rmtpy import api
 from rmtpy.scattering import AccuracyStatus
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.theory_lifecycle import (
     _copy_theory_fields,
-    prepare_transmission_theory,
     theory_fields,
 )
-from tests.scattering_support import build_scattering_simulation
-from tests.test_elastic_enhancement_factor import build as enhancement
+from tests.test_deterministic_scattering_theory import comparison, measured
 from tests.test_wigner_time_delay import correlation_data
 from tests.transmission_support import predict, retained, saved
 
@@ -56,8 +55,7 @@ class SavedScatteringAccuracyTests(unittest.TestCase):
                 np.testing.assert_array_equal(value, 0)
 
     def test_new_fields_roundtrip_for_all_four_data_families(self):
-        scatter = build_scattering_simulation()
-        items = [next(iter(scatter)), enhancement().data, correlation_data()]
+        items = [correlation_data()]
         with tempfile.TemporaryDirectory() as root:
             run = saved(root, multipliers=(0.5, 1.0), energies=(0.0,))
             attachments = []
@@ -90,6 +88,30 @@ class SavedScatteringAccuracyTests(unittest.TestCase):
                 self.assertEqual(restored.details["opening"], opening)
                 self.assertIn("unverified", str(restored.details["messages"]))
                 attachments.append(restored.id)
+            parent = measured(root)
+            for kind in ("correlations", "enhancement"):
+                with warnings.catch_warnings(record=True):
+                    prediction = comparison(parent, kind=kind, max_inner_order=8)
+                restored = retained(parent, prediction)
+                for field in (
+                    "inner_error_estimate",
+                    "accuracy_status",
+                    "inner_order_used",
+                    "inner_evaluations",
+                    "outer_error",
+                ):
+                    np.testing.assert_array_equal(
+                        restored.values[field], prediction.values[field]
+                    )
+                    self.assertFalse(restored.values[field].flags.writeable)
+                self.assertTrue(
+                    np.any(
+                        restored.values["accuracy_status"] == AccuracyStatus.NOT_CONVERGED
+                    )
+                )
+                self.assertTrue(np.all(restored.values["inner_evaluations"] > 0))
+                self.assertIn("unverified", str(restored.details["messages"]))
+                attachments.append(restored.id)
             self.assertEqual(len(items) + len(set(attachments)), 5)
         for data in items:
             with self.subTest(data=type(data).__name__):
@@ -105,87 +127,95 @@ class SavedScatteringAccuracyTests(unittest.TestCase):
                 self.roundtrip(data)
 
     def test_actual_scattering_computation_saves_assessments(self):
-        simulation = build_scattering_simulation()
-        prepare_transmission_theory(simulation)
-        simulation._compute_theory()
-        data = next(iter(simulation))
-        self.assertTrue(np.all(data.theory_accuracy_status == AccuracyStatus.CONVERGED))
-        self.assertTrue(np.all(np.isfinite(data.theory_inner_error_estimate)))
-        self.assertTrue(
-            np.all(data.theory_inner_order_used >= simulation.theory_inner_order)
-        )
-        self.assertTrue(np.all(data.theory_inner_evaluations > 0))
-        self.assertTrue(
-            np.all(data.theory_inelastic_accuracy_status == AccuracyStatus.CONVERGED)
-        )
-        self.roundtrip(data)
+        with tempfile.TemporaryDirectory() as root:
+            run = measured(root)
+            for kind in ("correlations", "enhancement"):
+                for branch in ("GOE", "GUE"):
+                    prediction = comparison(run, branch, kind=kind)
+                    data = retained(run, prediction)
+                    values = data.values
+                    self.assertTrue(
+                        np.all(values["accuracy_status"] == AccuracyStatus.CONVERGED)
+                    )
+                    self.assertTrue(np.all(np.isfinite(values["inner_error_estimate"])))
+                    self.assertTrue(
+                        np.all(
+                            values["inner_order_used"]
+                            >= data.details["accuracy"]["inner_order"]
+                        )
+                    )
+                    self.assertTrue(np.all(values["inner_evaluations"] > 0))
+                    self.assertTrue(values["valid"].all())
+                    self.assertEqual(
+                        data.calculation_digest, prediction.calculation_digest
+                    )
 
     def test_actual_work_limit_failure_is_saved(self):
-        simulation = attrs.evolve(build_scattering_simulation(), theory_max_inner_order=8)
-        prepare_transmission_theory(simulation)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            simulation._compute_theory()
-        self.assertTrue(caught)
-        data = next(iter(simulation))
-        self.assertTrue(
-            np.any(data.theory_accuracy_status == AccuracyStatus.NOT_CONVERGED)
-        )
-        self.assertTrue(
-            any(
-                "unverified" in note
-                for theory in data.theory_messages
-                for row in theory
-                for note in row
-            )
-        )
-        self.roundtrip(data)
+        with tempfile.TemporaryDirectory() as root:
+            run = measured(root)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                prediction = comparison(run, max_inner_order=8)
+            self.assertTrue(caught)
+            data = retained(run, prediction)
+            failed = data.values["accuracy_status"] == AccuracyStatus.NOT_CONVERGED
+            self.assertTrue(np.any(failed))
+            self.assertIn("unverified", str(data.details["messages"]))
+            self.assertTrue(np.isnan(data.values["normal"][failed]).all())
+            self.assertTrue(np.isfinite(data.values["quadrature"][failed]).all())
 
     def test_slurm_forwards_accuracy_controls(self):
         from slurm.configuration import ScientificSpec
 
         spec = ScientificSpec.create(
-            simulation="scattering-correlations",
+            simulation="correlations",
             ensemble={"name": "GOE", "N": 8, "seed": 123},
-            compound={"name": "compound", "num_free_complex_fermions": 1},
-            simulation_arguments={
-                "correlation_indices": [[0, 1, 0, 1]],
-                "epsilon_over_gamma_w": [0.0, 0.2],
-                "theory_inner_mode": "fixed",
-                "theory_max_inner_order": 128,
-                "theory_on_nonconvergence": "raise",
-            },
+            simulation_arguments=dict(
+                fields=["amplitudes"],
+                coordinate="raw",
+                contacts=np.eye(8, 2).tolist(),
+                multipliers=[1.0],
+                pairs=[[0, 1, 0, 1]],
+                gaps=[0.0, 0.2],
+            ),
             realizs=1,
             tasks=1,
         )
-        child = ScientificSpec.from_json(spec.to_json()).create_simulation(rank=0)
-        self.assertEqual(child.theory_inner_mode, "fixed")
-        self.assertEqual(child.theory_max_inner_order, 128)
-        self.assertEqual(child.theory_on_nonconvergence, "raise")
+        plan = ScientificSpec.from_json(spec.to_json()).manifest.plan()
+        self.assertEqual(plan.binding, spec.manifest.plan().binding)
+        controls = dict(
+            inner_mode="fixed", max_inner_order=128, on_nonconvergence="raise"
+        )
+        with tempfile.TemporaryDirectory() as root:
+            parent = api.save(api.sample(plan, indices=[1], workers=1), store=root)
+            prediction = retained(parent, comparison(parent, **controls))
+            for key, value in controls.items():
+                self.assertEqual(prediction.details["accuracy"][key], value)
 
     def test_accuracy_controls_are_validated_and_retained_without_path_nesting(self):
-        simulation = build_scattering_simulation()
-        variants = [
-            simulation,
-            attrs.evolve(simulation, theory_inner_mode="fixed"),
-            attrs.evolve(simulation, theory_max_inner_order=64),
-            attrs.evolve(simulation, theory_atol=1e-12),
-            attrs.evolve(simulation, theory_on_nonconvergence="raise"),
-        ]
-        self.assertEqual(len({item.to_path for item in variants}), 1)
-        self.assertFalse(
-            any(part.startswith("inner_") for part in simulation.to_path.parts)
-        )
-        self.assertIn("contacts_basis_state", simulation.to_path.parts)
-        configurations = [item.manifest.aggregation_configuration for item in variants]
-        for index, configuration in enumerate(configurations):
-            self.assertNotIn(configuration, configurations[:index])
-        self.assertEqual(
-            simulation.manifest.configuration["parameters"]["compound"]["parameters"][
-                "channel_model"
-            ],
-            "basis-state",
-        )
-        for cap in (True, 0, 7, 8.5):
-            with self.assertRaises((TypeError, ValueError)):
-                attrs.evolve(simulation, theory_max_inner_order=cap)
+        with tempfile.TemporaryDirectory() as root:
+            parent = measured(root)
+            variants = [
+                comparison(parent, **options)
+                for options in (
+                    {},
+                    dict(inner_mode="fixed"),
+                    dict(max_inner_order=64),
+                    dict(atol=1e-12),
+                    dict(on_nonconvergence="raise"),
+                )
+            ]
+            self.assertEqual({result.parent_id for result in variants}, {parent.id})
+            self.assertEqual(
+                len({result.calculation_digest for result in variants}), len(variants)
+            )
+            self.assertFalse(any("inner_" in str(path) for path in Path(root).rglob("*")))
+            self.assertEqual(parent.plan.contacts.record["model"], "basis-state")
+            for i, result in enumerate(variants):
+                self.assertNotIn(
+                    result.details["accuracy"],
+                    [other.details["accuracy"] for other in variants[:i]],
+                )
+            for cap in (True, 0, 7, 8.5):
+                with self.assertRaises((TypeError, ValueError)):
+                    comparison(parent, max_inner_order=cap)

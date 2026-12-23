@@ -15,6 +15,7 @@ import numpy as np
 from .draws import Generation, Sequence, SYKGeneration
 from .records import (
     Allocation,
+    AmplitudePlan,
     Estimate,
     Observation,
     Plan,
@@ -26,6 +27,8 @@ from .records import (
     Run,
     StagedSample,
     StateResult,
+    SweepPlan,
+    SweepResult,
     TransmissionPlan,
     TransmissionResult,
     WidthPlan,
@@ -113,9 +116,16 @@ def _run_record(data: StagedSample):
     if isinstance(data.plan, ResonancePlan):
         arrays["poles"] = data.poles
         arrays["evidence"] = np.stack([row.evidence for row in data.rows])
-    if isinstance(data.plan, TransmissionPlan):
+    if isinstance(data.plan, AmplitudePlan):
         arrays["amplitudes"] = data.amplitudes
         arrays["evidence"] = np.stack([row.evidence for row in data.rows])
+    if isinstance(data.plan, SweepPlan):
+        _, unique = np.unique(data.plan.routes, return_index=True)
+        for name in ("amplitudes", "evidence"):
+            values = arrays[name]
+            arrays[name] = np.ascontiguousarray(
+                values.reshape(len(membership), -1, values.shape[-1])[:, unique]
+            )
     positions = {key: i for i, key in enumerate(membership)}
     plans = {a.attempt: a.plan for a in data.allocations}
     receipts = []
@@ -199,12 +209,14 @@ def _run_record(data: StagedSample):
                 j // generation.multiplicity for j in range(generation.dimension)
             ),
         )
-    if isinstance(data.plan, TransmissionPlan):
+    if isinstance(data.plan, AmplitudePlan):
         from .families.transmission import EVIDENCE, REASONS, ROUTES
 
         manifest.update(
             slots=data.plan.slots,
-            probes=data.plan.energies,
+            probes=data.plan.energies
+            if isinstance(data.plan, TransmissionPlan)
+            else data.plan.binding["energies"],
             evidence=EVIDENCE,
             reasons=REASONS,
             routes=ROUTES,
@@ -215,6 +227,14 @@ def _run_record(data: StagedSample):
             storage_precision="complex128,float64",
             probe_unit=generation.energy_unit,
         )
+    if isinstance(data.plan, SweepPlan):
+        manifest.update(
+            absorption=data.plan.loss,
+            shift=data.plan.binding["shift"],
+            probe_routes=data.plan.routes.tolist(),
+            probe_order="signed request, conjugate second",
+            unique_probes=[(m, z.real, z.imag) for m, z in data.plan.probes],
+        )
     return manifest, arrays
 
 
@@ -222,7 +242,9 @@ def _result_record(result: Result):
     manifest = dict(
         schema="indexed-v3",
         kind=result.kind,
-        family="transmission"
+        family="sweep"
+        if isinstance(result, SweepResult)
+        else "transmission"
         if isinstance(result, TransmissionResult)
         else "resonances"
         if isinstance(result, ResonanceResult)
@@ -251,9 +273,77 @@ def _result_record(result: Result):
         failed=result.failed,
         excluded=result.excluded,
     )
-    if isinstance(result, ResonanceResult | TransmissionResult):
+    if isinstance(result, ResonanceResult | TransmissionResult | SweepResult):
         manifest["precision"] = "per-field"
     return manifest, result.payload
+
+
+def check_reference(run, reference):
+    p = run.plan
+    if (
+        not isinstance(reference, Run)
+        or reference.store != run.store
+        or not isinstance(reference.plan, SweepPlan)
+    ):
+        raise ValueError("Supply a saved sweep in the same store")
+    q = reference.plan
+    if (
+        p.generation != q.generation
+        or p.contact_record != q.contact_record
+        or p.center != q.center
+        or p.loss != q.loss
+        or p.binding["shift"] != q.binding["shift"]
+        or p.multipliers != q.multipliers
+    ):
+        raise ValueError("Incompatible reference preparation, center or loss")
+
+
+def _check_sweep(run, result):
+    from .inference.ordered import _independent
+    from .plans import require_slots
+
+    plan, details = run.plan, result.details
+    enhancement = result.kind.startswith("enhancement")
+    prediction = result.kind.endswith("_prediction")
+    name = "directions" if enhancement else "pairs"
+    selection = tuple(map(tuple, details.get(name, ())))
+    require_slots(plan, selection, enhancement)
+    if (
+        details.get("measurement_id") != plan.measurement_id
+        or details.get("center") != plan.center
+        or details.get("loss") != plan.loss
+        or details.get("gap_unit") != plan.units
+        or details.get("channels") != plan.contacts.channels
+        or not np.array_equal(
+            result.times, details.get("multipliers" if enhancement else "gaps")
+        )
+        or (not enhancement and tuple(details["multipliers"]) != plan.multipliers)
+        or len(result.reference_ids) > 1
+    ):
+        raise ValueError("Foreign physical sweep or selection")
+    if prediction:
+        if result.reference_ids or details.get("shift") != plan.binding["shift"]:
+            raise ValueError("Unexpected reference or shift")
+        return
+    if (
+        tuple(details["gaps"]) != plan.gaps
+        or tuple(details["multipliers"]) != plan.multipliers
+        or tuple(map(tuple, details["slots"])) != plan.slots
+    ):
+        raise ValueError("Changed measured probes or slots")
+    source = run
+    independent = False
+    if result.reference_ids:
+        source = load(result.reference_ids[0], store=run.store)
+        check_reference(run, source)
+        require_slots(source.plan, selection, enhancement)
+        independent = _independent(run, source, enhancement)
+        if details.get("contrast") is None:
+            raise ValueError("Expected a reference contrast")
+    if details.get("pairing") != (
+        "independent" if independent else "matched"
+    ) or details.get("reference_attempted") != len(source.rows):
+        raise ValueError("Incompatible reference cohort")
 
 
 def _check_parent(run: Run, result: Result) -> None:
@@ -262,6 +352,7 @@ def _check_parent(run: Run, result: Result) -> None:
         result.parent_id != run.id
         or result.generation != run.plan.generation
         or result.membership != run.membership
+        or isinstance(result, SweepResult) != isinstance(run.plan, SweepPlan)
         or isinstance(result, TransmissionResult)
         != isinstance(run.plan, TransmissionPlan)
         or isinstance(result, ResonanceResult) != isinstance(run.plan, ResonancePlan)
@@ -298,6 +389,8 @@ def _check_parent(run: Run, result: Result) -> None:
         available = int(run.valid.sum())
     if result.retained + result.excluded != available:
         raise ValueError("Incompatible retained draw count for numerical parent")
+    if isinstance(result, SweepResult):
+        _check_sweep(run, result)
     if isinstance(result, TransmissionResult):
         if result.kind == "transmission" and not np.array_equal(
             result.times, run.plan.energies
@@ -333,7 +426,7 @@ def _check_parent(run: Run, result: Result) -> None:
 
 
 def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict:
-    if manifest.get("family") in ("resonances", "transmission"):
+    if manifest.get("family") in ("resonances", "transmission", "sweep"):
         details = manifest["details"]
         axes = details.get("axes", {}).get(
             name, tuple(f"axis{i}" for i in range(array.ndim))
@@ -341,9 +434,26 @@ def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict
         unit = details.get("units", {}).get(name, manifest["unit"])
         if name == "times":
             axes, unit = (
-                ("energy" if manifest["family"] == "transmission" else "time",),
+                (
+                    (
+                        "gap"
+                        if manifest["kind"].startswith("correlations")
+                        else "multiplier"
+                    )
+                    if manifest["family"] == "sweep"
+                    else "energy"
+                    if manifest["family"] == "transmission"
+                    else "time",
+                ),
                 manifest["time_unit"],
             )
+    elif (
+        manifest["kind"] == "run"
+        and manifest["method"] in ("correlations", "enhancement")
+        and name in ("amplitudes", "evidence")
+    ):
+        axes = ("draw", "probe", "slot" if name == "amplitudes" else "diagnostic")
+        unit = "1" if name == "amplitudes" else "per-field"
     elif (
         manifest["kind"] == "run"
         and manifest["method"] == "transmission"
@@ -438,7 +548,7 @@ def _read_object(directory, object_id):
             roles.add("intensity")
         if manifest["method"] == "resonances":
             roles.update(("poles", "evidence"))
-        if manifest["method"] == "transmission":
+        if manifest["method"] in ("transmission", "correlations", "enhancement"):
             roles.update(("amplitudes", "evidence"))
         if manifest["method"] == "states":
             roles.update(("populations", "norm_error", "leakage"))
@@ -465,7 +575,7 @@ def _read_object(directory, object_id):
         expected = {"index": "<u8", "sequence": "<u4", "valid": "|u1"}.get(name, "<f8")
         if manifest.get("family") == "widths" and name == "counts":
             expected = "<i8"
-        if manifest.get("family") in ("resonances", "transmission"):
+        if manifest.get("family") in ("resonances", "transmission", "sweep"):
             expected = record["dtype"]
         elif manifest["kind"] == "run" and name in ("poles", "amplitudes"):
             expected = "<c16"
@@ -492,6 +602,13 @@ def _allocation(fields) -> Allocation:
     if plan["experiment"] == "resonances":
         plan_type = ResonancePlan
         plan = plan | {"multipliers": tuple(plan["multipliers"])}
+    if plan["experiment"] in ("correlations", "enhancement"):
+        plan_type = SweepPlan
+        plan = (
+            plan
+            | {k: tuple(plan[k]) for k in ("gaps", "multipliers")}
+            | {k: tuple(map(tuple, plan[k])) for k in ("pairs", "directions", "slots")}
+        )
     if plan["experiment"] == "transmission":
         plan_type = TransmissionPlan
         plan = (
@@ -564,13 +681,19 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
     if not all(isinstance(parent, Run) for parent in parents):
         raise ValueError("Only a numerical run can be a parent")
     if manifest["kind"] == "run":
+        allocations = tuple(map(_allocation, manifest["allocations"]))
+        expanded = arrays.copy()
+        if allocations and isinstance(allocations[0].plan, SweepPlan):
+            routes = allocations[0].plan.routes
+            for name in ("amplitudes", "evidence"):
+                expanded[name] = arrays[name][:, routes]
         data = Run(
             id=object_id,
             store=store,
             parents=tuple(manifest["parents"]),
             sources=tuple(parent.store for parent in parents),
-            allocations=tuple(map(_allocation, manifest["allocations"])),
-            receipts=tuple(_receipt(r, arrays) for r in manifest["receipts"]),
+            allocations=allocations,
+            receipts=tuple(_receipt(r, expanded) for r in manifest["receipts"]),
         )
         _validate_for_publication(data)
         _check_ancestry(data, parents)
@@ -603,11 +726,12 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
                 method=manifest["method"],
                 kind=manifest["kind"],
             )
-        elif manifest["family"] in ("states", "resonances", "transmission"):
+        elif manifest["family"] in ("states", "resonances", "transmission", "sweep"):
             result = {
                 "states": StateResult,
                 "resonances": ResonanceResult,
                 "transmission": TransmissionResult,
+                "sweep": SweepResult,
             }[manifest["family"]]
             data = result(
                 unit=manifest["unit"],

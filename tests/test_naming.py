@@ -10,10 +10,9 @@ from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GUE, SYK
 from rmtpy.naming import format_number, grid_label, indices_label, number_token
-from rmtpy.simulations import ScatteringCorrelationsSimulation
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import format_coupling_label
-from tests.scattering_support import build_scattering_simulation
+from tests.scattering_support import sweep
 
 
 class NamingTests(unittest.TestCase):
@@ -40,18 +39,23 @@ class NamingTests(unittest.TestCase):
                         measurements=dict(fields=("energies",), coordinate="raw"),
                     )
                     paths.setdefault("spectral", set()).add(Path(spec.id))
-                    scattering = ScatteringCorrelationsSimulation(
-                        compound=compound,
-                        realizs=3,
-                        coupling_multipliers=(1.0,),
-                        correlation_indices=((0, 1, 0, 1),),
-                        epsilon_over_gamma_w=np.array([0.0, 1.0]),
-                        theory_epsilon_over_gamma_w=np.array([0.0, 1.0]),
+                    scattering = api.plan(
+                        ensemble,
+                        "correlations",
+                        sequence=ensemble.sequence,
+                        measurements=dict(
+                            fields=["amplitudes"],
+                            contacts=compound,
+                            coordinate="raw",
+                            multipliers=[1.0],
+                            pairs=[(0, 1, 0, 1)],
+                            units="energy",
+                        ),
                     )
+                    paths.setdefault("scattering", set()).add(Path(scattering.id))
                     for name, path in (
                         ("ensemble", ensemble.to_path),
                         ("compound", compound.to_path),
-                        ("scattering", scattering.to_path),
                     ):
                         self.assertIn(expected.as_posix(), path.as_posix())
                         self.assertFalse(
@@ -215,31 +219,13 @@ class NamingTests(unittest.TestCase):
                 _ = Data(output_subdirectory=invalid)
 
     def test_scattering_paths_omit_selection_jackknife_and_grid_levels(self) -> None:
-        simulation = attrs.evolve(
-            build_scattering_simulation(), inelastic_indices=((0, 1),)
-        )
-        parts = simulation.to_path.parts
-        self.assertIn("center_energy_p0", parts)
-        self.assertIn("absorption_p0", parts)
-        self.assertIn("inelastic_indices_0_1", parts)
-        self.assertFalse(any(part.startswith("jackknife_blocks_") for part in parts))
-        self.assertFalse(any(part.startswith("correlation_indices_") for part in parts))
-        self.assertFalse(any(part.startswith("epsilon_over_d_") for part in parts))
-        self.assertFalse(any(part.startswith("theory_epsilon_over_d_") for part in parts))
-        self.assertFalse(
-            any(
-                part.startswith("center_") and not part.startswith("center_energy_")
-                for part in parts
-            )
-        )
-        different = attrs.evolve(
-            simulation,
-            jackknife_blocks=3,
-            correlation_indices=((0, 0, 0, 0),),
-            epsilon_over_gamma_w=np.array([0.0, 0.25, 0.5]),
-            theory_epsilon_over_gamma_w=np.array([0.0, 0.01, 0.1, 0.25, 0.5]),
-        )
-        self.assertEqual(simulation.to_path, different.to_path)
-        self.assertNotEqual(
-            simulation.manifest.configuration, different.manifest.configuration
-        )
+        plan = sweep()
+        self.assertRegex(plan.id, r"^[a-f0-9]{64}$")
+        for other in (
+            sweep(gaps=(0.0, 0.25, 0.5)),
+            sweep(loss=0.2),
+            sweep(center=0.1),
+            sweep(pairs=((1, 2, 0, 1),)),
+        ):
+            self.assertNotEqual(plan.measurement_id, other.measurement_id)
+        self.assertEqual(plan.measurement_id, sweep(tile=1).measurement_id)

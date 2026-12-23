@@ -4,25 +4,17 @@ import itertools
 import tempfile
 import unittest
 from dataclasses import replace
-from pathlib import Path
 
-import attrs
 import numpy as np
 from scipy.special import gammaln
 
 from rmtpy import api
+from rmtpy.families import correlations
+from rmtpy.inference.grouped import jackknife
 from rmtpy.inference.transmission import deficit
-from rmtpy.simulations.scattering_correlations.fluctuation_statistics import (
-    inelastic_statistics,
-)
-from rmtpy.simulations.statistics import (
-    jackknife_statistics,
-    update_realization_cross_products,
-)
-from tests.scattering_support import build_scattering_simulation, sample_data
-from tests.support import assert_data_equal
-from tests.test_elastic_enhancement_factor import build as build_enhancement
+from rmtpy.simulations.statistics import jackknife_statistics
 from tests.test_elastic_enhancement_factor_statistics import data_for
+from tests.test_ordered_inference import analysis, physical
 from tests.test_transmission_coefficients import diagonal_fixture
 from tests.transmission_support import estimate, retained
 
@@ -46,32 +38,21 @@ def direct_gaussian_contraction(first, second):
 
 
 def fluctuation_summary(first, second):
-    mean = np.zeros((1, 6))
-    products = np.zeros((1, 21))
-    for count, (x, y) in enumerate(zip(first, second, strict=True)):
-        features = np.array([[x.real, x.imag, y.real, y.imag, abs(x) ** 2, abs(y) ** 2]])
-        update_realization_cross_products(features, mean, products, count)
-    return inelastic_statistics(mean, products, len(first))
+    return correlations.statistics(first, second)
 
 
 class ExactBiasTests(unittest.TestCase):
     def test_joint_gaussian_population_has_zero_mean_corrected_residual(self):
         rng = np.random.default_rng(719)
         trials, count = 12000, 20
-        mean, products = np.zeros((trials, 6)), np.zeros((trials, 21))
-        for index in range(count):
+        rows = []
+        for _ in range(count):
             x = (rng.normal(size=trials) + 0.4j * rng.normal(size=trials)) / 2
             y = 0.6 * x + (rng.normal(size=trials) + 1j * rng.normal(size=trials)) / 3
-            x, y = x + 0.3 + 0.1j, y - 0.2 + 0.15j
-            features = np.column_stack(
-                (x.real, x.imag, y.real, y.imag, abs(x) ** 2, abs(y) ** 2)
-            )
-            update_realization_cross_products(features, mean, products, index)
-        values = inelastic_statistics(mean, products, count)
-        residual, plugin = (
-            values["non_gaussian_residual"],
-            values["non_gaussian_residual_plugin"],
-        )
+            rows.append((x + 0.3 + 0.1j, y - 0.2 + 0.15j))
+        estimates = [fluctuation_summary(*trial) for trial in np.asarray(rows).T]
+        residual = np.array([z["residual"] for z in estimates])
+        plugin = np.array([z["residual_plugin"] for z in estimates])
         self.assertLess(abs(np.mean(residual)), 5 * np.std(residual) / np.sqrt(trials))
         self.assertLess(np.mean(plugin), -3 * np.std(plugin) / np.sqrt(trials))
 
@@ -105,9 +86,9 @@ class ExactBiasTests(unittest.TestCase):
             weight = np.prod(probabilities[list(choices)])
             first, second = states[list(choices)].T
             values = fluctuation_summary(first, second)
-            expected_g += weight * values["gaussian_cross_section"][0]
-            expected_residual += weight * values["non_gaussian_residual"][0]
-            expected_normal += weight * values["inelastic_correlation"][0]
+            expected_g += weight * values["gaussian"]
+            expected_residual += weight * values["residual"]
+            expected_normal += weight * values["normal"]
             measured, _ = deficit(first)
             expected_t += weight * measured[0]
         np.testing.assert_allclose(expected_g, target_gaussian, atol=2e-16)
@@ -128,16 +109,16 @@ class ExactBiasTests(unittest.TestCase):
                 values = fluctuation_summary(first, second)
                 expected = direct_gaussian_contraction(first, second)
                 np.testing.assert_allclose(
-                    values["gaussian_cross_section"][0], expected, rtol=2e-12, atol=1e-40
+                    values["gaussian"], expected, rtol=2e-12, atol=1e-40
                 )
 
     def test_sample_thresholds_and_unclipped_transmission(self):
         for n in range(4):
             values = fluctuation_summary(np.full(n, 0.2 + 0.1j), np.full(n, 0.4 - 0.1j))
-            self.assertTrue(np.isnan(values["gaussian_cross_section"][0]))
-            self.assertTrue(np.isnan(values["non_gaussian_residual"][0]))
+            self.assertTrue(np.isnan(values["gaussian"]))
+            self.assertTrue(np.isnan(values["residual"]))
             if n >= 2:
-                np.testing.assert_array_equal(values["gaussian_cross_section_plugin"], 0)
+                np.testing.assert_array_equal(values["gaussian_plugin"], 0)
         for n in (0, 1):
             transmission, _ = deficit(np.full(n, 0.5 + 0.1j))
             self.assertTrue(np.isnan(transmission[0]))
@@ -146,7 +127,7 @@ class ExactBiasTests(unittest.TestCase):
         self.assertEqual(plugin, 1.0)
         np.testing.assert_array_equal(error, 0.0)
         constant = fluctuation_summary(np.full(8, 0.2 + 0.1j), np.full(8, 0.4 - 0.1j))
-        np.testing.assert_array_equal(constant["non_gaussian_residual"], 0)
+        np.testing.assert_array_equal(constant["residual"], 0)
 
 
 class EnhancementBiasTests(unittest.TestCase):
@@ -163,6 +144,10 @@ class EnhancementBiasTests(unittest.TestCase):
         )
         expected = np.average(pseudo, axis=0, weights=weights)
         corrected, bias, error = jackknife_statistics(full, deleted, sizes, 7)
+        for i, value in enumerate(full):
+            observed, center, se = jackknife(value, deleted[:, i], sizes)
+            np.testing.assert_allclose(observed, pseudo[:, i])
+            np.testing.assert_allclose([center, se], [expected[i], error[i]])
         np.testing.assert_allclose(corrected, expected)
         np.testing.assert_allclose(bias, full - expected)
         np.testing.assert_allclose(
@@ -175,6 +160,7 @@ class EnhancementBiasTests(unittest.TestCase):
         deleted[0, 1] = np.nan
         corrected, bias, error = jackknife_statistics(full, deleted, sizes, 7)
         self.assertTrue(np.all(np.isnan([corrected[1], bias[1], error[1]])))
+        self.assertTrue(np.isnan(jackknife(full[1], deleted[:, 1], sizes)[1:]).all())
         for sizes, count in ((np.array([1, 1]), 2), (np.array([1, 0, 1]), 2)):
             self.assertTrue(
                 np.all(
@@ -218,6 +204,10 @@ class EnhancementBiasTests(unittest.TestCase):
         sizes = np.bincount(groups)
         deleted = np.array([ratio(z[:, groups != g]) for g in range(4)])
         corrected = jackknife_statistics(full, deleted, sizes, n)[0]
+        actual = np.array(
+            [jackknife(f, d, sizes)[1] for f, d in zip(full, deleted.T, strict=True)]
+        )
+        np.testing.assert_allclose(actual, corrected, rtol=1.0e-13, atol=1.0e-15)
         expected_corrected = 4 * expected_ratio(n) - sum(
             (1 - s / n) * expected_ratio(n - int(s)) for s in sizes
         )
@@ -232,66 +222,53 @@ class EnhancementBiasTests(unittest.TestCase):
 
 class BiasWorkflowTests(unittest.TestCase):
     def test_methods_are_recorded_in_manifests_and_archives(self):
-        simulations = (
-            attrs.evolve(build_scattering_simulation(realizs=6), compute_theory=False),
-            attrs.evolve(build_enhancement(degree=0, realizs=6), compute_theory=False),
-        )
-        for simulation in simulations:
-            simulation.execute()
-            methods = simulation.manifest.execution["statistics_methods"]
-            for data in simulation:
-                self.assertEqual(
-                    methods[str(data.to_path)], data.statistics_method_identifier
-                )
-            with tempfile.TemporaryDirectory() as root:
-                directory = simulation.save(root)
-                loaded = type(simulation).load(directory)
-                for first, second in zip(simulation, loaded, strict=True):
-                    assert_data_equal(self, first, second)
+        with tempfile.TemporaryDirectory() as root:
+            for kind in ("correlations", "enhancement"):
+                run = physical(root, kind)
+                data = analysis(run)
+                loaded = retained(run, data)
+                self.assertEqual(loaded.method, kind)
+                self.assertEqual(loaded.uncertainty, "delete_group")
+                self.assertEqual(loaded.details["estimators"], data.details["estimators"])
+                for key in data.payload:
+                    np.testing.assert_array_equal(loaded.payload[key], data.payload[key])
 
     def test_corrected_residual_error_requires_four_retained_draws(self):
         rng = np.random.default_rng(37)
         samples = (rng.normal(size=(6, 5, 2, 2)) + 1j * rng.normal(size=(6, 5, 2, 2))) / 5
-        for count in (4, 5):
-            d = sample_data(samples[:count], blocks=4)
-            self.assertTrue(np.all(np.isfinite(d.non_gaussian_residual)))
-            self.assertTrue(np.all(np.isnan(d.non_gaussian_standard_error)))
-        d = sample_data(samples, blocks=3)
-        self.assertTrue(np.all(np.isfinite(d.non_gaussian_standard_error)))
+        for count in (4, 5, 6):
+            for i in range(5):
+                d = correlations.statistics(
+                    samples[:count, 4 - i, 0, 1],
+                    samples[:count, i, 0, 1],
+                    groups=3 if count == 6 else 4,
+                )
+                self.assertTrue(np.isfinite(d["residual"]))
+                self.assertEqual(np.isfinite(d["residual_se"]), count == 6)
 
     def test_new_samples_invalidate_corrected_and_plugin_statistics(self):
-        rng = np.random.default_rng(3)
-        samples = (rng.normal(size=(9, 5, 4, 4)) + 1j * rng.normal(size=(9, 5, 4, 4))) / 8
-        enhancement = data_for(samples)
-        enhancement.accumulate_realization(samples[0])
-        self.assertFalse(enhancement.statistics_computed)
-        for name in (
-            "enhancement_factor",
-            "enhancement_factor_plugin",
-            "enhancement_bias_estimate",
-            "transmission_coefficients",
-            "transmission_coefficients_plugin",
-            "total_transmission_plugin",
-        ):
-            self.assertTrue(np.all(np.isnan(getattr(enhancement, name))), name)
-        enhancement.compute_statistics()
-        self.assertTrue(np.all(np.isfinite(enhancement.enhancement_factor)))
-        d = sample_data(samples[:, :, :2, :2])
-        d.accumulate_scattering(
-            samples[0, :, :2, :2],
-            first_indices=np.arange(4, -1, -1),
-            second_indices=np.arange(5),
-            center_index=2,
-            num_energies=5,
-        )
-        for name in (
-            "gaussian_cross_section",
-            "gaussian_cross_section_plugin",
-            "non_gaussian_residual",
-            "non_gaussian_residual_plugin",
-            "transmission_coefficients",
-        ):
-            self.assertTrue(np.all(np.isnan(getattr(d, name))), name)
+        with tempfile.TemporaryDirectory() as root:
+            for kind, fields in (
+                (
+                    "enhancement",
+                    ("F", "plugin", "bias", "T", "T_plugin", "sum_T", "sum_T_plugin"),
+                ),
+                (
+                    "correlations",
+                    ("gaussian", "gaussian_plugin", "residual", "residual_plugin", "T"),
+                ),
+            ):
+                first = physical(root, kind, indices=range(1, 9))
+                second = physical(root, kind, indices=[9])
+                old = analysis(first)
+                union = api.save(api.pool([second, first]), store=root)
+                with self.assertRaises(ValueError):
+                    api.attach(union, old)
+                current = analysis(union)
+                for key in fields:
+                    self.assertTrue(np.all(np.isfinite(current.values[key])))
+                    self.assertFalse(np.array_equal(old.values[key], current.values[key]))
+                    self.assertFalse(old.values[key].flags.writeable)
 
     def test_pooling_round_trips_and_method_compatibility(self):
         rng = np.random.default_rng(91)
@@ -315,48 +292,25 @@ class BiasWorkflowTests(unittest.TestCase):
                 api.attach(pooled, replace(merged, method="incompatible"))
             with self.assertRaises(ValueError):
                 api.attach(pooled, replace(merged, method="", calculation_digest=None))
-        factories = (
-            lambda x: sample_data(x[:, :, :2, :2]),
-            lambda x: data_for(x),
-        )
-        for factory in factories:
-            direct = factory(samples)
-            merged = factory(samples[:5])
-            merged.add_data_contribution(factory(samples[5:]))
-            merged.compute_statistics()
-            for name in direct._statistics:
-                # The unchanged covariance projection can leave sqrt(roundoff)
-                # in an identically zero imaginary standard error.
-                tolerance = 1e-10 if name == "imag_standard_error" else 1e-14
-                np.testing.assert_allclose(
-                    getattr(merged, name),
-                    getattr(direct, name),
-                    rtol=1e-10,
-                    atol=tolerance,
-                    equal_nan=True,
-                    err_msg=name,
-                )
-            with tempfile.TemporaryDirectory() as root:
-                merged.save(directory=root)
-                path = Path(root) / merged.to_path
-                restored = type(merged).load(path)
-                assert_data_equal(self, merged, restored)
-                with np.load(path, allow_pickle=False) as archive:
-                    payload = dict(archive)
-                del payload["statistics_method_identifier"]
-                np.savez(path, **payload)
-                with self.assertRaisesRegex(ValueError, "rerun"):
-                    type(merged).load(path)
-            other = factory(samples[5:])
-            object.__setattr__(other, "statistics_method_identifier", "incompatible")
-            with self.assertRaises(ValueError):
-                merged.add_data_contribution(other)
-            if hasattr(merged, "scattering_diagonal_norm_sum"):
+            for kind in ("correlations", "enhancement"):
+                first = physical(root, kind, indices=range(1, 6))
+                second = physical(root, kind, indices=range(6, 14))
+                direct = analysis(physical(root, kind, indices=range(1, 14)))
+                union = api.save(api.pool([second, first]), store=root)
+                merged = retained(union, analysis(union))
+                for key in direct.values:
+                    np.testing.assert_array_equal(merged.values[key], direct.values[key])
                 with self.assertRaises(ValueError):
-                    attrs.evolve(
-                        merged,
-                        scattering_diagonal_norm_sum=np.full(
-                            merged.num_open_channels, -1.0
+                    api.attach(union, replace(merged, method="incompatible"))
+                with self.assertRaises(ValueError):
+                    api.attach(union, replace(merged, method="", calculation_digest=None))
+                with self.assertRaises(ValueError):
+                    api.attach(
+                        union,
+                        replace(
+                            merged,
+                            values=merged.values
+                            | {"variance": -merged.values["variance"]},
                         ),
                     )
 
@@ -366,6 +320,6 @@ class BiasWorkflowTests(unittest.TestCase):
         samples[:, 0, 1, 1] = np.arange(6) / 20
         samples[0, 0, 0, 1] = 0.1
         d = data_for(samples, blocks=3)
-        self.assertTrue(np.isfinite(d.enhancement_factor_plugin[0, 0]))
-        self.assertTrue(np.isnan(d.enhancement_factor[0, 0]))
-        self.assertTrue(np.isnan(d.enhancement_standard_error[0, 0]))
+        self.assertTrue(np.isfinite(d["plugin"][0, 0]))
+        self.assertTrue(np.isnan(d["F"][0, 0]))
+        self.assertTrue(np.isnan(d["se"][0, 0]))

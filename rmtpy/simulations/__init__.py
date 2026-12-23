@@ -1,18 +1,4 @@
 from .base_simulation import Simulation, SimulationManifest
-from .elastic_enhancement_factor import (
-    ElasticEnhancementFactorSimulation,
-    load_elastic_enhancement_factor_simulation,
-    plot_elastic_enhancement_factor_simulation,
-    run_elastic_enhancement_factor_simulation,
-)
-from .scattering_correlations import (
-    ScatteringCorrelationsResult,
-    ScatteringCorrelationsSimulation,
-    load_scattering_correlations_simulation,
-    plot_scattering_correlations_simulation,
-    run_scattering_correlations_simulation,
-)
-from .theory_completion import compute_simulation_theory
 from .time_delay_statistics import (
     TimeDelayStatisticsResult,
     TimeDelayStatisticsSimulation,
@@ -22,21 +8,11 @@ from .time_delay_statistics import (
 )
 
 __all__ = [
-    "compute_simulation_theory",
-    "ElasticEnhancementFactorSimulation",
-    "load_elastic_enhancement_factor_simulation",
-    "plot_elastic_enhancement_factor_simulation",
-    "run_elastic_enhancement_factor_simulation",
     "Simulation",
     "SimulationManifest",
-    "ScatteringCorrelationsResult",
-    "ScatteringCorrelationsSimulation",
     "TimeDelayStatisticsResult",
     "TimeDelayStatisticsSimulation",
-    "load_scattering_correlations_simulation",
     "load_time_delay_statistics_simulation",
-    "plot_scattering_correlations_simulation",
     "plot_time_delay_statistics_simulation",
-    "run_scattering_correlations_simulation",
     "run_time_delay_statistics_simulation",
 ]

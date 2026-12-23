@@ -164,6 +164,7 @@ def generated(root, label, spec):
     manifest = spec.manifest
     script = folder / "job.slurm"
     measurements = dict(manifest.measurements)
+    measurements.pop("binding", None)
     if spec.plot_arguments:
         key = "power" if manifest.plan().experiment == "resonances" else "histogram"
         measurements[key] = spec.plot_arguments

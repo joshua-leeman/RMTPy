@@ -6,48 +6,13 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-import attrs
 import numpy as np
 
-from rmtpy import solves
-from rmtpy.compounds import CompoundEnsemble
-from rmtpy.ensembles import GOE
+from rmtpy import api, probes, solves
+from rmtpy.families.correlations import statistics
 from rmtpy.grids import refine_energy_grid_near_zero
-from rmtpy.scattering import VWZ, ComplexSeries, GUECorrelation, RealSeries
-from rmtpy.simulations import ScatteringCorrelationsSimulation
-from rmtpy.simulations.scattering_correlations import (
-    ScatteringCorrelationsData,
-)
-from tests.scattering_support import (
-    add_pair_sample,
-    build_scattering_simulation,
-    mock_references,
-)
-from tests.support import assert_data_equal, no_references, no_sampling
-
-type ComplexRealizations = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
-type ScatteringRealizations = np.ndarray[
-    tuple[int, int, int, int], np.dtype[np.complexfloating]
-]
-
-
-def accumulate_pairs(
-    first: ComplexRealizations, second: ComplexRealizations
-) -> ScatteringCorrelationsData:
-    data = ScatteringCorrelationsData(
-        num_open_channels=2,
-        epsilon_over_gamma_w=np.array([0.0, 0.5, 1.0]),
-        theory_epsilon_over_gamma_w=np.linspace(0, 1, 5),
-        correlation_indices=((0, 0, 1, 1),),
-        center_energy=0,
-        mean_level_spacing=0.1,
-    )
-    if len(first) != len(second):
-        raise ValueError("Sample counts differ.")
-    for index in range(len(first)):
-        add_pair_sample(data, first[index, :], second[index, :])
-    data.compute_statistics()
-    return data
+from rmtpy.scattering import RealSeries
+from tests.scattering_support import sweep
 
 
 def _notebook_scattering_grids(name: str) -> tuple[RealSeries, RealSeries]:
@@ -101,334 +66,201 @@ class NotebookGridTests(unittest.TestCase):
 
 
 class CorrelationStatisticsTests(unittest.TestCase):
-    def test_covariance_and_errors_match_independent_jackknife(self) -> None:
-        rng = np.random.default_rng(25)
-        first: ComplexRealizations = (
-            rng.normal(size=(17, 3)) + 1j * rng.normal(size=(17, 3)) + 2 + 3j
-        )
-        second: ComplexRealizations = (
-            0.3 * first + rng.normal(size=(17, 3)) + 1j * rng.normal(size=(17, 3))
-        )
-        data = accumulate_pairs(first, second)
-        centered_first = first - first.mean(axis=0)
-        centered_second = second - second.mean(axis=0)
-        expected = np.sum(centered_first * centered_second.conj(), axis=0) / 16
-        np.testing.assert_allclose(data.connected_correlation[0, :], expected, atol=1e-14)
-        leave_one_out: list[ComplexSeries] = []
-        for index in range(17):
-            left, right = (
-                np.delete(first, index, axis=0),
-                np.delete(second, index, axis=0),
-            )
-            centered_left = left - left.mean(axis=0)
-            centered_right = right - right.mean(axis=0)
-            leave_one_out.append(
-                np.sum(centered_left * centered_right.conj(), axis=0) / 15
-            )
-        estimates: ComplexRealizations = np.array(leave_one_out)
-        for part, errors in (
-            (estimates.real, data.real_standard_error),
-            (estimates.imag, data.imag_standard_error),
-        ):
-            centered = part - part.mean(axis=0)
-            squared_changes = np.sum(centered**2, axis=0)
-            jackknife = np.sqrt(16 / 17 * squared_changes)
-            np.testing.assert_allclose(errors[0, :], jackknife, rtol=2e-12, atol=1e-14)
+    def test_covariance_and_errors_match_independent_jackknife(self):
+        rng = np.random.default_rng(425)
+        x, y = rng.standard_normal((2, 12)) + 1j * rng.standard_normal((2, 12))
+        values = statistics(x, y, groups=4)
 
-        merged = accumulate_pairs(first[:5], second[:5])
-        merged.add_data_contribution(accumulate_pairs(first[5:], second[5:]))
-        merged.compute_statistics()
-        np.testing.assert_allclose(
-            merged.connected_correlation, data.connected_correlation, atol=1e-14
-        )
-        np.testing.assert_allclose(
-            merged.real_standard_error, data.real_standard_error, rtol=2e-12
-        )
-        np.testing.assert_allclose(
-            merged.imag_standard_error, data.imag_standard_error, rtol=2e-12
-        )
+        def direct(mask):
+            a, b = x[mask], y[mask]
+            return np.sum((a - a.mean()) * (b - b.mean()).conj()) / (len(a) - 1)
 
-    def test_insufficient_samples_zero_variance_and_reset(self) -> None:
-        for count in (0, 1, 2, 5):
-            data = accumulate_pairs(
-                np.full((count, 3), 1 + 2j), np.full((count, 3), 2 - 1j)
-            )
-            np.testing.assert_array_equal(data.connected_correlation, 0)
-            if count < 3:
-                self.assertTrue(np.all(np.isnan(data.real_standard_error)))
-                self.assertTrue(np.all(np.isnan(data.imag_standard_error)))
-            else:
-                np.testing.assert_array_equal(data.real_standard_error, 0)
-                np.testing.assert_array_equal(data.imag_standard_error, 0)
-            with patch.object(
-                type(data),
-                "reset_statistics",
-                autospec=True,
-                side_effect=type(data).reset_statistics,
-            ) as reset:
-                for _ in range(2):
-                    add_pair_sample(data, np.ones(3, complex), np.ones(3, complex))
-            reset.assert_called_once()
-            self.assertFalse(data.statistics_computed)
-            self.assertTrue(np.all(np.isnan(data.theory_correlation)))
+        group = np.arange(12) % 4
+        full = direct(group >= 0)
+        deleted = np.array([direct(group != i) for i in range(4)])
+        np.testing.assert_allclose(values["normal"], full, atol=1e-15)
+        np.testing.assert_allclose(values["deleted"], deleted, atol=1e-15)
+        for key, array in (("real", deleted.real), ("imag", deleted.imag)):
+            self.assertAlmostEqual(values[key + "_se"], array.std() * np.sqrt(3))
 
-    def test_weak_signal_uses_centered_accumulators(self) -> None:
-        fluctuations = np.arange(18).reshape(6, 3) * 1e-8
-        first: ComplexRealizations = 1 + fluctuations + 1j * fluctuations
-        data = accumulate_pairs(first, first)
-        expected = np.var(first.real, axis=0, ddof=1) + np.var(first.imag, axis=0, ddof=1)
-        np.testing.assert_allclose(
-            data.connected_correlation[0, :].real, expected, rtol=2e-9
-        )
-        np.testing.assert_allclose(data.connected_correlation.imag, 0, atol=1e-28)
+    def test_insufficient_samples_zero_variance_and_reset(self):
+        for n in range(1, 7):
+            data = statistics(np.zeros(n), np.ones(n))
+            self.assertEqual(np.isfinite(data["normal"]), n >= 2)
+            self.assertEqual(np.isfinite(data["residual"]), n >= 4)
+            if n >= 2:
+                self.assertEqual(data["normal"], 0)
+        self.assertEqual(statistics(np.array([-1j, 1j]), np.array([-1, 1]))["normal"], 2j)
+
+    def test_weak_signal_uses_centered_accumulators(self):
+        f = np.arange(18).reshape(6, 3) * 1.0e-8
+        for x in (1 + f + 1j * f).T:
+            c = statistics(x, x)["normal"]
+            np.testing.assert_allclose(c.real, x.var(ddof=1), rtol=2e-9)
+            self.assertEqual(c.imag, 0)
 
 
 class ScatteringSimulationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+
+    def saved(self, plan, indices=(1, 2, 3, 4, 5, 6)):
+        return api.save(api.sample(plan, indices=indices, workers=1), store=self.root)
+
     def test_shorter_interval_keeps_the_default_independent_theory_grid(self):
-        for endpoint in (0.1, 1.0, 5.5):
-            simulation = attrs.evolve(
-                build_scattering_simulation(),
-                epsilon_over_gamma_w=np.linspace(0.0, endpoint, 42),
-                theory_epsilon_over_gamma_w=None,
-            )
-            grid = simulation.theory_epsilon_over_gamma_w
-            base = np.linspace(0.0, endpoint, 101)
-            self.assertEqual(len(grid), 151)
-            self.assertTrue(np.all(np.isin(base, grid)))
-            extra = grid[~np.isin(grid, base)]
-            self.assertEqual(len(extra), 50)
-            self.assertTrue(np.all((extra > 0) & (extra < base[10])))
-            self.assertTrue(np.all(np.diff(grid) > 0))
-            self.assertEqual((grid[0], grid[-1]), (0.0, endpoint))
-            for data in simulation:
-                np.testing.assert_array_equal(data.theory_epsilon_over_gamma_w, grid)
-        for name in (
-            "scattering_correlations",
-            "all_simulations",
-        ):
-            _, notebook_grid = _notebook_scattering_grids(name)
-            np.testing.assert_array_equal(notebook_grid, grid)
+        r = self.saved(sweep(gaps=(0.0, 0.2)))
+        grid = np.linspace(0, 1, 9)
+        pred = api.predict(
+            r,
+            model=dict(law="optical", branch="GUE", gaps=grid, pairs=[(0, 1, 1, 2)]),
+            reference=None,
+        )
+        np.testing.assert_array_equal(pred.times, grid)
+        self.assertEqual(r.plan.gaps, (0.0, 0.2))
 
     def test_per_coupling_probes_use_theoretical_width_before_sampling(self):
-        simulation = attrs.evolve(
-            build_scattering_simulation(realizs=4),
-            coupling_multipliers=(0.3, 1.0),
-            compute_theory=False,
-        )
-        with patch.object(
-            solves,
-            "reactions",
-            autospec=True,
-            side_effect=solves.reactions,
-        ) as evaluate:
-            simulation.execute()
-        self.assertEqual(evaluate.call_count, 4)
-        widths = []
-        for data, route in zip(simulation, simulation.energy_routes, strict=True):
-            width = (
-                data.mean_level_spacing
-                * np.sum(data.theory_transmission_coefficients)
-                / (2 * np.pi)
-            )
-            widths.append(width)
-            local = simulation.energies[route]
-            np.testing.assert_allclose(
-                local[data.second_indices] - local[data.first_indices],
-                data.epsilon_over_gamma_w * width,
-            )
-            np.testing.assert_array_equal(
-                data.physical_separations, data.epsilon_over_gamma_w * width
-            )
-            self.assertTrue(data.transmission_theory_computed)
-            self.assertFalse(data.theory_computed)
-        self.assertNotEqual(*widths)
-        np.testing.assert_array_equal(
-            simulation.energies,
-            np.unique(
-                np.concatenate([simulation.energies[r] for r in simulation.energy_routes])
-            ),
+        p = sweep(gaps=(0.3, 0.0, -0.3, 0.3), tile=2)
+        with (
+            patch.object(probes, "bind", side_effect=AssertionError),
+            patch.object(solves, "amplitudes", wraps=solves.amplitudes) as calls,
+        ):
+            r = self.saved(p)
+        self.assertEqual(calls.call_count, len(p.probes) * 6)
+        self.assertEqual(len(p.probes), 6)
+        np.testing.assert_array_equal(r.amplitudes[:, :, 0], r.amplitudes[:, :, 2, ::-1])
+        np.testing.assert_array_equal(r.amplitudes[:, :, 0], r.amplitudes[:, :, 3])
+        np.testing.assert_allclose(
+            p.binding["gaps"], np.outer(p.binding["width"], p.gaps)
         )
 
     def test_ideal_and_closed_transmission_predictions_set_or_reject_the_scale(self):
-        from rmtpy.simulations.scattering_theory import ScatteringTheoryInputs
-        from rmtpy.theory.transmission_prediction import (
-            TransmissionPrediction,
+        p = sweep(contacts=np.eye(4, 3) * np.sqrt(6), multipliers=(1.0,))
+        np.testing.assert_allclose(p.binding["T"], np.ones((1, 3)))
+        self.assertAlmostEqual(
+            p.binding["width"][0], 3 * p.binding["spacing"] / (2 * np.pi)
         )
-
-        for transmission in (1.0, 0.0):
-            simulation = build_scattering_simulation()
-            count = simulation.compound.num_open_channels
-            inputs = ScatteringTheoryInputs(
-                prediction=TransmissionPrediction(
-                    mean_scattering_amplitudes=np.full(
-                        (count, 1), np.sqrt(1 - transmission), dtype=complex
-                    ),
-                    transmission_coefficients=np.full((count, 1), transmission),
-                    diagnostics=np.zeros((1, 8)),
-                    backend="diagonal",
-                ),
-                energy=0.0,
-            )
-            with patch(
-                "rmtpy.simulations.scattering_correlations.scattering_correlations_simulation.predict_scattering_inputs",
-                return_value=inputs,
-            ):
-                if transmission:
-                    simulation._prepare_sampling()
-                    data = next(iter(simulation))
-                    self.assertEqual(data.theory_weisskopf_estimate, count / (2 * np.pi))
-                    np.testing.assert_array_equal(
-                        data.physical_separations,
-                        data.epsilon_over_gamma_w * data.weisskopf_width,
-                    )
-                else:
-                    with self.assertRaisesRegex(ValueError, "positive and finite"):
-                        simulation._prepare_sampling()
+        with self.assertRaises(ValueError):
+            sweep(multipliers=(0.0,))
+        run = self.saved(sweep(multipliers=(0.0,), units="energy"))
+        np.testing.assert_array_equal(
+            run.amplitudes, np.broadcast_to(np.eye(3).ravel(), run.amplitudes.shape)
+        )
 
     def test_absorption_does_not_change_escape_scale(self):
-        base = attrs.evolve(build_scattering_simulation(realizs=3), compute_theory=False)
-        absorbing = attrs.evolve(base, absorption=0.8)
-        base.execute()
-        absorbing.execute()
-        np.testing.assert_array_equal(absorbing.energies.real, base.energies)
-        np.testing.assert_allclose(
-            absorbing.energies.imag, 0.8 * base.mean_level_spacing / (4 * np.pi)
+        a, b = sweep(), sweep(loss=0.6)
+        self.assertEqual(a.binding["width"], b.binding["width"])
+        self.assertAlmostEqual(
+            b.binding["shift"], 0.6 * b.binding["spacing"] / (4 * np.pi)
         )
-        for left, right in zip(base, absorbing, strict=True):
-            self.assertEqual(
-                left.theory_weisskopf_estimate, right.theory_weisskopf_estimate
-            )
+        self.assertNotEqual(a.measurement_id, b.measurement_id)
 
     def test_invalid_grids_and_unrepresentable_or_unsupported_probes(self):
-        for grid in (
-            [-1, 0, 1],
-            [0.1, 1],
-            [0, 0, 1],
-            [0, np.nextafter(5.5, np.inf)],
-            [0, np.nan],
-            [0, np.inf],
+        for options in (
+            dict(gaps=[]),
+            dict(loss=-1),
+            dict(gaps=[np.inf]),
+            dict(gaps=[0.0, True]),
+            dict(center=1.0, gaps=[1e-20]),
+            dict(gaps=[1e4]),
+            dict(pairs=[(0, 0, 0, 3)]),
+            dict(units="guess"),
         ):
-            for field in ("epsilon_over_gamma_w", "theory_epsilon_over_gamma_w"):
-                with self.subTest(grid=grid, field=field), self.assertRaises(ValueError):
-                    attrs.evolve(build_scattering_simulation(), **{field: grid})
-        with self.assertRaises(ValueError):
-            attrs.evolve(
-                build_scattering_simulation(), theory_epsilon_over_gamma_w=[0, 0.5]
-            )
-        ensemble = GOE(seed=123, num_majoranas=4)
-        small = attrs.evolve(
-            build_scattering_simulation(),
-            compound=CompoundEnsemble(ensemble=ensemble, num_open_channels=2),
-            center_energy=0.5 * ensemble.spectral_radius,
-            epsilon_over_gamma_w=[0, 5.5],
-            theory_epsilon_over_gamma_w=[0, 5.5],
-        )
-        with (
-            patch.object(
-                type(small.compound.ensemble),
-                "eigsys_stream",
-                side_effect=AssertionError("sampling started"),
-            ),
-            self.assertRaisesRegex(ValueError, "spectral support"),
-        ):
-            small.execute()
-        zero = build_scattering_simulation()
-        zero._prepare_sampling()
-        object.__setattr__(next(iter(zero)), "theory_weisskopf_estimate", 0.0)
-        with self.assertRaisesRegex(ValueError, "positive and finite"):
-            zero._rebuild_energy_routes()
+            with (
+                self.subTest(options=options),
+                self.assertRaises((TypeError, ValueError)),
+            ):
+                sweep(**options)
 
     def test_future_archives_omit_ratio_and_rotation_fields(self):
-        simulation = build_scattering_simulation(realizs=4)
-        with mock_references():
-            simulation.execute()
-        fields = attrs.fields_dict(type(next(iter(simulation))))
-        self.assertFalse(
-            any(
-                name.startswith(("theory_zero_", "theory_normalization_"))
-                for name in fields
-            )
+        r = self.saved(sweep())
+        path = Path(self.root) / "objects" / r.id
+        from rmtpy.records import canonical
+
+        manifest = json.loads((path / "manifest.json").read_bytes())
+        self.assertEqual(
+            set(manifest["inventory"]),
+            {"energies", "sequence", "valid", "index", "amplitudes", "evidence"},
         )
-        self.assertNotIn("normalization_reference", fields)
-        self.assertNotIn("normalization_reference", attrs.fields_dict(type(simulation)))
-        self.assertNotIn("real_imag_covariance", fields)
-        with tempfile.TemporaryDirectory() as root:
-            directory = simulation.save(root)
-            with np.load(
-                directory / next(iter(simulation)).to_path, allow_pickle=False
-            ) as archive:
-                self.assertEqual(
-                    set(archive.files) - {"__module__", "__qualname__"}, set(fields)
-                )
+        self.assertEqual(
+            np.load(path / "amplitudes.npy", allow_pickle=False).shape,
+            (6, len(r.plan.probes), 9),
+        )
+        self.assertEqual(
+            manifest["probe_routes"], json.loads(canonical(r.plan.routes.tolist()))
+        )
 
     def test_theory_grid_conversion_includes_zero_as_an_ordinary_point(self):
-        simulation = build_scattering_simulation(realizs=4)
-        with mock_references():
-            simulation.execute()
-        data = next(iter(simulation))
-        eps = data.theory_epsilon_over_gamma_w * data.theory_weisskopf_estimate
-        for t, cls in enumerate((VWZ, GUECorrelation)):
-            from tests.scattering_support import diagnostic_reference
-
-            model = cls(
-                transmissions=data.theory_transmission_coefficients,
-                mean_s=data.theory_mean_s,
-            )
-            expected = np.array([diagnostic_reference(model, e).value for e in eps])
-            np.testing.assert_allclose(
-                data.theory_correlation[t],
-                np.broadcast_to(expected, data.theory_correlation[t].shape),
-            )
+        r = self.saved(sweep(units="spacing", gaps=[-0.25, 0.0, 0.5]))
+        pred = api.predict(r, model=dict(law="optical", branch="GUE"), reference=None)
+        np.testing.assert_array_equal(pred.values["frequency"], [r.plan.gaps] * 2)
+        np.testing.assert_allclose(pred.values["energies"], r.plan.binding["energies"])
 
     def test_future_archives_restore_without_prediction_and_detect_changed_scale(self):
-        simulation = attrs.evolve(
-            build_scattering_simulation(realizs=4),
-            coupling_multipliers=(0.5, 1),
-            compute_theory=False,
-        )
-        simulation.execute()
-        with tempfile.TemporaryDirectory() as root:
-            destination = simulation.save(root)
-            with (
-                no_sampling(),
-                no_references(),
-                patch(
-                    "rmtpy.simulations.scattering_correlations.scattering_correlations_simulation.predict_scattering_inputs",
-                    side_effect=AssertionError("recomputed scale"),
-                ),
-            ):
-                restored = ScatteringCorrelationsSimulation.load(destination)
-            np.testing.assert_array_equal(restored.energies, simulation.energies)
-            for a, b in zip(simulation, restored, strict=True):
-                assert_data_equal(self, a, b)
-            data = next(iter(restored))
-            data.physical_separations[-1] *= 1.01
-            with self.assertRaisesRegex(ValueError, "sampling references"):
-                next(iter(simulation)).validate_contribution(data)
+        r = self.saved(sweep())
+        with patch.object(probes.placement, "solve", side_effect=AssertionError):
+            self.assertEqual(api.load(r.id, store=self.root).plan, r.plan)
+        from dataclasses import replace
+
+        b = r.plan.binding
+        b["width"][0] *= 1.01
+        with self.assertRaises(ValueError):
+            self.saved(replace(r.plan, probe_record=json.dumps(b)))
 
     def test_aggregation_and_deferred_theory_use_saved_scale(self):
-        from rmtpy.simulations import compute_simulation_theory
+        a, b = self.saved(sweep(), [1, 2]), self.saved(sweep(), [3, 4, 5])
+        with patch.object(probes, "bind", side_effect=AssertionError):
+            run = api.save(api.pool([b, a]), store=self.root)
+            result = api.predict(
+                run,
+                model=dict(law="self_consistent", branch="GUE", pairs=[(0, 1, 1, 2)]),
+                reference=None,
+            )
+            np.testing.assert_array_equal(
+                result.values["energies"], a.plan.binding["energies"]
+            )
+            self.assertEqual(
+                api.load(api.attach(run, result), store=self.root).parent_id, run.id
+            )
 
-        with tempfile.TemporaryDirectory() as root:
-            paths = []
-            for i in range(2):
-                simulation = attrs.evolve(
-                    build_scattering_simulation(realizs=4, seed=123 + i),
-                    compute_theory=False,
+    def test_attachment_rechecks_reference_slots_and_draw_membership(self):
+        from dataclasses import replace
+
+        run = self.saved(sweep())
+        good = self.saved(sweep("enhancement"))
+        missing = self.saved(
+            sweep("enhancement", slots=(), pairs=(), directions=((1, 0),))
+        )
+        partial = self.saved(sweep("enhancement"), range(2, 8))
+        shifted = self.saved(sweep("enhancement", loss=0.1))
+        estimate = api.estimate(
+            run,
+            statistic=dict(
+                kind="enhancement", directions=((0, 1),), contrast=(1, 0), reference=good
+            ),
+            uncertainty="delete_group",
+        )
+        key = api.attach(run, estimate)
+        for source in (missing, partial, shifted):
+            with self.assertRaises(ValueError):
+                api.attach(
+                    run,
+                    replace(
+                        estimate, reference_ids=(source.id,), calculation_digest=None
+                    ),
                 )
-                simulation.execute()
-                paths.append(simulation.save(Path(root) / f"job_{i}_outputs"))
-            with patch(
-                "rmtpy.simulations.scattering_correlations.scattering_correlations_simulation.predict_scattering_inputs",
-                side_effect=AssertionError("recomputed scale"),
-            ):
-                combined = ScatteringCorrelationsSimulation.aggregate(
-                    root, compute_theory=False
-                )
-                self.assertEqual(next(iter(combined)).realizs, 8)
-                with mock_references():
-                    completed = compute_simulation_theory(
-                        paths[0] / "manifest.json", replot=False
-                    )
-            self.assertTrue(next(iter(completed)).theory_computed)
-            self.assertTrue(np.all(np.isfinite(next(iter(completed)).theory_correlation)))
+        self.assertEqual(api.load(key, store=self.root).reference_ids, (good.id,))
+        with self.assertRaises(ValueError):
+            sweep(binding=run.plan.binding)
+
+        source = Path(self.root) / "objects" / good.id
+        hidden = Path(self.root) / "absent"
+        source.rename(hidden)
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            api.load(key, store=self.root)
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            api.attach(run, estimate)
+        np.testing.assert_array_equal(
+            api.load(run.id, store=self.root).amplitudes, run.amplitudes
+        )
+        hidden.rename(source)
+        self.assertEqual(api.attach(run, estimate), key)

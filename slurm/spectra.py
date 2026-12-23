@@ -12,7 +12,7 @@ from rmtpy import api, sampling
 from rmtpy.records import Observation, Plan, Receipt, canonical, digest
 from rmtpy.simulations.realizations import payload_hash
 
-from .configuration import ScientificSpec, SpectralRequest
+from .configuration import CONTACT_EXPERIMENTS, SWEEPS, ScientificSpec, SpectralRequest
 
 
 def assignment_id(job: dict) -> str:
@@ -40,9 +40,10 @@ def _layout(plan: Plan, count: int) -> dict:
             leakage=("draw", "time"),
         )
     sizes = dict(draw=count, level=d, basis=d, time=t)
-    if plan.experiment == "transmission":
-        axes["amplitudes"] = ("draw", "multiplier", "energy", "slot")
-        axes["evidence"] = ("draw", "multiplier", "energy", "diagnostic")
+    if plan.experiment in ("transmission", *SWEEPS):
+        grid = ("energy",) if plan.experiment == "transmission" else ("gap", "endpoint")
+        axes["amplitudes"] = ("draw", "multiplier", *grid, "slot")
+        axes["evidence"] = ("draw", "multiplier", *grid, "diagnostic")
         sizes.update(zip(axes["amplitudes"][1:], plan.amplitude_shape, strict=True))
         sizes["diagnostic"] = plan.evidence_shape[-1]
     if plan.experiment == "resonances":
@@ -172,7 +173,9 @@ def read_receipt(directory, job, rank, assigned, payloads, record, plan):
 def _plot(run, identifier, quantity):
     from matplotlib import pyplot as plt
 
-    if run.plan.experiment == "resonances":
+    if run.plan.experiment == "correlations":
+        figure, axis = plt.subplots(2, sharex=True, figsize=(8, 8), layout="constrained")
+    elif run.plan.experiment == "resonances":
         figure, axis = plt.subplots(figsize=(10, 6), layout="constrained")
     else:
         figure, axis = plt.subplots()
@@ -195,7 +198,14 @@ def _plot(run, identifier, quantity):
 
 
 def _save_estimate(run, spec: ScientificSpec) -> None:
-    if run.plan.experiment == "widths":
+    uncertainty = "delete_draw"
+    if run.plan.experiment in SWEEPS:
+        if not spec.plot:
+            return
+        uncertainty = "delete_group"
+        statistic = {"kind": run.plan.experiment, "groups": 3}
+        quantity = None
+    elif run.plan.experiment == "widths":
         if not spec.plot_arguments:
             return
         statistic = {"kind": "widths", **spec.plot_arguments}
@@ -220,7 +230,7 @@ def _save_estimate(run, spec: ScientificSpec) -> None:
             **spec.plot_arguments,
         }
         quantity = None
-    estimate = api.estimate(run, statistic=statistic, uncertainty="delete_draw")
+    estimate = api.estimate(run, statistic=statistic, uncertainty=uncertainty)
     identifier = api.attach(run, estimate)
     print(statistic["kind"].capitalize(), "estimate", identifier)
     if spec.plot:
@@ -262,7 +272,7 @@ def merge(
     private = Path(tempfile.mkdtemp(prefix=f".{workspace.name}.", dir=workspace.parent))
     offline = workspace.rename(private / "offline")
     try:
-        if plan.experiment in ("states", "widths", "resonances", "transmission"):
+        if plan.experiment in ("states", *CONTACT_EXPERIMENTS):
             _verify_publication(run, sample)
         reopened = api.load(run.id, store=spec.directory)
         if _contributions(reopened) != _contributions(sample):

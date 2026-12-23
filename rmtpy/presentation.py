@@ -10,6 +10,7 @@ from .records import (
     Prediction,
     ResonanceResult,
     StateResult,
+    SweepResult,
     TransmissionResult,
     WidthResult,
     validate_result,
@@ -38,15 +39,31 @@ def _mark_unavailable(axes, times, missing):
 
 
 def plot(
-    estimate: Estimate | StateResult | WidthResult | ResonanceResult | TransmissionResult,
+    estimate: Estimate
+    | StateResult
+    | WidthResult
+    | ResonanceResult
+    | TransmissionResult
+    | SweepResult,
     *,
     predictions: Iterable[
-        Prediction | StateResult | WidthResult | ResonanceResult | TransmissionResult
+        Prediction
+        | StateResult
+        | WidthResult
+        | ResonanceResult
+        | TransmissionResult
+        | SweepResult
     ],
     axes,
     quantity=None,
     **settings,
 ) -> tuple:
+    if isinstance(estimate, SweepResult):
+        from . import sweep_plots
+
+        return sweep_plots.plot(
+            estimate, axes=axes, predictions=predictions, quantity=quantity, **settings
+        )
     if isinstance(estimate, TransmissionResult):
         from . import transmission_plots
 
@@ -166,12 +183,20 @@ def export(
     | StateResult
     | WidthResult
     | ResonanceResult
-    | TransmissionResult,
+    | TransmissionResult
+    | SweepResult,
     *,
     selection: str,
     destination: str | Path,
+    **settings,
 ) -> None:
-    if isinstance(result, ResonanceResult | TransmissionResult):
+    if isinstance(result, SweepResult) and selection == "display":
+        from .sweep_plots import export_display
+
+        return export_display(result, destination, **settings)
+    if settings:
+        raise ValueError("Extra options apply only to display export")
+    if isinstance(result, ResonanceResult | TransmissionResult | SweepResult):
         from . import pole_plots
 
         return pole_plots.export(result, selection, destination)

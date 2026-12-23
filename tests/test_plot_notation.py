@@ -19,18 +19,11 @@ from rmtpy.simulations.resonance_statistics.resonance_histogram import (
     ResonanceHistogramPlot,
 )
 from rmtpy.simulations.resonance_statistics.wigner_time_delay import WignerTimeDelayPlot
-from rmtpy.simulations.scattering_correlations.scattering_correlations import (
-    ScatteringCorrelationsPlot,
-)
-from rmtpy.simulations.scattering_correlations.scattering_fluctuations import (
-    ScatteringFluctuationsPlot,
-)
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogram,
     TimeDelayHistogramPlot,
     UnfoldedTimeDelayHistogramPlot,
 )
-from tests.scattering_support import build_scattering_simulation, mock_references
 from tests.support import PlotTestCase, build_simulation
 from tests.test_partial_widths_statistics import estimate, width_plan
 
@@ -316,40 +309,20 @@ class PlotNotationTests(PlotTestCase):
         plt.close(plot.fig)
 
     def test_scattering_observables_use_center_energy_and_semicolon_arguments(self):
-        simulation = attrs.evolve(
-            build_scattering_simulation(),
-            center_energy=0.126,
-            absorption=0.2,
-            inelastic_indices=((0, 1),),
-        )
-        with mock_references():
-            simulation.execute()
-        data = simulation.results[1.0].data
-        for plot, label in (
-            (
-                ScatteringCorrelationsPlot(
-                    data=data, context=simulation.manifest, part="imag"
-                ),
-                r"$-\Lambda\,\operatorname{Im}\,C_{00;00}(\varepsilon)$",
-            ),
-            (
-                ScatteringFluctuationsPlot(
-                    data=data, context=simulation.manifest, observable="cross_section"
-                ),
-                r"$\Lambda^2\,C_\sigma(\varepsilon)$",
-            ),
-            (
-                ScatteringFluctuationsPlot(
-                    data=data, context=simulation.manifest, observable="non_gaussian"
-                ),
-                r"$\Lambda^2\,\delta_4(\varepsilon)$",
-            ),
-        ):
-            with patch.object(Plot, "finish_plot"):
-                plot.plot("unused")
-            self.assertEqual(plot.axes.ylabel, label)
-            self.assertIn("$E = 0.13$", plot.axes.title.split(": $S")[0])
-            self.assertIn(r"\gamma=0.2", plot.axes.title.split(": $S")[0])
-            self.assertEqual(plot.legend.labels[0], plot.monte_carlo_label())
-            self.assertIn(plot.simulation_statement(), plot.axes.title)
-            plt.close(plot.fig)
+        from rmtpy import api
+        from tests.scattering_support import measured
+
+        run = measured(center=0.126, loss=0.2)
+        for quantity in ("normal", "intensity", "residual"):
+            fig, ax = plt.subplots()
+            api.plot(
+                run,
+                axes=ax,
+                predictions=(),
+                quantity=quantity,
+                component="imag" if quantity == "normal" else "real",
+            )
+            self.assertIn("0.126", ax.get_title())
+            self.assertIn("(0, 1); (1, 2)", ax.get_ylabel())
+            self.assertTrue(ax.get_legend().get_texts())
+            plt.close(fig)

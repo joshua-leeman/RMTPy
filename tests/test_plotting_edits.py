@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 import numpy as np
 from matplotlib import pyplot as plt
-from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import FixedLocator
@@ -20,23 +19,17 @@ from rmtpy.simulations import (
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.base_plot import Plot
-from rmtpy.simulations.elastic_enhancement_factor import ElasticEnhancementFactorPlot
 from rmtpy.simulations.resonance_statistics.resonance_coefficients_histogram import (
     ResonanceCoefficientsHistogramPlot,
 )
 from rmtpy.simulations.resonance_statistics.width_histogram import (
     WidthHistogramPlot,
 )
-from rmtpy.simulations.scattering_correlations.scattering_correlations import (
-    ScatteringCorrelationsPlot,
-)
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
     UnfoldedTimeDelayHistogramPlot,
 )
-from tests.scattering_support import build_scattering_simulation
 from tests.support import PlotTestCase, build_simulation
-from tests.test_elastic_enhancement_factor import build as build_enhancement_simulation
 
 
 def save_stub(_figure: Figure, destination: str | Path, **_options: object) -> None:
@@ -133,19 +126,17 @@ class PlottingEditTests(PlotTestCase):
         np.testing.assert_array_equal(band.get_paths()[0].vertices, vertices)
 
     def test_positive_signed_correlation_keeps_its_lower_buffer(self):
-        simulation = build_scattering_simulation()
-        data = simulation.results[1.0].data
-        data.connected_correlation[0] = [0.2, 0.3, 0.4]
-        plot = ScatteringCorrelationsPlot(
-            data=data, context=simulation.manifest, show_uncertainty=False
-        )
-        with (
-            tempfile.TemporaryDirectory() as root,
-            patch.object(Figure, "savefig", new=save_stub),
-        ):
-            plot.plot(root)
-        self.assertEqual(plot.ax.get_yticks()[0], 0)
-        self.assertLess(plot.ax.get_ylim()[0], 0)
+        from matplotlib import pyplot as plt
+
+        from rmtpy import api
+        from tests.scattering_support import measured
+
+        data = measured(normal=np.array([0.2, 0.3, 0.4]))
+        fig, ax = plt.subplots()
+        api.plot(data, axes=ax, predictions=(), show_uncertainty=False)
+        self.assertLess(ax.get_ylim()[0], 0.6)
+        self.assertGreater(ax.get_ylim()[1], 1.2)
+        plt.close(fig)
 
     def test_coefficient_pdf_with_negative_abscissae_starts_at_zero(self):
         from tests.resonance_support import plot_data
@@ -176,32 +167,20 @@ class PlottingEditTests(PlotTestCase):
         self.assertAlmostEqual(
             np.array(axis.collections[0].get_segments())[:, :, 1].min(), -0.3
         )
-        enhancement = build_enhancement_simulation(degree=0)
-        enhancement.data.enhancement_factor[:] = 0.1
-        enhancement.data.enhancement_standard_error[:] = 0.4
-        plots = (
-            ElasticEnhancementFactorPlot(
-                data=enhancement.data, context=enhancement.manifest
-            ),
+        from matplotlib import pyplot as plt
+
+        from rmtpy import api
+        from tests.scattering_support import measured
+
+        data = measured("enhancement", F=0.1, se=0.4)
+        fig, ax = plt.subplots()
+        artist = api.plot(data, axes=ax, predictions=())[0]
+        self.assertLess(ax.get_ylim()[0], -0.3)
+        self.assertAlmostEqual(
+            np.asarray(artist.lines[2][-1].get_segments())[:, :, 1].min(), -0.3
         )
-        for plot in plots:
-            with (
-                tempfile.TemporaryDirectory() as root,
-                patch.object(Figure, "savefig", new=save_stub),
-            ):
-                plot.plot(root)
-            if plot._nonnegative_ordinate:
-                self.assertEqual(plot.ax.get_ylim()[0], 0)
-                self.assertEqual(plot.ax.get_yticks()[0], 0)
-            else:
-                self.assertLess(plot.ax.get_ylim()[0], -0.3)
-                self.assertLess(plot.ax.get_yticks()[0], 0)
-            self.assertGreater(plot.ax.get_ylim()[1], plot.ax.get_yticks()[-1])
-            endpoints = np.asarray(
-                cast(LineCollection, plot.ax.collections[0]).get_segments()
-            )
-            self.assertAlmostEqual(float(endpoints[:, :, 1].min()), -0.3)
-        np.testing.assert_array_equal(enhancement.data.enhancement_standard_error, 0.4)
+        np.testing.assert_array_equal(data.values["se"], 0.4)
+        plt.close(fig)
 
     def test_pole_width_heights_are_pdf_values_without_changing_saved_data(self):
         from tests.resonance_support import plot_data

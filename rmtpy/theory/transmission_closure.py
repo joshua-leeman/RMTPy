@@ -84,6 +84,7 @@ def solve_transmission_closure(
     channel_indices: tuple[int, ...] | None = None,
     reduce_sectors: bool = True,
     reference_model: Literal["ensemble"] = "ensemble",
+    _audit=None,
     _algebra: ApertureAlgebra | DiagonalAperture | None = None,
 ) -> TransmissionPrediction:
     energies, indices = prediction_arguments(energies, compound, channel_indices)
@@ -101,7 +102,11 @@ def solve_transmission_closure(
         from .gaussian_transmission import solve_gaussian_transmission
 
         return solve_gaussian_transmission(
-            energies=energies, compound=compound, channel_indices=indices, algebra=algebra
+            energies=energies,
+            compound=compound,
+            channel_indices=indices,
+            algebra=algebra,
+            audit=_audit,
         )
     transform = ReferenceTransform(compound.ensemble)
     variance = algebra.variance
@@ -130,7 +135,9 @@ def solve_transmission_closure(
         19, math.ceil(math.log(initial_absorption / 1e-10) / math.log(5)) + 4
     )
     for energy in sorted({abs(float(value)) for value in scaled}):
-        cache[energy] = solver.refine_energy(energy, initial_absorption, max_stages)
+        cache[energy] = solver.refine_energy(
+            energy, initial_absorption, max_stages, audit=_audit
+        )
     for j, energy in enumerate(cast(list[float], scaled.tolist())):
         amplitudes, values, row = cache[abs(energy)]
         mean[:, j] = (
@@ -172,7 +179,7 @@ class _ClosureSolver:
         self.energy_seeds: OrderedDict[tuple[float, int], ComplexArray] = OrderedDict()
 
     def refine_energy(
-        self, energy: float, initial_absorption: float, max_stages: int
+        self, energy: float, initial_absorption: float, max_stages: int, *, audit=None
     ) -> tuple[ComplexArray, RealArray, RealArray]:
         self.iteration_count = 0
         depth = self.transform.depth
@@ -193,7 +200,17 @@ class _ClosureSolver:
             solution, error = self.continue_solve(
                 energy, absorption, depth, initial, previous_absorption
             )
-            matrix, _ = self.decode(solution)
+            matrix, zeta = self.decode(solution)
+            if audit is not None:
+                audit(
+                    self.algebra,
+                    matrix,
+                    energy,
+                    absorption,
+                    depth,
+                    zeta,
+                    self.iteration_count,
+                )
             b = self.algebra.contraction(matrix)
             t = -2 * b.imag - np.abs(b) ** 2
             if previous_t is not None and previous_b is not None:
@@ -212,7 +229,18 @@ class _ClosureSolver:
                         refined, refined_error = self.solve(
                             energy, absorption, depth * 2, solution
                         )
-                        refined_b = self.algebra.contraction(self.decode(refined)[0])
+                        refined_matrix, refined_zeta = self.decode(refined)
+                        if audit is not None:
+                            audit(
+                                self.algebra,
+                                refined_matrix,
+                                energy,
+                                absorption,
+                                depth * 2,
+                                refined_zeta,
+                                self.iteration_count,
+                            )
+                        refined_b = self.algebra.contraction(refined_matrix)
                         refined_t = cast(
                             RealArray, -2 * refined_b.imag - np.abs(refined_b) ** 2
                         )
