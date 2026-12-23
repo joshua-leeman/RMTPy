@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from rmtpy import api, contacts, probes
+from rmtpy import api, contacts, probes, sampling
 from rmtpy.compounds import PoissonCompoundEnsemble
 from rmtpy.ensembles import GOE, GUE, Poisson
 from rmtpy.plans import generation_for
@@ -43,29 +43,92 @@ def plan(source, opening, **options):
     )
 
 
+GROUPED_FAILURE = "controlled poisson-groups failure"
+
+
+def fail_grouped(solver, *, energies, channel_indices=None):
+    assert solver.algebra.backend == "poisson-groups"
+    np.testing.assert_array_equal(energies, [0.0])
+    raise RuntimeError(GROUPED_FAILURE)
+
+
+def check_center(p, *, forced):
+    probes.validate(p)
+    b = p.binding
+    (trace,) = b["solvers"]
+    assert b["law"] == "self_consistent" and b["units"] == "width"
+    assert b["spacing"] == 2 and b["shift"] == b["center"] == 0
+    assert trace["requested"] == "poisson-groups"
+    assert trace["model"] == "ensemble-transmission-v5"
+    eta = trace["validation"]["eta"]
+    assert 0 < eta <= 1.0e-9
+    if forced:
+        assert trace["failure"] == GROUPED_FAILURE
+    if trace["failure"]:
+        assert trace["effective"] == "diagonal"
+        stages = trace["stages"]
+        assert len(stages) >= 2 and stages[-1]["eta"] == eta
+        assert stages[0]["eta"] > eta
+    else:
+        assert trace["effective"] == "poisson-groups" and not trace["stages"]
+
+    lo, hi = 0.0, 1.0
+    for _ in range(70):
+        z = (lo + hi) / 2
+        g = np.arctan2(1.0, z)
+        d = eta - z + 1 / g - g / 27
+        u, v = (2 / (a + np.sqrt(a * a + 4 / 27)) for a in (d + 0.125, d))
+        if (u + 3 * v) / 4 > g:
+            hi = z
+        else:
+            lo = z
+    assert abs((u + 3 * v) / 4 - g) < 1.0e-14
+    t = 1 - (1 - u / 4) ** 2
+    width = 2 * t / np.pi
+    gaps = np.array([[0.0, width / 2, width]])
+    for actual, expected in (
+        (b["T"], [[t, t]]),
+        (b["width"], [width]),
+        (b["gaps"], gaps),
+        (b["energies"], np.stack([-gaps / 2, gaps / 2], axis=-1)),
+    ):
+        np.testing.assert_allclose(actual, expected, atol=2.0e-13, rtol=0)
+    return trace
+
+
 class PlacementTests(unittest.TestCase):
+    def test_natural_grouped_center_and_bound_energies(self):
+        compound = paired()
+        with patch.object(sampling, "draw", side_effect=AssertionError) as draw:
+            try:
+                direct = PreparedTransmission(compound).predict(energies=np.array([0.0]))
+            except RuntimeError as error:
+                self.assertTrue(str(error))
+                direct = None
+            p = plan(compound.ensemble, compound)
+            trace = check_center(p, forced=False)
+            if direct is not None:
+                self.assertEqual(direct.backend, trace["requested"])
+                np.testing.assert_allclose(
+                    direct.transmission_coefficients.T,
+                    p.binding["T"],
+                    rtol=0,
+                    atol=2.0e-13,
+                )
+            draw.assert_not_called()
+
     def test_grouped_failure_and_verified_full_continuation(self):
         compound = paired()
-        with self.assertRaisesRegex(
-            RuntimeError, "eta=0.5.*poisson-groups.*iterations=12"
+        with (
+            patch.object(PreparedTransmission, "predict", fail_grouped),
+            patch.object(sampling, "draw", side_effect=AssertionError) as draw,
         ):
-            PreparedTransmission(compound).predict(energies=np.array([0.0]))
-        p = plan(compound.ensemble, compound)
-        b = p.binding
-        trace = b["solvers"][0]
-        self.assertIn("iterations=12", trace["failure"])
-        self.assertEqual(trace["effective"], "diagonal")
-        self.assertAlmostEqual(trace["validation"]["eta"], 4.096e-10, places=21)
-        np.testing.assert_allclose(b["T"], 0.5625419586319858, atol=2e-13, rtol=0)
-        np.testing.assert_allclose(
-            np.array(b["gaps"]) / b["spacing"],
-            [[0, 0.08953133341287703, 0.17906266682575406]],
-            atol=2e-13,
-            rtol=0,
-        )
+            p = plan(compound.ensemble, compound)
+            draw.assert_not_called()
         with patch.object(placement, "solve", side_effect=AssertionError):
-            probes.validate(p)
-            b["solvers"][0]["stages"][2]["residual"] = 0.05
+            check_center(p, forced=True)
+            b = p.binding
+            b["solvers"][0]["stages"][-1]["residual"] = 0.05
             with self.assertRaises(ValueError):
                 probes.validate(replace(p, probe_record=json.dumps(b)))
 
@@ -96,10 +159,12 @@ class PlacementTests(unittest.TestCase):
         compound = paired()
         original = transmission_closure._ClosureSolver.continue_solve
         for failure in ("branch", "residual", "normalization", "unavailable"):
+            seen = []
 
-            def corrupt(self, *args, mode=failure):
-                vector, error = original(self, *args)
+            def corrupt(self, *args, mode=failure, seen=seen, **kwargs):
+                vector, error = original(self, *args, **kwargs)
                 if self.algebra.backend == "diagonal":
+                    seen.append(mode)
                     vector = vector.copy()
                     if mode == "branch":
                         vector[-1] = vector[-1].conjugate()
@@ -114,20 +179,27 @@ class PlacementTests(unittest.TestCase):
 
             with (
                 self.subTest(failure=failure),
+                patch.object(PreparedTransmission, "predict", fail_grouped),
                 patch.object(
                     transmission_closure._ClosureSolver, "continue_solve", corrupt
                 ),
                 patch("rmtpy.draws.draw", side_effect=AssertionError),
-                self.assertRaisesRegex(RuntimeError, "poisson-groups.*Full solve"),
+                patch.object(sampling, "draw", side_effect=AssertionError) as draw,
             ):
-                plan(compound.ensemble, compound)
+                with self.assertRaises(RuntimeError) as raised:
+                    plan(compound.ensemble, compound)
+                self.assertIn(GROUPED_FAILURE, str(raised.exception))
+                self.assertIn("Full solve", str(raised.exception))
+                self.assertTrue(seen)
+                draw.assert_not_called()
 
     def test_independent_physical_and_spacing_order(self):
         c = paired()
         x = (1.0, -0.25, 0.0, 1.0, -1.0)
-        with patch.object(placement, "solve", side_effect=AssertionError):
+        with patch.object(placement, "solve", side_effect=AssertionError) as solve:
             fixed = plan(c.ensemble, c, units="energy", gaps=x, center=0.2, loss=0.6)
             p = plan(c.ensemble, c, units="spacing", gaps=x, center=0.2, loss=0.6)
+            solve.assert_not_called()
         for value, scale in ((fixed, 1.0), (p, 2.0)):
             b = value.binding
             np.testing.assert_array_equal(b["gaps"], [np.multiply(scale, x)])

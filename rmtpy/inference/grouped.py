@@ -1,5 +1,5 @@
 from fractions import Fraction
-from math import fsum, hypot, nan
+from math import nan
 
 import numpy as np
 
@@ -40,21 +40,86 @@ def reductions(labels, sizes, moments, *samples):
         yield n - int(size), unit, tuple(a - b for a, b in zip(total, group, strict=True))
 
 
-def _wide_jackknife(full, values, counts):
-    n = sum(map(int, counts))
-    points = []
-    for size, x in zip(counts, values, strict=True):
-        points.append(
-            Fraction(full)
-            + Fraction(n - int(size), int(size)) * (Fraction(full) - Fraction(x))
-        )
-    mean = sum(int(m) * p for m, p in zip(counts, points, strict=True)) / n
-    variance = sum(
-        int(m) * (p - mean) ** 2 for m, p in zip(counts, points, strict=True)
-    ) / (n * (len(counts) - 1))
-    return _ratio(mean.numerator, mean.denominator), _root(
-        variance.numerator, variance.denominator
+def ratio(numerator, denominator):
+    return Fraction(numerator, denominator) if denominator else None
+
+
+def number(x):
+    return _ratio(x.numerator, x.denominator) if x is not None else nan
+
+
+def subtract(x, y):
+    return x - y if x is not None and y is not None else None
+
+
+def _error(variance):
+    return (
+        _root(variance.numerator, variance.denominator) if variance is not None else nan
     )
+
+
+def _pairwise_sum(terms):
+    values = list(terms)
+    while len(values) > 1:
+        pairs = iter(values)
+        values = [left + next(pairs, 0) for left in pairs]
+    return values[0]
+
+
+class DeleteGroups:
+    def __init__(self, full, deleted, sizes):
+        self.full = full
+        self.sizes = tuple(map(int, sizes))
+        self.deleted = tuple(
+            x if m else None for m, x in zip(self.sizes, deleted, strict=True)
+        )
+        n = sum(self.sizes)
+        self.pseudo = tuple(
+            full + (n - m) * (full - x) / m
+            if full is not None and x is not None
+            else None
+            for m, x in zip(self.sizes, self.deleted, strict=True)
+        )
+        occupied = [(m, p) for m, p in zip(self.sizes, self.pseudo, strict=True) if m]
+        self.center = None
+        if len(occupied) >= 3 and all(p is not None for _, p in occupied):
+            self.center = _pairwise_sum(m * p for m, p in occupied) / n
+        self.divisor = n * (len(occupied) - 1)
+
+    def covariance(self, other):
+        if self.sizes != other.sizes:
+            raise ValueError("Reestimate with the same deletion sizes")
+        if self.center is None or other.center is None:
+            return None
+        product = _pairwise_sum(
+            m * x * y
+            for m, x, y in zip(self.sizes, self.pseudo, other.pseudo, strict=True)
+            if m
+        )
+        return (product - sum(self.sizes) * self.center * other.center) / self.divisor
+
+    @property
+    def deviations(self):
+        if self.center is None:
+            return np.full(len(self.sizes), nan)
+        a, b = self.center.as_integer_ratio()
+        return np.array(
+            [
+                _ratio(p.numerator * b - p.denominator * a, p.denominator * b)
+                if p is not None
+                else nan
+                for p in self.pseudo
+            ]
+        )
+
+    @property
+    def se(self):
+        return _error(self.covariance(self))
+
+    def write(self, data, prefix):
+        data[prefix + "se"] = self.se
+        data[prefix + "pseudovalues"] = np.array(list(map(number, self.pseudo)))
+        data[prefix + "deviations"] = self.deviations
 
 
 def jackknife(full, deleted, sizes):
@@ -66,29 +131,12 @@ def jackknife(full, deleted, sizes):
         or np.any(sizes < 0)
     ):
         raise ValueError("Expected nonnegative deletion sizes")
-    valid = sizes > 0
-    n = int(sizes.sum())
-    weights = sizes[valid] / n
-    values = np.asarray(deleted)[valid]
-    pseudo = np.full(len(sizes), nan)
-    with np.errstate(all="ignore"):
-        pseudo[valid] = full + (1 - weights) / weights * (full - values)
-    pseudo[~np.isfinite(pseudo)] = nan
-    if len(weights) < 3 or not np.isfinite(full) or not np.isfinite(values).all():
-        return pseudo, nan, nan
-    selected = pseudo[valid]
-    if not np.isfinite(selected).all():
-        return pseudo, *_wide_jackknife(full, values, sizes[valid])
-    scale = max(abs(selected))
-    if not scale:
-        return pseudo, 0.0, 0.0
-    if scale > np.finfo(float).max / 4 or scale < np.finfo(float).tiny:
-        return pseudo, *_wide_jackknife(full, values, sizes[valid])
-    mean = fsum(selected * weights)
-    displacement = selected - selected[0]
-    centered = displacement - fsum(displacement * weights)
-    error = hypot(*(centered * np.sqrt(weights / (len(weights) - 1))))
-    return pseudo, mean, error
+
+    def fraction(x):
+        return Fraction(x) if np.isfinite(x) else None
+
+    summary = DeleteGroups(fraction(full), map(fraction, deleted), sizes)
+    return np.array(list(map(number, summary.pseudo))), number(summary.center), summary.se
 
 
 def covariance(first, second, labels, reference_labels):
@@ -108,34 +156,36 @@ def covariance(first, second, labels, reference_labels):
     return _ratio(n * xy - sx * sy, n * n * (len(x) - 1) * a.denominator * b.denominator)
 
 
-def difference(a, b, *, independent, conditional, enhancement):
-    name = "F" if enhancement else "normal"
-    x, y = a[name], b[name]
-    result = dict(difference=x - y)
-    if enhancement:
-        result["difference_plugin"] = a["plugin"] - b["plugin"]
-    for part in ("",) if enhancement else ("real", "imag"):
-        key = f"{part}_se" if part else "se"
-        delta = "difference_" + key
+def difference(left, right, *, independent, conditional, enhancement):
+    a, first = left
+    b, second = right
+    result = {}
+    points = []
+    parts = ("",) if enhancement else ("real_", "imag_")
+    for part, x, y in zip(parts, first, second, strict=True):
+        prefix = "difference_" + part
+        if enhancement:
+            x, y = x.aligned(y)
+        full = subtract(x.full, y.full)
+        point = subtract(x.center, y.center) if enhancement else full
+        points.append(number(point))
+        if enhancement:
+            result["difference_plugin"] = number(full)
+            result["difference_available"] = point is not None
+            result["difference_zero_denominator"] = full is None
         if conditional or independent:
-            se = a[key] if conditional else hypot(a[key], b[key])
-            result[delta] = se if np.isfinite(x - y) else nan
+            variance = x.covariance(x)
+            if not conditional:
+                other = y.covariance(y)
+                variance = variance + other if None not in (variance, other) else None
+            result[prefix + "se"] = _error(variance) if point is not None else nan
         else:
+            deleted = tuple(map(subtract, x.deleted, y.deleted, strict=True))
+            paired = DeleteGroups(full, deleted, x.sizes)
+            paired.write(result, prefix)
             if enhancement:
-                point, deleted = result["difference_plugin"], a["deleted"] - b["deleted"]
-            else:
-                point = getattr(x - y, part)
-                deleted = getattr(a["deleted"] - b["deleted"], part)
-            pseudo, center, error = jackknife(point, deleted, a["sizes"])
-            result[delta] = error
-            if enhancement:
-                result.update(
-                    difference=center,
-                    difference_deleted=deleted,
-                    difference_pseudovalues=pseudo,
-                )
-            else:
-                result[f"difference_{part}_pseudovalues"] = pseudo
+                result["difference_deleted"] = np.array(list(map(number, deleted)))
+    result["difference"] = points[0] if enhancement else complex(*points)
     for prefix, sample in (("difference_", a), ("reference_", b)):
         for key in ("retained", "labels", "sizes"):
             result[prefix + key] = sample[key]

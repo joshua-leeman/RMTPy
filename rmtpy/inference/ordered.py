@@ -1,3 +1,4 @@
+from fractions import Fraction
 from math import nan, tau
 
 import numpy as np
@@ -61,14 +62,17 @@ def _tile(plan, amplitudes, m, k, channels, reverse):
     return x, y
 
 
-def _contrast(statistics, groups, left, right, independent, conditional, enhancement):
+def _contrast(statistics, groups, arms, independent, conditional, enhancement):
+    (left, first), (right, second) = arms
     if not independent:
         mask = np.isfinite((*left, *right)).all(axis=0)
-        left = tuple(np.where(mask, x, nan) for x in left)
-        right = tuple(np.where(mask, x, nan) for x in right)
+        if not np.array_equal(first[0]["labels"] >= 0, mask):
+            first = statistics(*(np.where(mask, x, nan) for x in left), groups=groups)
+        if not np.array_equal(second[0]["labels"] >= 0, mask):
+            second = statistics(*(np.where(mask, x, nan) for x in right), groups=groups)
     return grouped.difference(
-        statistics(*left, groups=groups),
-        statistics(*right, groups=groups),
+        first,
+        second,
         independent=independent,
         conditional=conditional,
         enhancement=enhancement,
@@ -90,11 +94,11 @@ def _central_amplitude(n, scales, moments):
     for correction in (1, 0):
         count = n * (n - correction)
         numerator = deficit_numerator(count, d * d, a, b, square, correction)
-        series.append(_ratio(numerator, count * d * d))
+        series.append(grouped.ratio(numerator, count * d * d))
     return series
 
 
-def _center(plan, amplitudes, groups, values, axes, units):
+def _center(plan, amplitudes, groups, values, axes, units, ratios):
     if 0.0 not in plan.gaps:
         return
     slots = plan.slots
@@ -104,7 +108,7 @@ def _center(plan, amplitudes, groups, values, axes, units):
     mean = np.empty((nm, len(slots)), complex)
     variance = np.empty_like(mean.real)
     retained = np.zeros_like(mean.real, dtype=int)
-    diagonal = np.full((groups + 1, nm, channels, 2), nan)
+    diagonal = np.empty((groups + 1, nm, channels, 2), dtype=object)
     sizes = np.empty((groups, nm), int)
     labels = np.empty(S.shape[:2], int)
     complete = all((i, i) in slots for i in range(channels))
@@ -122,12 +126,15 @@ def _center(plan, amplitudes, groups, values, axes, units):
             moments = grouped.reductions(
                 data["labels"], data["sizes"], _moments, entries[:, j]
             )
-            mean[m, j], variance[m, j], *_ = _central_amplitude(*next(moments))
+            mean[m, j], variance[m, j], *full = _central_amplitude(*next(moments))
             if a == b and complete:
-                moments = grouped.reductions(
-                    labels[:, m], sizes[:, m], _moments, entries[:, j]
-                )
-                diagonal[:, m, a] = [_central_amplitude(*row)[2:] for row in moments]
+                if not np.array_equal(labels[:, m], data["labels"]):
+                    moments = grouped.reductions(
+                        labels[:, m], sizes[:, m], _moments, entries[:, j]
+                    )
+                    full = _central_amplitude(*next(moments))[2:]
+                diagonal[0, m, a] = full
+                diagonal[1:, m, a] = [_central_amplitude(*row)[2:] for row in moments]
 
     def add(key, data, *dims, unit="1"):
         values[key] = data
@@ -142,34 +149,44 @@ def _center(plan, amplitudes, groups, values, axes, units):
     add("T_labels", labels, "draw", "multiplier")
     add("T_sizes", sizes, "group", "multiplier", unit="draws")
     for j, suffix in enumerate(("", "_plugin")):
-        fields = dict(T=diagonal[..., j], sum_T=diagonal[..., j].sum(axis=-1))
-        fields["mean_T"] = fields["sum_T"] / channels
+        entries = diagonal[..., j]
+        totals = np.empty(entries.shape[:2], dtype=object)
+        for idx in np.ndindex(totals.shape):
+            row = entries[idx]
+            totals[idx] = sum(row) if None not in row else None
+        scales = dict(sum_T=1, mean_T=Fraction(1, channels))
         if (spacing := plan.binding["spacing"]) is not None:
-            fields["width"] = fields["sum_T"] * (spacing / tau)
-        for field, series in fields.items():
+            scales["width"] = Fraction(spacing) / Fraction(tau)
+        for field in ("T", *scales):
             key = field + suffix
             dims = ["multiplier"] + (["channel"] if field == "T" else [])
-            error = np.empty(series.shape[1:])
-            pseudo = np.empty_like(series[1:])
-            for idx in np.ndindex(error.shape):
+            series = entries if field == "T" else totals
+            points = np.empty(series.shape[1:])
+            error = np.empty_like(points)
+            pseudo = np.empty(series[1:].shape)
+            deviations = np.empty_like(pseudo)
+            if field == "mean_T" and ratios:
+                joint = np.full(values["F"].shape, nan)
+            for idx in np.ndindex(points.shape):
+                m = idx[0]
                 data = series[(slice(None), *idx)]
-                pseudo[(slice(None), *idx)], _, error[idx] = grouped.jackknife(
-                    data[0], data[1:], sizes[:, idx[0]]
-                )
+                if field != "T":
+                    data = [v * scales[field] if v is not None else None for v in data]
+                summary = grouped.DeleteGroups(data[0], data[1:], sizes[:, m])
+                points[idx] = grouped.number(summary.full)
+                error[idx] = summary.se
+                pseudo[(slice(None), *idx)] = list(map(grouped.number, summary.pseudo))
+                deviations[(slice(None), *idx)] = summary.deviations
+                if field == "mean_T" and ratios:
+                    for i in range(joint.shape[1]):
+                        if np.array_equal(labels[:, m], values["labels"][:, m, i]):
+                            joint[m, i] = grouped.number(summary.covariance(ratios[m, i]))
             unit = "E" if field == "width" else "1"
-            add(key, series[0], *dims, unit=unit)
+            add(key, points, *dims, unit=unit)
             add(key + "_se", error, *dims, unit=unit)
             add(key + "_pseudovalues", pseudo, "group", *dims, unit=unit)
-            if field == "mean_T" and "F" in values:
-                joint = np.full(values["F"].shape, nan)
-                for m, i in np.ndindex(joint.shape):
-                    if np.array_equal(labels[:, m], values["labels"][:, m, i]):
-                        joint[m, i] = grouped.covariance(
-                            pseudo[:, m],
-                            values["pseudovalues"][:, m, i],
-                            labels[:, m],
-                            values["labels"][:, m, i],
-                        )
+            add(key + "_deviations", deviations, "group", *dims, unit=unit)
+            if field == "mean_T" and ratios:
                 add(key + "_covariance", joint, "multiplier", "direction")
 
 
@@ -232,22 +249,39 @@ def estimate(
                 units[key] = "draws" if key.endswith(("sizes", "retained")) else "1"
             values[key][(..., *index)] = value
 
-    for idx in np.ndindex(shape):
-        m, i = idx[0], idx[-1]
-        k = 0 if enhancement else idx[1]
-        left = _tile(plan, amplitudes, m, k, selection[i], reverse)
-        result = statistics(*left, groups=groups)
-        write(result, idx)
-        retained |= result["labels"] >= 0
-        if contrast is not None and m == contrast[0]:
-            right = _tile(source.plan, second, contrast[1], k, selection[i], reverse)
+    ratios = {}
+    for slot in np.ndindex(shape[1:]):
+        i = slot[-1]
+        k = 0 if enhancement else slot[0]
+        arms = {}
+        for m in range(nm):
+            left = _tile(plan, amplitudes, m, k, selection[i], reverse)
+            result, summaries = statistics(*left, groups=groups)
+            write(result, (m, *slot))
+            retained |= result["labels"] >= 0
+            if enhancement:
+                ratios[m, i] = summaries[0]
+            if contrast is not None and m in contrast:
+                arms[m] = left, (result, summaries)
+        if contrast is not None:
+            a, b = contrast
+            if source is run:
+                other = arms[b]
+            else:
+                right = _tile(source.plan, second, b, k, selection[i], reverse)
+                other = right, statistics(*right, groups=groups)
             write(
                 _contrast(
-                    statistics, groups, left, right, independent, conditional, enhancement
+                    statistics,
+                    groups,
+                    (arms[a], other),
+                    independent,
+                    conditional,
+                    enhancement,
                 ),
-                idx[1:],
+                slot,
             )
-    _center(plan, amplitudes, groups, values, axes, units)
+    _center(plan, amplitudes, groups, values, axes, units, ratios)
     values["groups"] = np.arange(len(amplitudes)) % groups
     axes["groups"] = ["draw"]
     units["groups"] = "1"
@@ -351,6 +385,32 @@ def point_status(result, name):
         status[missing & (sizes > 0) & (n - sizes < minimum)] = "insufficient_deletion"
     if name.endswith(("_se", "_covariance")) or name in ("F", "se", "bias"):
         status[missing] = "unavailable_deletions"
+    if name in ("difference", "difference_plugin"):
+        status[missing] = "unrepresentable_change"
+    if name in ("bias", "residual_bias"):
+        status[missing & (n >= 3)] = "unrepresentable_bias"
+    if name.endswith(("_se", "_covariance")) and "direction" not in axes:
+        groups = result.details["groups"]
+        smallest = n - (n + groups - 1) // groups
+        reason = (
+            "unrepresentable_error"
+            if name.endswith("_se")
+            else "unrepresentable_covariance"
+        )
+        status[missing & (n >= 3) & (smallest >= minimum)] = reason
+    if result.kind == "enhancement" and name in (
+        "difference",
+        "difference_se",
+        "difference_plugin",
+    ):
+        if name != "difference_plugin":
+            status[missing & ~data["difference_available"]] = "unavailable_deletions"
+        status[missing & data["difference_available"]] = (
+            "unrepresentable_error"
+            if name == "difference_se"
+            else "unrepresentable_change"
+        )
+        status[missing & data["difference_zero_denominator"]] = "zero_denominator"
     if result.kind == "enhancement" and name in (
         "plugin",
         "F",
@@ -358,6 +418,7 @@ def point_status(result, name):
         "se",
         "deleted",
         "pseudovalues",
+        "deviations",
     ):
         denom = data["denominator"]
         if "group" in axes:
@@ -369,9 +430,14 @@ def point_status(result, name):
                 "zero_deleted_denominator"
             )
         if name in ("F", "plugin", "bias", "se"):
-            status[missing & (denom > 0) & np.isnan(data["plugin"])] = (
+            status[missing & (denom != 0) & np.isnan(data["plugin"])] = (
                 "unrepresentable_ratio"
             )
+        if name == "F":
+            valid = (
+                (n >= 3) & (denom != 0) & ~(data["deleted_denominator"] == 0).any(axis=0)
+            )
+            status[missing & valid] = "unrepresentable_ratio"
         if name == "se":
             status[missing & np.isfinite(data["F"])] = "unrepresentable_error"
         status[missing & (denom == 0)] = "zero_denominator"

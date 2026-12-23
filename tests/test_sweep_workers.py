@@ -1,5 +1,8 @@
+import atexit
 import json
 import os
+import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -11,10 +14,26 @@ from rmtpy import api, probes, sampling
 from rmtpy.compounds import PoissonCompoundEnsemble
 from rmtpy.ensembles import Poisson
 from rmtpy.simulations.realizations import payload_hash
+from rmtpy.theory.transmission import PreparedTransmission
 from slurm import runtime
+from slurm.cluster import SlurmConfig
 from slurm.configuration import ScientificSpec
+from slurm.script import render_job_script
+from tests.test_probes import check_center, fail_grouped
 from tests.test_state_receipts import IndexedTransferChecks
-from tests.test_state_workers import compare_rows, generated
+from tests.test_state_workers import compare_rows, generated, local_launcher
+
+
+def forbid_placement():
+    bind = patch.object(probes, "bind", side_effect=AssertionError("D8 rebind")).start()
+    solve = patch.object(
+        probes.placement, "solve", side_effect=AssertionError("D8 solve")
+    ).start()
+
+    @atexit.register
+    def finish():
+        path = Path(os.environ["TRACE"]) / f"placement-{os.getpid()}.json"
+        path.write_text(json.dumps([bind.call_count, solve.call_count]))
 
 
 def paired_request(store):
@@ -101,10 +120,18 @@ class SweepWorkers(IndexedTransferChecks, TestCase):
         return ranks
 
     def test_failed_fast_solver_bound_once_and_preserved_on_all_ranks(self):
-        with patch.object(probes, "bind", wraps=probes.bind) as bind:
+        with (
+            patch.object(probes, "bind", wraps=probes.bind) as bind,
+            patch.object(PreparedTransmission, "predict", fail_grouped),
+        ):
             spec = paired_request(self.store)
             bind.assert_called_once()
-        with patch.object(probes, "bind", side_effect=AssertionError("Rebinding probes")):
+        with (
+            patch.object(probes, "bind", side_effect=AssertionError("Rebinding probes")),
+            patch.object(
+                probes.placement, "solve", side_effect=AssertionError("Recomputing width")
+            ),
+        ):
             saved = ScientificSpec.from_json(spec.to_json())
             plan = saved.manifest.plan()
             runtime.prepare_workspace(self.work, saved)
@@ -118,13 +145,65 @@ class SweepWorkers(IndexedTransferChecks, TestCase):
             [r.indices for r in run.receipts], [(1, 2, 3), (4, 5, 6), (7, 8)]
         )
         self.assertTrue(all(r.plan_id == plan.id for r in run.receipts))
-        binding = run.plan.binding
-        trace = binding["solvers"][0]
-        self.assertIn("iterations=12", str(trace["failure"]))
-        self.assertNotEqual(trace["requested"], trace["effective"])
-        self.assertAlmostEqual(
-            binding["width"][0] / binding["spacing"], 0.17906266682575406, places=10
-        )
+        check_center(run.plan, forced=True)
+
+    def test_generated_natural_and_forced_placement(self):
+        for label, forced in (("natural", False), ("forced", True)):
+            with self.subTest(label=label):
+                self.check_generated_placement(label, forced)
+
+    def check_generated_placement(self, label, forced):
+        with (
+            patch.object(probes, "bind", wraps=probes.bind) as bind,
+            patch.object(PreparedTransmission, "predict", fail_grouped)
+            if forced
+            else nullcontext(),
+            patch.object(sampling, "draw", side_effect=AssertionError) as draw,
+        ):
+            spec = paired_request(self.store)
+            bind.assert_called_once()
+            draw.assert_not_called()
+        with (
+            patch.object(probes, "bind", side_effect=AssertionError("D8 rebind")),
+            patch.object(
+                probes.placement, "solve", side_effect=AssertionError("D8 solve")
+            ),
+        ):
+            plan = ScientificSpec.from_json(spec.to_json()).manifest.plan()
+            check_center(plan, forced=forced)
+            folder = self.root / label
+            folder.mkdir()
+            workspace = self.store / ".rmtpy-slurm" / label
+            env = local_launcher(folder, workspace, spec.tasks)
+            with (folder / "sitecustomize.py").open("a") as hook:
+                hook.write(
+                    "from tests.test_sweep_workers import forbid_placement\nforbid_placement()\n"
+                )
+            script = folder / "job.slurm"
+            script.write_text(
+                render_job_script(spec, SlurmConfig(tasks_per_node=spec.tasks))
+            )
+            process = subprocess.run(
+                ["/bin/bash", str(script)],
+                cwd=folder,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(process.returncode, 0, process.stderr)
+            for stage in ("prepare", "worker2", "worker1", "worker0", "merge", "reopen"):
+                record = json.loads((folder / f"{stage}.json").read_text())
+                audit = folder / f"placement-{record['pid']}.json"
+                self.assertEqual(json.loads(audit.read_text()), [0, 0])
+            destination = Path(process.stdout.splitlines()[-1])
+            run = api.load(destination.name, store=self.store)
+            self.assertEqual(run.plan.probe_record, plan.probe_record)
+            self.assertEqual(run.plan.id, plan.id)
+            self.assertEqual(
+                [r.indices for r in run.receipts], [(1, 2, 3), (4, 5, 6), (7, 8)]
+            )
+            self.assertTrue(all(r.plan_id == plan.id for r in run.receipts))
+            check_center(run.plan, forced=forced)
 
     def test_generated_signed_and_directed_plots(self):
         for family in ("correlations", "enhancement"):

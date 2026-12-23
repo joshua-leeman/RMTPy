@@ -1,4 +1,6 @@
-from math import nan
+from fractions import Fraction
+from math import isqrt, nan
+from sys import float_info
 
 import numpy as np
 
@@ -31,18 +33,75 @@ def _ratio_terms(n, scales, moments):
     aa, bb, ab = n * x2 - a * a - b * b, n * y2 - c * c - d * d, n * z2 - e * e - f * f
     divisor = n * (n - 1)
     return (
-        _root(aa * bb * z**4, (ab * x * y) ** 2),
+        grouped.ratio(aa * bb * z**4, (ab * x * y) ** 2),
         _ratio(aa, divisor * x * x),
         _ratio(bb, divisor * y * y),
         _ratio(ab, divisor * z * z),
     )
 
 
-def statistics(aa, bb, ab, *, groups=3):
+def _rational_root(square):
+    a, b = square.as_integer_ratio()
+    p, q = isqrt(a), isqrt(b)
+    if p * p == a and q * q == b:
+        return Fraction(p, q)
+    return None
+
+
+def _root_ratio(square):
+    if square is None:
+        return None
+    if (exact := _rational_root(square)) is not None:
+        return exact
+    a, b = square.as_integer_ratio()
+    binary64_span = float_info.max_exp - float_info.min_exp + float_info.mant_dig
+    bits = (
+        binary64_span
+        + 2 * float_info.mant_dig
+        + max(0, (b.bit_length() - a.bit_length()) // 2)
+    )
+    return Fraction(isqrt((a << (2 * bits)) // b), 1 << bits)
+
+
+class _Ratios(grouped.DeleteGroups):
+    def __init__(self, squares, sizes, bases=()):
+        self.squares = squares
+        if not bases:
+            anchors = {}
+            for size, square in zip((0, *sizes), squares, strict=True):
+                if square:
+                    anchors[size] = min(square, anchors.get(size, square))
+            bases = tuple(sorted(set(anchors.values())))
+        self.bases = bases
+        roots = [(base, _root_ratio(base)) for base in self.bases]
+
+        def root(square):
+            if not square:
+                return square
+            for base, value in roots:
+                if square == base:
+                    return value
+                if (factor := _rational_root(square / base)) is not None:
+                    return factor * value
+            return _root_ratio(square)
+
+        super().__init__(root(squares[0]), map(root, squares[1:]), sizes)
+
+    def aligned(self, other):
+        if self.bases == other.bases:
+            return self, other
+        bases = tuple(sorted(set(self.bases + other.bases)))
+        return (
+            _Ratios(self.squares, self.sizes, bases),
+            _Ratios(other.squares, other.sizes, bases),
+        )
+
+
+def _summary(aa, bb, ab, *, groups):
     data = grouped.support(aa, bb, ab, groups=groups)
     labels, sizes = data["labels"], data["sizes"]
     totals = list(grouped.reductions(labels, sizes, _moments, aa, bb, ab))
-    terms = np.array([_ratio_terms(*row) for row in totals])
+    terms = [_ratio_terms(*row) for row in totals]
     n, _, moments = totals[0]
     x, y, square = moments[-3:]
     norm = n * (n * square - x * x - y * y)
@@ -58,20 +117,19 @@ def statistics(aa, bb, ab, *, groups=3):
                 + (n - remaining) * (x * x + y * y)
             )
             fractions[i] = _ratio(power, norm)
-    plugin, va, vb, denominator = terms[0]
-    terms[1:][sizes == 0] = nan
-    deleted = terms[1:, 0]
-    omitted = terms[1:, 3]
-    pseudo, corrected, se = grouped.jackknife(plugin, deleted, sizes)
+    _, va, vb, denominator = terms[0]
+    summary = _Ratios(tuple(row[0] for row in terms), sizes)
+    plugin = summary.full
+    omitted = np.array([row[3] for row in terms[1:]])
+    omitted[sizes == 0] = nan
+    summary.write(data, "")
     usable = omitted[np.isfinite(omitted)]
     minimum = min(usable, default=nan)
     data.update(
-        plugin=plugin,
-        F=corrected,
-        se=se,
-        bias=plugin - corrected,
-        deleted=deleted,
-        pseudovalues=pseudo,
+        plugin=grouped.number(plugin),
+        F=grouped.number(summary.center),
+        bias=grouped.number(grouped.subtract(plugin, summary.center)),
+        deleted=np.array(list(map(grouped.number, summary.deleted))),
         variance_a=va,
         variance_b=vb,
         denominator=denominator,
@@ -81,7 +139,11 @@ def statistics(aa, bb, ab, *, groups=3):
         largest_fraction=float(np.nanmax(fractions)) if norm else nan,
         influential_group=int(np.nanargmin(omitted)) if usable.size else -1,
     )
-    return data
+    return data, (summary,)
+
+
+def statistics(aa, bb, ab, *, groups=3):
+    return _summary(aa, bb, ab, groups=groups)[0]
 
 
 def estimate(
@@ -90,7 +152,7 @@ def estimate(
     return ordered.estimate(
         run,
         kind="enhancement",
-        statistics=statistics,
+        statistics=_summary,
         selection=run.plan.directions if directions is None else directions,
         groups=groups,
         reverse=False,

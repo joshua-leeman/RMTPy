@@ -1,5 +1,3 @@
-from math import nan
-
 import numpy as np
 
 from ..inference import grouped, ordered
@@ -36,6 +34,9 @@ def _estimate(n, scales, moments):
     def amplitude(p, q, denom):
         return complex(_ratio(p, denom), _ratio(q, denom))
 
+    def pair_value(p, q, denom):
+        return grouped.ratio(p, denom), grouped.ratio(q, denom)
+
     C, D = centered(n, r, s, a, b, c, d)
     P, Q = centered(n, u, v, a, b, c, -d)
     result = dict(
@@ -45,10 +46,10 @@ def _estimate(n, scales, moments):
         sd_x_imag=_root(n * (x2 - aa) - b * b, pair * x * x),
         sd_y_real=_root(n * cc - c * c, pair * y * y),
         sd_y_imag=_root(n * (y2 - cc) - d * d, pair * y * y),
-        normal=amplitude(C, D, pair * unit),
-        normal_plugin=amplitude(C, D, n * n * unit),
-        anomalous=amplitude(P, Q, pair * unit),
-        anomalous_plugin=amplitude(P, Q, n * n * unit),
+        normal=pair_value(C, D, pair * unit),
+        normal_plugin=pair_value(C, D, n * n * unit),
+        anomalous=pair_value(P, Q, pair * unit),
+        anomalous_plugin=pair_value(P, Q, n * n * unit),
     )
     intensity = n * joint - x2 * y2
     cr, ci = ordered_products(a, b, c, d)
@@ -59,13 +60,13 @@ def _estimate(n, scales, moments):
     norm = pair * unit**2
     divisor = n * pair
     result.update(
-        intensity=_ratio(intensity, norm),
-        gaussian_plugin=_ratio(plugin, divisor * norm),
-        residual_plugin=_ratio(intensity * divisor - plugin, divisor * norm),
-        two=nan,
-        four=nan,
-        gaussian=nan,
-        residual=nan,
+        intensity=grouped.ratio(intensity, norm),
+        gaussian_plugin=grouped.ratio(plugin, divisor * norm),
+        residual_plugin=grouped.ratio(intensity * divisor - plugin, divisor * norm),
+        two=None,
+        four=None,
+        gaussian=None,
+        residual=None,
     )
     if n >= 4:
         two = r * r + s * s + u * u + v * v - 2 * joint
@@ -78,54 +79,61 @@ def _estimate(n, scales, moments):
         remaining = (n - 2) * (n - 3)
         gaussian = remaining * two - 2 * four
         result.update(
-            two=_ratio(two, norm),
-            four=_ratio(four, remaining * norm),
-            gaussian=_ratio(gaussian, remaining * norm),
-            residual=_ratio(remaining * intensity - gaussian, remaining * norm),
+            two=grouped.ratio(two, norm),
+            four=grouped.ratio(four, remaining * norm),
+            gaussian=grouped.ratio(gaussian, remaining * norm),
+            residual=grouped.ratio(remaining * intensity - gaussian, remaining * norm),
         )
     return result
 
 
-def statistics(x, y, *, groups=3):
+def _summary(x, y, *, groups):
     data = grouped.support(x, y, groups=groups)
     sizes = data["sizes"]
     full, *others = (
         _estimate(n, scales, values)
         for n, scales, values in grouped.reductions(data["labels"], sizes, _moments, x, y)
     )
-    data.update(full)
+    for key in ("normal", "normal_plugin", "anomalous", "anomalous_plugin"):
+        real, imag = (
+            grouped.DeleteGroups(point, (row[key][i] for row in others), sizes)
+            for i, point in enumerate(full[key])
+        )
+        prefix = "" if key == "normal" else key + "_"
+        data[key] = complex(grouped.number(real.full), grouped.number(imag.full))
+        real.write(data, prefix + "real_")
+        imag.write(data, prefix + "imag_")
+        data[prefix + "real_imag_covariance"] = grouped.number(real.covariance(imag))
+        if key == "normal":
+            normal = real, imag
+            data["deleted"] = np.array(
+                [
+                    complex(grouped.number(a), grouped.number(b))
+                    for a, b in zip(real.deleted, imag.deleted, strict=True)
+                ]
+            )
     for key in (
-        "normal",
-        "normal_plugin",
-        "anomalous",
-        "anomalous_plugin",
         "intensity",
         "gaussian",
         "gaussian_plugin",
         "residual",
         "residual_plugin",
     ):
-        deleted = np.array([row[key] for row in others])
-        deleted[sizes == 0] = nan
-        if key == "normal":
-            data["deleted"] = deleted
-        if np.iscomplexobj(deleted):
-            real, _, er = grouped.jackknife(full[key].real, deleted.real, sizes)
-            imag, _, ei = grouped.jackknife(full[key].imag, deleted.imag, sizes)
-            prefix = "" if key == "normal" else key + "_"
-            data[prefix + "real_se"] = er
-            data[prefix + "imag_se"] = ei
-            data[prefix + "real_pseudovalues"] = real
-            data[prefix + "imag_pseudovalues"] = imag
-            data[prefix + "real_imag_covariance"] = grouped.covariance(
-                real, imag, data["labels"], data["labels"]
-            )
-        else:
-            pseudo, _, error = grouped.jackknife(full[key], deleted, sizes)
-            data[key + "_se"] = error
-            data[key + "_pseudovalues"] = pseudo
-    data["residual_bias"] = data["residual_plugin"] - data["residual"]
-    return data
+        summary = grouped.DeleteGroups(full[key], (row[key] for row in others), sizes)
+        summary.write(data, key + "_")
+        data[key] = grouped.number(full[key])
+    for key in ("mean_x", "mean_y", "sd_x_real", "sd_x_imag", "sd_y_real", "sd_y_imag"):
+        data[key] = full[key]
+    for key in ("two", "four"):
+        data[key] = grouped.number(full[key])
+    data["residual_bias"] = grouped.number(
+        grouped.subtract(full["residual_plugin"], full["residual"])
+    )
+    return data, normal
+
+
+def statistics(x, y, *, groups=3):
+    return _summary(x, y, groups=groups)[0]
 
 
 def estimate(
@@ -143,7 +151,7 @@ def estimate(
     return ordered.estimate(
         run,
         kind="correlations",
-        statistics=statistics,
+        statistics=_summary,
         selection=run.plan.pairs if pairs is None else pairs,
         groups=groups,
         reverse=reverse,
