@@ -6,9 +6,6 @@ from unittest.mock import patch
 import numpy as np
 
 from rmtpy import api
-from rmtpy.simulations import (
-    TransmissionCoefficientsSimulation,
-)
 from rmtpy.simulations.enums import ExecutionState
 from rmtpy.simulations.time_delay_statistics import TimeDelayStatisticsSimulation
 from tests.resonance_support import estimate, saved
@@ -18,20 +15,14 @@ from tests.support import (
     as_energy_argument,
     build_compound,
     build_simulation,
-    fake_scattering_stream,
     simulation_ensemble,
 )
+from tests.test_transmission_measurement import experiment
 
 
 class SimulationWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(mock_references())
-        self.enterContext(
-            patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
-                5,
-            )
-        )
 
     def test_every_family_runs_with_real_goe_and_syk_sources(self) -> None:
         from rmtpy import api
@@ -42,12 +33,21 @@ class SimulationWorkflowTests(unittest.TestCase):
             SYK(num_majoranas=8, q=4, seed=123),
         ):
             draws = []
-            for experiment, measurements in (
+            for family_name, measurements in (
                 (
                     "resonances",
                     dict(fields=("poles",), contacts=np.eye(8, 2), multipliers=(1.0,)),
                 ),
                 ("spectra", dict(fields=("energies",))),
+                (
+                    "transmission",
+                    dict(
+                        fields=("amplitudes",),
+                        contacts=np.eye(8, 2),
+                        multipliers=(1.0,),
+                        energies=(0.0,),
+                    ),
+                ),
                 (
                     "widths",
                     dict(
@@ -66,7 +66,7 @@ class SimulationWorkflowTests(unittest.TestCase):
             ):
                 spec = api.plan(
                     source,
-                    experiment,
+                    family_name,
                     sequence=source.sequence,
                     measurements=dict(coordinate="raw", **measurements),
                 )
@@ -78,6 +78,7 @@ class SimulationWorkflowTests(unittest.TestCase):
             self.assertEqual(draws[0], draws[1])
             self.assertEqual(draws[0], draws[2])
             self.assertEqual(draws[0], draws[3])
+            self.assertEqual(draws[0], draws[4])
             self.assertEqual(len(set(draws[0])), 3)
         for family in FAMILIES:
             for source in ("GOE", "SYK"):
@@ -202,32 +203,20 @@ class SimulationWorkflowTests(unittest.TestCase):
         states.clear()
         self.assertEqual(selected.states, (1, 0))
         self.assertEqual(selected.channels, (0,))
-        for indices in ((), (0, 0), (-1,), (2,)):
-            with self.subTest(channel_indices=indices), self.assertRaises(ValueError):
-                _ = TransmissionCoefficientsSimulation(
-                    correlation_indices=((0, 0, 0, 0),),
-                    coupling_multipliers=(1.0,),
-                    compound=compound,
-                    channel_indices=indices,
-                    realizs=1,
-                )
-        for indices in (True, 0.5, (0, 1.0)):
-            with self.subTest(channel_indices=indices), self.assertRaises(TypeError):
-                _ = TransmissionCoefficientsSimulation(
-                    correlation_indices=((0, 0, 0, 0),),
-                    coupling_multipliers=(1.0,),
-                    compound=compound,
-                    channel_indices=indices,
-                    realizs=1,
-                )
-        ordered = TransmissionCoefficientsSimulation(
-            correlation_indices=((0, 0, 0, 0),),
-            coupling_multipliers=(1.0,),
-            compound=compound,
-            channel_indices=np.array([1, 0]),
-            realizs=1,
-        )
-        self.assertEqual(ordered.channel_indices, (1, 0))
+        for indices in ((0, 0), (-1,), (2,), True, 0.5, (0, 1.0)):
+            with (
+                self.subTest(channel_indices=indices),
+                self.assertRaises((ValueError, TypeError)),
+            ):
+                experiment(compound.ensemble, compound, columns=indices)
+        columns = np.array([1, 0])
+        ordered = experiment(compound.ensemble, compound, columns=columns)
+        columns.fill(0)
+        self.assertEqual(ordered.columns, (1, 0))
+        with self.assertRaises(ValueError):
+            experiment(compound.ensemble, compound, energies=())
+        with self.assertRaises(ValueError):
+            api.sample(ordered, indices=[], workers=1)
         energies = np.array([-0.25, 0.25])
         delays = TimeDelayStatisticsSimulation(
             coupling_multipliers=(1.0,), compound=compound, energies=energies, realizs=1
@@ -247,17 +236,11 @@ class SimulationWorkflowTests(unittest.TestCase):
                 _ = build_simulation(family, realizs=0)
 
     def test_malformed_scattering_stream_fails_execution(self) -> None:
-        simulation = TransmissionCoefficientsSimulation(
-            correlation_indices=((0, 0, 0, 0),),
-            coupling_multipliers=(1.0,),
-            compound=build_compound(),
-            channel_indices=(0,),
-            realizs=1,
-        )
-        matrices = np.zeros((len(simulation.energies), 1, 1), dtype=np.complex128)
+        compound = build_compound()
+        plan = experiment(compound.ensemble, compound, columns=(0,))
+        matrices = np.zeros((1, 1, 1), complex)
         with (
-            fake_scattering_stream(return_value=iter(((matrices, np.empty(0)),))),
-            self.assertRaises(ValueError),
+            patch("rmtpy.solves.amplitudes", return_value=matrices),
+            self.assertRaisesRegex(ValueError, "Malformed"),
         ):
-            simulation.execute()
-        self.assertEqual(simulation.execution_state, ExecutionState.FAILED)
+            api.sample(plan, indices=(1,), workers=1)

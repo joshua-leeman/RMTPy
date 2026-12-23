@@ -3,12 +3,15 @@
 import itertools
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import attrs
 import numpy as np
 from scipy.special import gammaln
 
+from rmtpy import api
+from rmtpy.inference.transmission import deficit
 from rmtpy.simulations.scattering_correlations.fluctuation_statistics import (
     inelastic_statistics,
 )
@@ -20,10 +23,8 @@ from tests.scattering_support import build_scattering_simulation, sample_data
 from tests.support import assert_data_equal
 from tests.test_elastic_enhancement_factor import build as build_enhancement
 from tests.test_elastic_enhancement_factor_statistics import data_for
-from tests.test_transmission_coefficients import (
-    accumulate_transmission,
-    accumulate_weisskopf,
-)
+from tests.test_transmission_coefficients import diagonal_fixture
+from tests.transmission_support import estimate, retained
 
 
 def direct_gaussian_contraction(first, second):
@@ -107,8 +108,8 @@ class ExactBiasTests(unittest.TestCase):
             expected_g += weight * values["gaussian_cross_section"][0]
             expected_residual += weight * values["non_gaussian_residual"][0]
             expected_normal += weight * values["inelastic_correlation"][0]
-            measured = accumulate_transmission(np.tile(first[:, None], (1, 3)))
-            expected_t += weight * measured.transmission_coefficients[0]
+            measured, _ = deficit(first)
+            expected_t += weight * measured[0]
         np.testing.assert_allclose(expected_g, target_gaussian, atol=2e-16)
         np.testing.assert_allclose(
             expected_residual, target_cross - target_gaussian, atol=2e-16
@@ -138,14 +139,12 @@ class ExactBiasTests(unittest.TestCase):
             if n >= 2:
                 np.testing.assert_array_equal(values["gaussian_cross_section_plugin"], 0)
         for n in (0, 1):
-            d = accumulate_transmission(np.full((n, 3), 0.5 + 0.1j))
-            self.assertTrue(np.all(np.isnan(d.transmission_coefficients)))
-        d = accumulate_transmission(
-            np.tile(np.array([0.2, -0.2, 0.2j, -0.2j])[:, None], (1, 3))
-        )
-        self.assertTrue(np.all(d.transmission_coefficients > 1))
-        np.testing.assert_array_equal(d.transmission_coefficients_plugin, 1)
-        self.assertTrue(np.all(np.isnan(d.transmission_coefficients_standard_error)))
+            transmission, _ = deficit(np.full(n, 0.5 + 0.1j))
+            self.assertTrue(np.isnan(transmission[0]))
+        (corrected, plugin), error = deficit([0.2, -0.2, 0.2j, -0.2j])
+        self.assertGreater(corrected, 1.0)
+        self.assertEqual(plugin, 1.0)
+        np.testing.assert_array_equal(error, 0.0)
         constant = fluctuation_summary(np.full(8, 0.2 + 0.1j), np.full(8, 0.4 - 0.1j))
         np.testing.assert_array_equal(constant["non_gaussian_residual"], 0)
 
@@ -299,13 +298,26 @@ class BiasWorkflowTests(unittest.TestCase):
         samples = (
             rng.normal(size=(13, 5, 4, 4)) + 1j * rng.normal(size=(13, 5, 4, 4))
         ) / 7
+        with tempfile.TemporaryDirectory() as root:
+            x = np.diagonal(samples[:, :3, :2, :2], axis1=-2, axis2=-1)
+            direct = estimate(diagonal_fixture(root, x))
+            first = diagonal_fixture(root, x[:5])
+            second = diagonal_fixture(root, x[5:], first=6)
+            pooled = api.save(api.pool([second, first]), store=root)
+            merged = retained(pooled, estimate(pooled))
+            self.assertEqual(merged.method, "transmission")
+            for name, value in direct.payload.items():
+                np.testing.assert_array_equal(merged.payload[name], value, strict=True)
+                np.testing.assert_array_equal(
+                    merged.point_status(name), direct.point_status(name)
+                )
+            with self.assertRaises(ValueError):
+                api.attach(pooled, replace(merged, method="incompatible"))
+            with self.assertRaises(ValueError):
+                api.attach(pooled, replace(merged, method="", calculation_digest=None))
         factories = (
             lambda x: sample_data(x[:, :, :2, :2]),
             lambda x: data_for(x),
-            lambda x: accumulate_transmission(x[:, :3, 0, 0]),
-            lambda x: accumulate_weisskopf(
-                np.diagonal(x[:, :3, :2, :2], axis1=-2, axis2=-1)
-            ),
         )
         for factory in factories:
             direct = factory(samples)

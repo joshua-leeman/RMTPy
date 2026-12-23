@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-MODEL_IDENTIFIER: str = "ensemble-transmission-v4"
+MODEL_IDENTIFIER: str = "ensemble-transmission-v5"
 DIAGNOSTIC_COLUMNS: tuple[str, ...] = (
     "residual",
     "imaginary_energy_over_radius",

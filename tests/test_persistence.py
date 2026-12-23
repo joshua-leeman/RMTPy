@@ -20,9 +20,6 @@ from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY, Data
 from rmtpy.simulations.base_simulation import SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
 from rmtpy.simulations.histograms import Histogram
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
-    TransmissionCoefficientsData,
-)
 from tests.resonance_support import compare_payload, estimate
 from tests.resonance_support import saved as save_poles
 from tests.scattering_support import mock_references
@@ -44,12 +41,10 @@ from tests.test_elastic_enhancement_factor import build as build_enhancement
 
 RUNNERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "delays": simulations.run_time_delay_statistics_simulation,
-    "transmission": simulations.run_transmission_coefficients_simulation,
     "correlations": simulations.run_scattering_correlations_simulation,
 }
 LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
     "delays": simulations.load_time_delay_statistics_simulation,
-    "transmission": simulations.load_transmission_coefficients_simulation,
     "correlations": simulations.load_scattering_correlations_simulation,
 }
 
@@ -57,12 +52,6 @@ LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
 class PersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(mock_references())
-        self.enterContext(
-            patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
-                5,
-            )
-        )
 
     def test_nondefault_form_factor_state_round_trips(self) -> None:
         from rmtpy import api
@@ -184,6 +173,15 @@ class PersistenceTests(unittest.TestCase):
                 "resonances",
                 dict(fields=("poles",), contacts=np.eye(8, 2), multipliers=(1.0,)),
             ),
+            (
+                "transmission",
+                dict(
+                    fields=("amplitudes",),
+                    contacts=np.eye(8, 2),
+                    multipliers=(1.0,),
+                    energies=(-0.1, 0.2),
+                ),
+            ),
             ("spectra", dict(fields=("energies",))),
             (
                 "widths",
@@ -292,18 +290,6 @@ class PersistenceTests(unittest.TestCase):
                                 cast(NumericArray | float, getattr(first, name))
                                 + cast(NumericArray | float, getattr(second, name)),
                             )
-                    if isinstance(pooled, TransmissionCoefficientsData):
-                        assert isinstance(first, TransmissionCoefficientsData)
-                        self.assertEqual(
-                            len(pooled.theory_energies), len(first.theory_energies)
-                        )
-                        np.testing.assert_allclose(
-                            pooled.theory_transmission_coefficients,
-                            first.theory_transmission_coefficients,
-                        )
-                        self.assertTrue(
-                            np.all(np.isfinite(pooled.theory_transmission_coefficients))
-                        )
                     assert_data_equal(self, pooled, loaded)
                 self.assertTrue(all(directory.is_dir() for directory in directories))
 
@@ -353,20 +339,20 @@ class PersistenceTests(unittest.TestCase):
             _ = Simulation.load(root)
 
     def test_changed_energy_grid_is_rejected_when_loading_transmission(self) -> None:
-        simulation = build_simulation("transmission")
-        simulation.execute()
+        from rmtpy import api
+        from tests.transmission_support import predict, saved
+
         with tempfile.TemporaryDirectory() as root:
-            directory = simulation.save(root)
-            path = directory / next(iter(simulation)).to_path
-            payload = archive_fields(path)
-            for field in ("energies", "theory_energies"):
-                malformed = dict(payload)
-                changed = np.array(payload[field], dtype=float)
-                changed[1:-1] += 0.0001
-                malformed[field] = changed
-                np.savez(path, allow_pickle=False, **malformed)
+            run = saved(root)
+            theory = api.attach(run, predict(run))
+            for key, field in ((theory, "times.npy"), (run.id, "manifest.json")):
+                path = Path(root) / "objects" / key / field
+                original = path.read_bytes()
+                path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
                 with self.subTest(field=field), self.assertRaises(ValueError):
-                    _ = Simulation.load(directory)
+                    api.load(key, store=root)
+                path.write_bytes(original)
+                self.assertEqual(api.load(key, store=root).id, key)
 
     def test_aggregation_rejects_incompatible_and_incomplete_outputs(self) -> None:
         for mismatch in ("configuration", "dtype", "state", "missing", "ambiguous"):

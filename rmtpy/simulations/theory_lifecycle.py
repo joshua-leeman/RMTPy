@@ -146,7 +146,7 @@ def validate_theory_state(simulation: TheoryRun) -> None:
     if not supports_theory(simulation):
         return
     status = _execution(simulation).get("theory_status")
-    from .transmission_coefficients.transmission_prediction import MODEL_IDENTIFIER
+    from rmtpy.theory.transmission_prediction import MODEL_IDENTIFIER
 
     if callable(getattr(simulation, "_compute_transmission_theory", None)) and (
         _execution(simulation).get("transmission_theory_status") != "complete"

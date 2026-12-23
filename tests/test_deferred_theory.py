@@ -18,7 +18,6 @@ from rmtpy.simulations import (
     ElasticEnhancementFactorSimulation,
     ScatteringCorrelationsSimulation,
     Simulation,
-    TransmissionCoefficientsSimulation,
     compute_simulation_theory,
 )
 from rmtpy.simulations.base_data import Data
@@ -30,15 +29,6 @@ from rmtpy.simulations.scattering_correlations.scattering_correlations.scatterin
     ScatteringCorrelationsData,
 )
 from rmtpy.simulations.theory_lifecycle import theory_fields
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
-    TransmissionCoefficientsData,
-)
-from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
-    WeisskopfEstimateData,
-)
-from rmtpy.simulations.transmission_coefficients.zero_separation_correlations import (
-    ZeroSeparationCorrelationsData,
-)
 from slurm.configuration import ScientificSpec
 from slurm.runtime import merge_production, prepare_workspace, run_production_rank
 from tests import test_elastic_enhancement_factor as enhancement_support
@@ -50,26 +40,16 @@ from tests.support import (
     no_sampling,
 )
 from tests.test_elastic_enhancement_factor import build as enhancement
-from tests.test_physical_scattering import build_transmission as transmission
 
 THEORY_SIMULATIONS = (
     ElasticEnhancementFactorSimulation,
     ScatteringCorrelationsSimulation,
-    TransmissionCoefficientsSimulation,
 )
 
 type DeferredSimulation = (
-    ElasticEnhancementFactorSimulation
-    | ScatteringCorrelationsSimulation
-    | TransmissionCoefficientsSimulation
+    ElasticEnhancementFactorSimulation | ScatteringCorrelationsSimulation
 )
-type TheoryData = (
-    ElasticEnhancementFactorData
-    | ScatteringCorrelationsData
-    | TransmissionCoefficientsData
-    | WeisskopfEstimateData
-    | ZeroSeparationCorrelationsData
-)
+type TheoryData = ElasticEnhancementFactorData | ScatteringCorrelationsData
 
 
 def assert_theory_data(data: Data) -> TheoryData:
@@ -78,9 +58,6 @@ def assert_theory_data(data: Data) -> TheoryData:
         (
             ElasticEnhancementFactorData,
             ScatteringCorrelationsData,
-            TransmissionCoefficientsData,
-            WeisskopfEstimateData,
-            ZeroSeparationCorrelationsData,
         ),
     )
     return data
@@ -89,18 +66,11 @@ def assert_theory_data(data: Data) -> TheoryData:
 class DeferredTheoryTests(PlotTestCase):
     def setUp(self):
         super().setUp()
-        self.enterContext(
-            patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
-                7,
-            )
-        )
 
     def factories(self) -> tuple[Callable[[], DeferredSimulation], ...]:
         return (
             lambda: build_scattering_simulation(realizs=4),
             lambda: enhancement(degree=1, realizs=4),
-            lambda: transmission(degree=1, realizs=4),
         )
 
     def forbid_repeated_transmission(self, simulation):
@@ -109,7 +79,7 @@ class DeferredTheoryTests(PlotTestCase):
         target = (
             "rmtpy.simulations.elastic_enhancement_factor.elastic_enhancement_factor_simulation.ElasticEnhancementFactorSimulation._compute_transmission_theory"
             if isinstance(simulation, ElasticEnhancementFactorSimulation)
-            else "rmtpy.simulations.transmission_coefficients.transmission_coefficients_theory.PreparedTransmission.predict"
+            else "rmtpy.theory.transmission.PreparedTransmission.predict"
         )
         return patch(
             target, side_effect=AssertionError("Repeated transmission calculation")
@@ -434,7 +404,6 @@ class DeferredTheoryTests(PlotTestCase):
         for family in (
             "elastic-enhancement-factor",
             "scattering-correlations",
-            "transmission-coefficients",
         ):
             for enabled in (True, False):
                 with (
@@ -452,11 +421,6 @@ class DeferredTheoryTests(PlotTestCase):
                         }
                         arguments.update(
                             {
-                                "channel_indices": [0],
-                                "correlation_indices": [[0, 0, 0, 0]],
-                            }
-                            if family == "transmission-coefficients"
-                            else {
                                 "correlation_indices": [[0, 1, 0, 1]],
                                 "epsilon_over_gamma_w": [0.0, 0.1],
                                 "theory_epsilon_over_gamma_w": [0.0, 0.05, 0.1],
@@ -540,25 +504,13 @@ class DeferredTheoryTests(PlotTestCase):
             lambda: attrs.evolve(
                 enhancement(degree=0, realizs=4), channel_pairs=((0, 1),)
             ),
-            lambda: attrs.evolve(
-                transmission(degree=0, realizs=4, factors=(1.0,)), channel_indices=(0,)
-            ),
         )
         finish = Plot.finish_plot
         observed = []
 
         def render(plot, path):
             plot.dpi = 35
-            from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
-                TransmissionCoefficientsPlot,
-            )
-            from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
-                WeisskopfEstimatePlot,
-            )
 
-            if isinstance(plot, (TransmissionCoefficientsPlot, WeisskopfEstimatePlot)):
-                self.assertTrue(plot.data.theory_computed)
-                self.assertIn("Finite-opening Gaussian approx.", plot.legend.labels)
             if not plot.data.theory_computed:
                 empirical_zero = (
                     isinstance(plot, ScatteringFluctuationsPlot)

@@ -31,7 +31,7 @@ from rmtpy.simulations.resonance_statistics.width_references import (
     porter_thomas_width_pdf,
     width_reference_parameters,
 )
-from rmtpy.simulations.transmission_coefficients.self_consistent_transmission import (
+from rmtpy.theory.transmission_prediction import (
     DIAGNOSTIC_COLUMNS,
     TransmissionPrediction,
 )

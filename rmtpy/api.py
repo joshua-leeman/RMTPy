@@ -17,7 +17,6 @@ __all__ = [
     "save",
     "load",
     "pool",
-    "transmission_id",
     "compare_transmission",
     "estimate",
     "predict",
@@ -36,6 +35,21 @@ def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSamp
 
 def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
     _verify_run(run)
+    if run.plan.experiment == "transmission":
+        from .inference import transmission
+
+        options = dict(statistic)
+        if options.pop("kind", None) != "transmission" or uncertainty != "delete_draw":
+            raise ValueError("Specify transmission with whole-draw deletion")
+        reference = options.get("reference")
+        if reference is not None:
+            _verify_run(reference)
+            if (
+                reference.store != run.store
+                or reference.plan.experiment != "transmission"
+            ):
+                raise ValueError("Supply a transmission reference in the same store")
+        return transmission.estimate(run, **options)
     if run.plan.experiment == "resonances":
         from .families import open_powers, pole_statistics
 
@@ -74,6 +88,12 @@ def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
 
 def predict(run: Run, *, model, reference: Run | None) -> Result:
     _verify_run(run)
+    if run.plan.experiment == "transmission":
+        from .theory import comparison
+
+        if reference is not None:
+            raise ValueError("Specify the model on this physical preparation")
+        return comparison.predict(run, **model)
     if run.plan.experiment == "resonances":
         from .theory import resonances
 
@@ -127,14 +147,15 @@ def coefficient_statistics(run: Run, **settings):
     return spectra.coefficient_statistics(run, **settings)
 
 
-def transmission_id(directory):
-    from .theory.resonances import transmission_id
-
-    return transmission_id(directory)
-
-
 def compare_transmission(
-    *, store, resonance_id, opening, transmission_directory, source_id
+    *,
+    store,
+    resonance_id,
+    opening,
+    transmission_id,
+    estimate_id,
+    prediction_id,
+    transmission_opening,
 ):
     from .theory.resonances import compare_transmission
 
@@ -142,6 +163,8 @@ def compare_transmission(
         store=store,
         resonance_id=resonance_id,
         opening=opening,
-        transmission_directory=transmission_directory,
-        source_id=source_id,
+        transmission_id=transmission_id,
+        estimate_id=estimate_id,
+        prediction_id=prediction_id,
+        transmission_opening=transmission_opening,
     )

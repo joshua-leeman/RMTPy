@@ -373,7 +373,7 @@ class ResonanceSolves(unittest.TestCase):
         from rmtpy.simulations.resonance_statistics.weisskopf_reference import (
             WeisskopfReference,
         )
-        from rmtpy.simulations.transmission_coefficients import predict_transmission
+        from rmtpy.theory.transmission import predict_transmission
 
         for model in (GUE, GSE):
             with self.subTest(ensemble=model.__name__):

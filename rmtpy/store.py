@@ -26,6 +26,8 @@ from .records import (
     Run,
     StagedSample,
     StateResult,
+    TransmissionPlan,
+    TransmissionResult,
     WidthPlan,
     WidthResult,
     canonical,
@@ -111,6 +113,9 @@ def _run_record(data: StagedSample):
     if isinstance(data.plan, ResonancePlan):
         arrays["poles"] = data.poles
         arrays["evidence"] = np.stack([row.evidence for row in data.rows])
+    if isinstance(data.plan, TransmissionPlan):
+        arrays["amplitudes"] = data.amplitudes
+        arrays["evidence"] = np.stack([row.evidence for row in data.rows])
     positions = {key: i for i, key in enumerate(membership)}
     plans = {a.attempt: a.plan for a in data.allocations}
     receipts = []
@@ -194,6 +199,22 @@ def _run_record(data: StagedSample):
                 j // generation.multiplicity for j in range(generation.dimension)
             ),
         )
+    if isinstance(data.plan, TransmissionPlan):
+        from .families.transmission import EVIDENCE, REASONS, ROUTES
+
+        manifest.update(
+            slots=data.plan.slots,
+            probes=data.plan.energies,
+            evidence=EVIDENCE,
+            reasons=REASONS,
+            routes=ROUTES,
+            contact_digest=sha256(data.plan.contact_record.encode()).hexdigest(),
+            amplitude_axes="outgoing,incoming",
+            background="identity",
+            absorption=0.0,
+            storage_precision="complex128,float64",
+            probe_unit=generation.energy_unit,
+        )
     return manifest, arrays
 
 
@@ -201,7 +222,9 @@ def _result_record(result: Result):
     manifest = dict(
         schema="indexed-v3",
         kind=result.kind,
-        family="resonances"
+        family="transmission"
+        if isinstance(result, TransmissionResult)
+        else "resonances"
         if isinstance(result, ResonanceResult)
         else "widths"
         if isinstance(result, WidthResult)
@@ -228,7 +251,7 @@ def _result_record(result: Result):
         failed=result.failed,
         excluded=result.excluded,
     )
-    if isinstance(result, ResonanceResult):
+    if isinstance(result, ResonanceResult | TransmissionResult):
         manifest["precision"] = "per-field"
     return manifest, result.payload
 
@@ -239,6 +262,8 @@ def _check_parent(run: Run, result: Result) -> None:
         result.parent_id != run.id
         or result.generation != run.plan.generation
         or result.membership != run.membership
+        or isinstance(result, TransmissionResult)
+        != isinstance(run.plan, TransmissionPlan)
         or isinstance(result, ResonanceResult) != isinstance(run.plan, ResonancePlan)
     ):
         raise ValueError("Incompatible numerical parent or draw membership")
@@ -273,6 +298,28 @@ def _check_parent(run: Run, result: Result) -> None:
         available = int(run.valid.sum())
     if result.retained + result.excluded != available:
         raise ValueError("Incompatible retained draw count for numerical parent")
+    if isinstance(result, TransmissionResult):
+        if result.kind == "transmission" and not np.array_equal(
+            result.times, run.plan.energies
+        ):
+            raise ValueError("Incompatible probe energies")
+        if result.kind == "transmission_prediction":
+            i = result.details["opening"]
+            if (
+                type(i) is not int
+                or not 0 <= i < len(run.plan.multipliers)
+                or result.details["multiplier"] != run.plan.multipliers[i]
+                or result.values["T"].shape
+                != (len(result.times), run.plan.contacts.channels)
+            ):
+                raise ValueError("Incompatible prediction opening")
+        elif result.values["T"].shape != (
+            2,
+            len(run.plan.multipliers),
+            len(result.times),
+            run.plan.contacts.channels,
+        ):
+            raise ValueError("Incompatible transmission shape")
     if isinstance(result, StateResult) and (
         run.plan.experiment != "states"
         or result.details.get("initial") != run.plan.initial
@@ -286,14 +333,29 @@ def _check_parent(run: Run, result: Result) -> None:
 
 
 def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict:
-    if manifest.get("family") == "resonances":
+    if manifest.get("family") in ("resonances", "transmission"):
         details = manifest["details"]
         axes = details.get("axes", {}).get(
             name, tuple(f"axis{i}" for i in range(array.ndim))
         )
         unit = details.get("units", {}).get(name, manifest["unit"])
         if name == "times":
-            axes, unit = ("time",), manifest["time_unit"]
+            axes, unit = (
+                ("energy" if manifest["family"] == "transmission" else "time",),
+                manifest["time_unit"],
+            )
+    elif (
+        manifest["kind"] == "run"
+        and manifest["method"] == "transmission"
+        and name in ("amplitudes", "evidence")
+    ):
+        axes = (
+            "draw",
+            "multiplier",
+            "energy",
+            "slot" if name == "amplitudes" else "diagnostic",
+        )
+        unit = "1" if name == "amplitudes" else "per-field"
     elif manifest["kind"] == "run" and name == "poles":
         axes, unit = ("draw", "opening", "pole"), "E"
     elif manifest["kind"] == "run" and name == "evidence":
@@ -376,6 +438,8 @@ def _read_object(directory, object_id):
             roles.add("intensity")
         if manifest["method"] == "resonances":
             roles.update(("poles", "evidence"))
+        if manifest["method"] == "transmission":
+            roles.update(("amplitudes", "evidence"))
         if manifest["method"] == "states":
             roles.update(("populations", "norm_error", "leakage"))
     files = {"manifest.json"} | {name + ".npy" for name in roles}
@@ -401,9 +465,9 @@ def _read_object(directory, object_id):
         expected = {"index": "<u8", "sequence": "<u4", "valid": "|u1"}.get(name, "<f8")
         if manifest.get("family") == "widths" and name == "counts":
             expected = "<i8"
-        if manifest.get("family") == "resonances":
+        if manifest.get("family") in ("resonances", "transmission"):
             expected = record["dtype"]
-        elif manifest["kind"] == "run" and name == "poles":
+        elif manifest["kind"] == "run" and name in ("poles", "amplitudes"):
             expected = "<c16"
         if array.dtype.str != expected or not array.flags.c_contiguous:
             raise ValueError(f"Wrong representation of {name}")
@@ -428,6 +492,13 @@ def _allocation(fields) -> Allocation:
     if plan["experiment"] == "resonances":
         plan_type = ResonancePlan
         plan = plan | {"multipliers": tuple(plan["multipliers"])}
+    if plan["experiment"] == "transmission":
+        plan_type = TransmissionPlan
+        plan = (
+            plan
+            | {key: tuple(plan[key]) for key in ("energies", "multipliers", "columns")}
+            | {"pairs": tuple(map(tuple, plan["pairs"]))}
+        )
     spec = plan_type(
         **(
             plan
@@ -456,6 +527,7 @@ def _receipt(fields, arrays) -> Receipt:
                 "norm_error",
                 "leakage",
                 "intensity",
+                "amplitudes",
                 "poles",
                 "evidence",
             )
@@ -531,8 +603,12 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
                 method=manifest["method"],
                 kind=manifest["kind"],
             )
-        elif manifest["family"] in ("states", "resonances"):
-            result = StateResult if manifest["family"] == "states" else ResonanceResult
+        elif manifest["family"] in ("states", "resonances", "transmission"):
+            result = {
+                "states": StateResult,
+                "resonances": ResonanceResult,
+                "transmission": TransmissionResult,
+            }[manifest["family"]]
             data = result(
                 unit=manifest["unit"],
                 **parameters,

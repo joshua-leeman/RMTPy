@@ -31,12 +31,6 @@ from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
     UnfoldedTimeDelayHistogramPlot,
 )
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
-    TransmissionCoefficientsPlot,
-)
-from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
-    WeisskopfEstimatePlot,
-)
 from tests.resonance_support import estimate as pole_estimate
 from tests.resonance_support import figure_examples, saved
 from tests.scattering_support import build_scattering_simulation, mock_references
@@ -95,13 +89,6 @@ class PlotLimitTests(PlotTestCase):
             def save(figure: Figure, destination: str | Path, **_options: object) -> None:
                 self.draw(figure)
                 for axis in figure.axes:
-                    if (
-                        isinstance(plot, TransmissionCoefficientsPlot)
-                        and not plot._custom_ylim
-                    ):
-                        np.testing.assert_array_equal(axis.get_ylim(), (0.0, 1.25))
-                        np.testing.assert_array_equal(axis.get_yticks(), np.arange(7) / 5)
-                        continue
                     if isinstance(
                         plot, (ScatteringCorrelationsPlot, ScatteringFluctuationsPlot)
                     ):
@@ -113,12 +100,7 @@ class PlotLimitTests(PlotTestCase):
                         continue
                     self.assert_balanced(
                         axis,
-                        nonnegative=(
-                            plot._nonnegative_ordinate
-                            and (
-                                axis is plot.ax or isinstance(plot, WeisskopfEstimatePlot)
-                            )
-                        ),
+                        nonnegative=(plot._nonnegative_ordinate and (axis is plot.ax)),
                     )
                 if isinstance(plot, ResonanceSpacingHistogramPlot):
                     # Both fixed spacing windows must include every GOE/GUE/GSE
@@ -132,23 +114,18 @@ class PlotLimitTests(PlotTestCase):
             with patch.object(Figure, "savefig", new=save):
                 finish(plot, path)
 
-        with patch(
-            "rmtpy.simulations.transmission_coefficients."
-            "transmission_coefficients_simulation.NUM_THEORY_POINTS",
-            5,
-        ):
-            for family in FAMILIES:
-                with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                    simulation = build_simulation(family, max_degree=1)
-                    with mock_references():
-                        simulation.execute()
-                    directory = simulation.save(root)
-                    with (
-                        no_sampling(),
-                        no_references(),
-                        patch.object(Plot, "finish_plot", new=inspect_output),
-                    ):
-                        simulation.plot(directory)
+        for family in FAMILIES:
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
+                simulation = build_simulation(family, max_degree=1)
+                with mock_references():
+                    simulation.execute()
+                directory = simulation.save(root)
+                with (
+                    no_sampling(),
+                    no_references(),
+                    patch.object(Plot, "finish_plot", new=inspect_output),
+                ):
+                    simulation.plot(directory)
 
         with tempfile.TemporaryDirectory() as root:
             enhancement = build_enhancement_simulation(degree=1)

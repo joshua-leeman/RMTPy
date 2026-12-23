@@ -3,22 +3,18 @@
 import copy
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import attrs
 import numpy as np
 
-from rmtpy import contacts, solves
+from rmtpy import api, contacts, solves
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.density import DensityModel
+from rmtpy.draws import component_digest
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, ManyBodyEnsemble, Poisson
 from rmtpy.simulations import (
     ScatteringCorrelationsSimulation,
-    TransmissionCoefficientsSimulation,
-)
-from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
-    WeisskopfEstimateData,
 )
 from rmtpy.simulations.unfolding import TruncatedPolynomialCDFFactory
 from tests.support import (
@@ -28,16 +24,15 @@ from tests.support import (
     no_sampling,
 )
 from tests.test_elastic_enhancement_factor import build as build_enhancement
+from tests.test_transmission_measurement import experiment
 
 
-def build_transmission(
+def physical_compound(
     kind: type[ManyBodyEnsemble] = GUE,
     *,
-    realizs: int = 5,
     degree: int = 2,
-    factors: tuple[float, ...] = (0.4, 1.0),
     seed: int = 431,
-) -> TransmissionCoefficientsSimulation:
+):
     ensemble = (
         SYK(
             num_majoranas=8,
@@ -59,13 +54,70 @@ def build_transmission(
     compound = cls(
         ensemble=ensemble, num_free_complex_fermions=1, couplings=[0.7, 0.7, 1.1, 1.1]
     )
-    return TransmissionCoefficientsSimulation(
-        correlation_indices=((0, 0, 0, 0),),
-        compound=compound,
-        channel_indices=(3, 0),
-        realizs=realizs,
-        coupling_multipliers=factors,
+    return compound
+
+
+def transmission_plan(compound, factors=(0.4, 1.0)):
+    return experiment(
+        compound.ensemble,
+        compound,
+        energies=(-0.5, 0.0, 0.5),
+        multipliers=factors,
+        pairs=((0, 0, 0, 0),),
+        columns=(3, 0),
     )
+
+
+def physical_estimate(sample):
+    with tempfile.TemporaryDirectory() as root:
+        run = api.save(sample, store=root)
+        result = api.estimate(
+            run, statistic=dict(kind="transmission"), uncertainty="delete_draw"
+        )
+        return result.values
+
+
+def direct_statistics(s):
+    n = len(s)
+    mean = s.mean(axis=0)
+    variance = np.sum(abs(s - mean) ** 2, axis=0) / (n - 1)
+    corrected = 1 - abs(mean) ** 2 + variance / n
+    return dict(
+        mean=mean,
+        T=corrected,
+        cov=variance[..., 0:1],
+        escape=corrected.sum(axis=-1) / (2 * np.pi),
+    )
+
+
+def check_direct(sample, expected):
+    actual = physical_estimate(sample)
+    full = direct_statistics(expected)
+    deletions = [
+        direct_statistics(np.delete(expected, i, axis=0)) for i in range(len(expected))
+    ]
+    for name, value in full.items():
+        if name == "mean":
+            np.testing.assert_allclose(
+                actual[name][..., :4], value, atol=2e-11, rtol=2e-9
+            )
+            continue
+        np.testing.assert_allclose(actual[name][0], value, atol=2e-11, rtol=2e-9)
+        error = np.std([row[name] for row in deletions], axis=0) * np.sqrt(
+            len(expected) - 1
+        )
+        measured = actual[name + "_se"][0]
+        if name == "cov":
+            np.testing.assert_array_equal(measured[..., 1], 0)
+            measured = measured[..., 0]
+        np.testing.assert_allclose(measured, error, atol=2e-11, rtol=2e-9)
+
+
+def check_draws(rows, observed):
+    for row, source in zip(rows, observed, strict=True):
+        assert row.index == source.index
+        assert row.key_digest == component_digest(source.key)
+        assert row.fingerprint == source.fingerprint
 
 
 def build_correlation(
@@ -147,154 +199,159 @@ class PhysicalScatteringTests(unittest.TestCase):
             "cross_section_standard_error",
             "non_gaussian_standard_error",
         )
-        for family in ("transmission", "correlation"):
-            for kind in (GOE, GUE, GSE, SYK, Poisson):
-                absorptions = (0.0, 0.35) if family == "correlation" else (None,)
-                for absorption in absorptions:
-                    with self.subTest(
-                        family=family, kind=kind.__name__, absorption=absorption
-                    ):
-                        baseline = (
-                            build_transmission(kind=kind, realizs=5)
-                            if absorption is None
-                            else build_correlation(
-                                kind=kind, realizs=5, absorption=absorption
-                            )
-                        )
-                        actual = attrs.evolve(baseline, compute_theory=False)
-                        control = copy.deepcopy(actual)
-                        if isinstance(control, ScatteringCorrelationsSimulation):
-                            control._prepare_sampling()
-                        ensemble = actual.compound.ensemble
-                        original = solves.reactions
-                        records = []
+        for kind in (GOE, GUE, GSE, SYK, Poisson):
+            with self.subTest(family="transmission", kind=kind.__name__):
+                compound = physical_compound(kind)
+                plan = transmission_plan(compound)
+                indices = range(1, 6)
+                with (
+                    patch.object(solves, "reactions", wraps=solves.reactions) as calls,
+                    patch.object(
+                        contacts, "project", wraps=contacts.project
+                    ) as projected,
+                    patch.object(
+                        solves, "eigensystem", wraps=solves.eigensystem
+                    ) as systems,
+                ):
+                    sample = api.sample(plan, indices=indices, workers=1)
+                self.assertEqual(
+                    (calls.call_count, projected.call_count, systems.call_count),
+                    (5, 5, 5),
+                )
+                observed = []
+                expected = []
+                for call, (levels, vectors) in zip(
+                    calls.call_args_list,
+                    compound.ensemble.eigsys_stream(indices, observe=observed.append),
+                    strict=True,
+                ):
+                    np.testing.assert_array_equal(call.args[0], levels)
+                    np.testing.assert_array_equal(call.kwargs["energies"], plan.energies)
+                    self.assertEqual(
+                        call.kwargs["workspace"].resolvent.dtype,
+                        compound.ensemble.real_dtype,
+                    )
+                    expected.append(
+                        [
+                            dense_scattering(
+                                compound, levels, vectors, plan.energies, m
+                            ).diagonal(axis1=1, axis2=2)
+                            for m in plan.multipliers
+                        ]
+                    )
+                check_draws(sample.rows, observed)
+                check_direct(sample, np.asarray(expected))
+            for absorption in (0.0, 0.35):
+                with self.subTest(
+                    family="correlation", kind=kind.__name__, absorption=absorption
+                ):
+                    baseline = build_correlation(
+                        kind=kind, realizs=5, absorption=absorption
+                    )
+                    actual = attrs.evolve(baseline, compute_theory=False)
+                    control = copy.deepcopy(actual)
+                    control._prepare_sampling()
+                    ensemble = actual.compound.ensemble
+                    original = solves.reactions
+                    records = []
 
-                        def evaluate(
+                    def evaluate(
+                        levels,
+                        projected,
+                        *,
+                        energies,
+                        workspace,
+                        derivative,
+                        records=records,
+                        original=original,
+                    ):
+                        result = original(
                             levels,
                             projected,
-                            *,
-                            energies,
-                            workspace,
-                            derivative,
-                            records=records,
-                            original=original,
-                        ):
-                            result = original(
-                                levels,
-                                projected,
-                                energies=energies,
-                                workspace=workspace,
-                                derivative=derivative,
+                            energies=energies,
+                            workspace=workspace,
+                            derivative=derivative,
+                        )
+                        records.append(
+                            (
+                                energies.copy(),
+                                levels.copy(),
+                                workspace.resolvent.dtype,
                             )
-                            records.append(
-                                (
-                                    energies.copy(),
-                                    levels.copy(),
-                                    workspace.resolvent.dtype,
-                                )
-                            )
-                            return result
+                        )
+                        return result
 
-                        rotate = contacts.project
-                        with (
-                            patch.object(
-                                type(ensemble),
-                                "eigsys_stream",
-                                autospec=True,
-                                side_effect=type(ensemble).eigsys_stream,
-                            ) as stream,
-                            patch.object(
-                                contacts,
-                                "project",
-                                autospec=True,
-                                side_effect=rotate,
-                            ) as rotations,
-                            patch.object(
-                                solves,
-                                "reactions",
-                                autospec=True,
-                                side_effect=evaluate,
-                            ),
-                        ):
-                            actual.execute()
-                        self.assertEqual(stream.call_count, 1)
-                        self.assertEqual(rotations.call_count, actual.realizs)
-                        self.assertEqual(len(records), actual.realizs)
-                        observed = []
-                        for realization, (levels, vectors) in enumerate(
-                            control.compound.ensemble.eigsys_stream(
-                                control.indices, observe=observed.append
+                    rotate = contacts.project
+                    with (
+                        patch.object(
+                            type(ensemble),
+                            "eigsys_stream",
+                            autospec=True,
+                            side_effect=type(ensemble).eigsys_stream,
+                        ) as stream,
+                        patch.object(
+                            contacts,
+                            "project",
+                            autospec=True,
+                            side_effect=rotate,
+                        ) as rotations,
+                        patch.object(
+                            solves,
+                            "reactions",
+                            autospec=True,
+                            side_effect=evaluate,
+                        ),
+                    ):
+                        actual.execute()
+                    self.assertEqual(stream.call_count, 1)
+                    self.assertEqual(rotations.call_count, actual.realizs)
+                    self.assertEqual(len(records), actual.realizs)
+                    observed = []
+                    for realization, (levels, vectors) in enumerate(
+                        control.compound.ensemble.eigsys_stream(
+                            control.indices, observe=observed.append
+                        )
+                    ):
+                        np.testing.assert_array_equal(
+                            records[realization][0], control.energies
+                        )
+                        np.testing.assert_array_equal(records[realization][1], levels)
+                        self.assertEqual(
+                            records[realization][2],
+                            ensemble.complex_dtype if absorption else ensemble.real_dtype,
+                        )
+                        for multiplier in control.results:
+                            matrices = dense_scattering(
+                                control.compound,
+                                levels,
+                                vectors,
+                                control.energies,
+                                multiplier,
                             )
-                        ):
-                            np.testing.assert_array_equal(
-                                records[realization][0], control.energies
+                            control._accumulate_scattering(
+                                matrices[
+                                    control.energy_routes[
+                                        tuple(control.results).index(multiplier)
+                                    ]
+                                ],
+                                control.results[multiplier].data,
                             )
-                            np.testing.assert_array_equal(records[realization][1], levels)
-                            self.assertEqual(
-                                records[realization][2],
-                                ensemble.complex_dtype
-                                if absorption
-                                else ensemble.real_dtype,
+                    assert_observed_draws(self, actual, observed)
+                    for measured, independent in zip(actual, control, strict=True):
+                        independent.compute_statistics()
+                        for name in sampled:
+                            # Exactly-real covariance projections can retain a sqrt(roundoff) floor.
+                            atol = 5e-8 if name == "imag_standard_error" else 2e-11
+                            np.testing.assert_allclose(
+                                getattr(measured, name),
+                                getattr(independent, name),
+                                atol=atol,
+                                rtol=2e-9,
+                                err_msg=name,
                             )
-                            for multiplier in control.results:
-                                matrices = dense_scattering(
-                                    control.compound,
-                                    levels,
-                                    vectors,
-                                    control.energies,
-                                    multiplier,
-                                )
-                                if isinstance(control, ScatteringCorrelationsSimulation):
-                                    control._accumulate_scattering(
-                                        matrices[
-                                            control.energy_routes[
-                                                tuple(control.results).index(multiplier)
-                                            ]
-                                        ],
-                                        control.results[multiplier].data,
-                                    )
-                                else:
-                                    control._accumulate_scattering(
-                                        matrices, control.results[multiplier]
-                                    )
-                        assert_observed_draws(self, actual, observed)
-                        for measured, independent in zip(actual, control, strict=True):
-                            independent.compute_statistics()
-                            names = (
-                                sampled
-                                if family == "correlation"
-                                else (
-                                    "average_scattering_diagonal",
-                                    "transmission_coefficients",
-                                    "weisskopf_estimate",
-                                    "weisskopf_estimate_standard_error",
-                                )
-                                if isinstance(measured, WeisskopfEstimateData)
-                                else (
-                                    "connected_correlation",
-                                    "real_standard_error",
-                                    "imag_standard_error",
-                                )
-                                if hasattr(measured, "connected_correlation")
-                                else (
-                                    "average_scattering_diagonal",
-                                    "transmission_coefficients",
-                                    "transmission_coefficients_standard_error",
-                                )
-                            )
-                            for name in names:
-                                # Exactly-real covariance projections can retain a sqrt(roundoff) floor.
-                                atol = 5e-8 if name == "imag_standard_error" else 2e-11
-                                np.testing.assert_allclose(
-                                    getattr(measured, name),
-                                    getattr(independent, name),
-                                    atol=atol,
-                                    rtol=2e-9,
-                                    err_msg=name,
-                                )
 
     def test_no_density_fits_or_cdfs_and_degree_independence(self):
-        for builder in (build_transmission, build_correlation, build_enhancement):
+        for builder in (physical_compound, build_correlation, build_enhancement):
             with (
                 self.subTest(builder=builder.__name__),
                 patch.object(
@@ -313,6 +370,18 @@ class PhysicalScatteringTests(unittest.TestCase):
                     side_effect=AssertionError("Unexpected interpolator"),
                 ),
             ):
+                if builder is physical_compound:
+                    plans = [
+                        transmission_plan(builder(degree=degree)) for degree in (0, 4)
+                    ]
+                    self.assertEqual(plans[0], plans[1])
+                    self.assertEqual(plans[0].coordinate, "raw")
+                    a, b = [api.sample(p, indices=range(1, 6), workers=1) for p in plans]
+                    np.testing.assert_array_equal(a.amplitudes, b.amplitudes)
+                    second = physical_estimate(b)
+                    for field, x in physical_estimate(a).items():
+                        np.testing.assert_array_equal(x, second[field])
+                    continue
                 runs = [
                     attrs.evolve(builder(degree=degree), compute_theory=False)
                     for degree in (0, 4)
@@ -343,61 +412,42 @@ class PhysicalScatteringTests(unittest.TestCase):
     def test_physical_results_agree_with_compound_stream_and_precision(self):
         for dtype in ("complex64", "complex128"):
             for kind in (GUE, Poisson):
-                actual = build_transmission(kind, degree=4, factors=(1.0,))
-                actual = attrs.evolve(
-                    actual,
-                    compute_theory=False,
-                    compound=attrs.evolve(
-                        actual.compound,
-                        ensemble=attrs.evolve(actual.compound.ensemble, dtype=dtype),
-                    ),
+                base = physical_compound(kind, degree=4)
+                compound = attrs.evolve(
+                    base, ensemble=attrs.evolve(base.ensemble, dtype=dtype)
                 )
-                control = copy.deepcopy(actual)
+                plan = transmission_plan(compound, (1.0,))
                 observed = []
+                indices = range(1, 6)
                 diagonals = [
-                    np.diagonal(s, axis1=1, axis2=2).copy()
-                    for s, _ in control.compound.scattering_matrix_stream(
-                        energies=control.energies,
-                        indices=control.indices,
+                    s.diagonal(axis1=1, axis2=2).copy()
+                    for s, _ in compound.scattering_matrix_stream(
+                        energies=np.array(plan.energies),
+                        indices=indices,
                         observe=observed.append,
                     )
                 ]
-                actual.execute()
+                sample = api.sample(plan, indices=indices, workers=1)
                 np.testing.assert_allclose(
-                    actual.results[1.0].weisskopf_data.average_scattering_diagonal,
+                    physical_estimate(sample)["mean"][0, :, :4],
                     np.mean(diagonals, axis=0),
                     atol=2e-6 if dtype == "complex64" else 2e-12,
                 )
-                assert_observed_draws(self, actual, observed)
+                check_draws(sample.rows, observed)
 
     def test_save_load_and_unequal_job_aggregation(self):
         with tempfile.TemporaryDirectory() as root:
-            source, paths = [], []
+            source = []
             for count in (3, 5):
-                run = attrs.evolve(
-                    build_transmission(realizs=count, seed=count, factors=(1.0,)),
-                    compute_theory=False,
-                )
-                run.execute()
-                source.append(run)
-                paths.append(run.save(Path(root) / f"job_{count}_outputs"))
+                plan = transmission_plan(physical_compound(seed=count), (1.0,))
+                sample = api.sample(plan, indices=range(1, count + 1), workers=1)
+                source.append(api.save(sample, store=root))
             with no_sampling(), no_references():
-                restored = TransmissionCoefficientsSimulation.load(paths[0])
-                merged = TransmissionCoefficientsSimulation.aggregate(root)
-            for original, loaded in zip(source[0], restored, strict=True):
-                assert_data_equal(self, original, loaded)
-            expected = copy.deepcopy(source[0].results[1.0].weisskopf_data)
-            expected.add_data_contribution(source[1].results[1.0].weisskopf_data)
-            expected.compute_statistics()
-            measured = merged.results[1.0].weisskopf_data
-            self.assertEqual(measured.realizs, 8)
-            np.testing.assert_allclose(
-                measured.weisskopf_estimate, expected.weisskopf_estimate
-            )
-            np.testing.assert_allclose(
-                measured.weisskopf_estimate_standard_error,
-                expected.weisskopf_estimate_standard_error,
-            )
-            aggregation = merged.manifest.execution["aggregation"]
-            assert isinstance(aggregation, dict)
-            self.assertEqual(aggregation["unfolding_policy"], "raw_only")
+                restored = api.load(source[0].id, store=root)
+                merged = api.save(api.pool(reversed(source)), store=root)
+                np.testing.assert_array_equal(restored.amplitudes, source[0].amplitudes)
+                expected = np.concatenate([r.amplitudes for r in source])
+                self.assertEqual(len(merged.rows), 8)
+                self.assertEqual(merged.plan.coordinate, "raw")
+                np.testing.assert_array_equal(merged.amplitudes, expected)
+                check_direct(merged, expected[..., :4])

@@ -10,7 +10,7 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
-from rmtpy import solves
+from rmtpy import api, solves
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GOE, GUE, SYK, Poisson
 from rmtpy.ensembles.many_body_ensemble import ManyBodyEnsemble
@@ -18,13 +18,13 @@ from rmtpy.simulations import (
     ScatteringCorrelationsSimulation,
     Simulation,
     TimeDelayStatisticsSimulation,
-    TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.coupling_sweep import CouplingResult
 from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogram,
 )
 from tests.scattering_support import mock_references
+from tests.test_transmission_measurement import experiment
 
 
 def compound(seed: int = 42, scalar: bool = False) -> CompoundEnsemble:
@@ -35,11 +35,7 @@ def compound(seed: int = 42, scalar: bool = False) -> CompoundEnsemble:
     )
 
 
-type Sweep = (
-    TransmissionCoefficientsSimulation
-    | ScatteringCorrelationsSimulation
-    | TimeDelayStatisticsSimulation
-)
+type Sweep = ScatteringCorrelationsSimulation | TimeDelayStatisticsSimulation
 
 
 def build(
@@ -51,14 +47,6 @@ def build(
     scalar: bool = False,
 ) -> Sweep:
     baseline = compound(seed, scalar)
-    if kind == "transmission":
-        return TransmissionCoefficientsSimulation(
-            correlation_indices=((0, 0, 0, 0),),
-            channel_indices=(1, 0),
-            compound=baseline,
-            realizs=realizs,
-            coupling_multipliers=factors,
-        )
     if kind == "correlation":
         return ScatteringCorrelationsSimulation(
             correlation_indices=((0, 0, 0, 0), (0, 1, 0, 1), (0, 0, 1, 1)),
@@ -78,14 +66,6 @@ def build(
 
 
 class SweepTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(
-            patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
-                5,
-            )
-        )
-
     def test_defaults_validation_and_read_only_result_mapping(self):
         simulation = TimeDelayStatisticsSimulation(
             compound=compound(), energies=np.array([0.0]), realizs=1
@@ -134,7 +114,20 @@ class SweepTests(unittest.TestCase):
         )
 
     def test_effective_alphas_replace_sweep_and_filename_coupling_labels(self) -> None:
-        for kind in ("transmission", "correlation", "delay"):
+        baseline = compound()
+        factors = (0.1, 1.0, 10.0)
+        bound = experiment(baseline.ensemble, baseline, multipliers=factors)
+        self.assertEqual(bound.multipliers, factors)
+        np.testing.assert_allclose(
+            np.square(bound.multipliers), 10.0 ** np.array([-2, 0, 2])
+        )
+        self.assertNotEqual(
+            bound.measurement_id,
+            experiment(
+                baseline.ensemble, baseline, multipliers=(math.sqrt(0.1),)
+            ).measurement_id,
+        )
+        for kind in ("correlation", "delay"):
             with self.subTest(kind=kind):
                 baseline = CompoundEnsemble(
                     num_free_complex_fermions=1,
@@ -237,7 +230,29 @@ class SweepTests(unittest.TestCase):
     def test_scaled_runs_match_all_three_sweeps_and_preserve_rng(self):
         original_stream = ManyBodyEnsemble.eigsys_stream
         for scalar in (False, True):
-            for kind in ("transmission", "correlation", "delay"):
+            source = compound(scalar=scalar)
+            baseline = source.couplings.copy()
+            plan = experiment(
+                source.ensemble, source, multipliers=(0.01, 1.0, 100.0), columns=(1, 0)
+            )
+            with patch.object(solves, "eigensystem", wraps=solves.eigensystem) as systems:
+                sample = api.sample(plan, indices=range(1, 6), workers=1)
+            self.assertEqual(systems.call_count, 5)
+            for i, m in enumerate(plan.multipliers):
+                scaled = attrs.evolve(source, couplings=m * source.couplings)
+                spec = experiment(
+                    source.ensemble, scaled, multipliers=(1.0,), columns=(1, 0)
+                )
+                control = api.sample(spec, indices=range(1, 6), workers=1)
+                self.assertEqual(
+                    [r.fingerprint for r in sample.rows],
+                    [r.fingerprint for r in control.rows],
+                )
+                np.testing.assert_allclose(
+                    sample.amplitudes[:, i], control.amplitudes[:, 0], atol=3e-11
+                )
+            np.testing.assert_array_equal(source.couplings, baseline)
+            for kind in ("correlation", "delay"):
                 with self.subTest(kind=kind, scalar=scalar), mock_references():
                     sweep = build(kind, factors=(0.01, 1, 100), scalar=scalar)
                     with patch.object(

@@ -20,7 +20,6 @@ from rmtpy.ensembles import GOE, SYK, ManyBodyEnsemble
 from rmtpy.simulations import (
     ScatteringCorrelationsSimulation,
     TimeDelayStatisticsSimulation,
-    TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.base_data import Data
 
@@ -39,15 +38,12 @@ type NumericArray = np.ndarray[
 
 
 type StatisticsSimulation = (
-    TimeDelayStatisticsSimulation
-    | TransmissionCoefficientsSimulation
-    | ScatteringCorrelationsSimulation
+    TimeDelayStatisticsSimulation | ScatteringCorrelationsSimulation
 )
-type SimulationFamily = Literal["delays", "transmission", "correlations"]
+type SimulationFamily = Literal["delays", "correlations"]
 
 FAMILIES: tuple[SimulationFamily, ...] = (
     "delays",
-    "transmission",
     "correlations",
 )
 
@@ -96,7 +92,7 @@ def build_simulation(
             q=4,
             seed=seed,
             dtype=dtype,
-            is_even_parity=family not in ("correlations", "transmission"),
+            is_even_parity=family not in ("correlations",),
             max_spectral_polynomial_degree=max_degree,
         )
         if source == "SYK"
@@ -110,9 +106,7 @@ def build_simulation(
     compound = (
         SYKCompoundEnsemble(
             ensemble=ensemble,
-            num_free_complex_fermions=1
-            if family in ("correlations", "transmission")
-            else 2,
+            num_free_complex_fermions=1 if family in ("correlations",) else 2,
         )
         if isinstance(ensemble, SYK)
         else CompoundEnsemble(num_free_complex_fermions=1, ensemble=ensemble)
@@ -137,13 +131,7 @@ def build_simulation(
             jackknife_blocks=3,
         )
 
-    return TransmissionCoefficientsSimulation(
-        correlation_indices=((0, 0, 0, 0),),
-        coupling_multipliers=coupling_multipliers,
-        compound=compound,
-        channel_indices=(1, 0),
-        realizs=realizs,
-    )
+    raise ValueError(f"Unknown simulation {family}")
 
 
 def simulation_ensemble(simulation: StatisticsSimulation) -> GOE | SYK:

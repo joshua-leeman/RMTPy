@@ -5,7 +5,10 @@ from typing import ClassVar, Protocol, cast, override
 import attrs
 import numpy as np
 
+from rmtpy.theory.transmission_prediction import DIAGNOSTIC_COLUMNS
+
 from ...compounds import CompoundEnsemble
+from ...inference.transmission import from_moments
 from ...validators import is_finite_number, validate_array
 from ..base_data import Data
 from ..scattering_diagnostics import initialize_accuracy, reset_accuracy
@@ -15,14 +18,12 @@ from ..statistics import (
     jackknife_statistics,
     merge_complex_variance,
     merge_realization_cross_products,
-    transmission_estimates,
     update_complex_variance,
     update_realization_cross_products,
 )
 from ..statistics import (
     to_jackknife_blocks as to_jackknife_blocks,
 )
-from ..transmission_coefficients.transmission_prediction import DIAGNOSTIC_COLUMNS
 from .couplings import (
     ChannelPairs,
     theory_coupling_grid,
@@ -495,7 +496,7 @@ class ElasticEnhancementFactorData(Data):
         self.mean_s[:] = diagonal if count else np.nan
         self.transmission_coefficients[:] = transmissions
         self.transmission_coefficients_plugin[:] = (
-            transmission_estimates(diagonal, norm_sum, count)[1] if count else np.nan
+            from_moments(diagonal, norm_sum, count)[1] if count else np.nan
         )
         self.elastic_variance[:] = elastic
         self.inelastic_variance[:] = inelastic
@@ -681,7 +682,7 @@ class ElasticEnhancementFactorData(Data):
     def _values(
         diagonal: ComplexArray, products: RealArray, count: int, norm_sum: RealArray
     ) -> tuple[RealArray, RealArray, RealArray, RealArray]:
-        transmissions = transmission_estimates(diagonal, norm_sum, count)[0]
+        transmissions = from_moments(diagonal, norm_sum, count)[0]
         elastic, inelastic = (
             np.full((*products.shape[:-1], 2), np.nan),
             np.full(products.shape[:-1], np.nan),

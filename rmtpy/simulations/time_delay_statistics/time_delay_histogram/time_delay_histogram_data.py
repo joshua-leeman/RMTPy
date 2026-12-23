@@ -5,15 +5,16 @@ import attrs
 import numpy as np
 from scipy.special import jn_zeros
 
+from rmtpy.theory.transmission_prediction import (
+    MODEL_IDENTIFIER,
+    THEORY_BACKENDS,
+)
+
 from ....ensembles import ManyBodyEnsemble
 from ....validators import is_finite_number
 from ...base_data import Data
 from ...histograms import Histogram
 from ...time_scales import LOG_D_TIME_SUPPORT, LOG_D_UNFOLDED_TIME_SUPPORT
-from ...transmission_coefficients.transmission_prediction import (
-    MODEL_IDENTIFIER,
-    THEORY_BACKENDS,
-)
 
 TIME_DELAY_NUM_BINS: int = 100
 

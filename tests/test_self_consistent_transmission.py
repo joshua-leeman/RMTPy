@@ -10,20 +10,18 @@ from scipy.integrate import quad
 
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, ManyBodyEnsemble, Poisson
-from rmtpy.simulations.transmission_coefficients.self_consistent_transmission import (
-    ReferenceTransform,
-    _solve_from_energy_seed,
-    self_consistent_transmission,
-)
-from rmtpy.simulations.transmission_coefficients.transmission_closure import (
-    _ClosureSolver,
-)
-from rmtpy.simulations.transmission_coefficients.transmission_covariance import (
+from rmtpy.theory.covariance import (
     ApertureAlgebra,
     CliffordCovariance,
     ComplexArray,
     _ApertureEigenbasis,
 )
+from rmtpy.theory.transmission import predict_transmission
+from rmtpy.theory.transmission_closure import (
+    ReferenceTransform,
+    _ClosureSolver,
+)
+from rmtpy.theory.transmission_solver import _solve_from_energy_seed
 
 
 def gaussian_basis(flag: str, dimension: int) -> list[ComplexArray]:
@@ -152,7 +150,7 @@ class CovarianceTests(unittest.TestCase):
             with self.subTest(ensemble=type(compound.ensemble).__name__):
                 prepared = ApertureAlgebra(compound)
                 with patch(
-                    "rmtpy.simulations.transmission_coefficients.transmission_covariance.MAX_PREPARED_UNKNOWNS",
+                    "rmtpy.theory.covariance.MAX_PREPARED_UNKNOWNS",
                     0,
                 ):
                     control = ApertureAlgebra(compound)
@@ -230,10 +228,8 @@ class CovarianceTests(unittest.TestCase):
                     ensemble=ensemble, num_free_complex_fermions=nf, couplings=couplings
                 )
                 energies = ensemble.spectral_radius * np.array([0.0, 0.63, 1.2])
-                optimized = self_consistent_transmission(
-                    energies=energies, compound=compound
-                )
-                general = self_consistent_transmission(
+                optimized = predict_transmission(energies=energies, compound=compound)
+                general = predict_transmission(
                     energies=energies, compound=compound, reduce_sectors=False
                 )
                 np.testing.assert_allclose(
@@ -265,7 +261,7 @@ class ClosureTests(unittest.TestCase):
                     num_free_complex_fermions=2,
                     couplings=np.full(28, strength * math.sqrt(ensemble.spectral_radius)),
                 )
-                prediction = self_consistent_transmission(
+                prediction = predict_transmission(
                     energies=np.array([0.0]), compound=compound
                 )
                 t = prediction.transmission_coefficients
@@ -355,7 +351,7 @@ class ClosureTests(unittest.TestCase):
                     * math.sqrt(ensemble.spectral_radius)
                     * profile,
                 )
-                prediction = self_consistent_transmission(
+                prediction = predict_transmission(
                     energies=ensemble.spectral_radius * np.array([-0.7, 0.0, 0.7, 1.2]),
                     compound=compound,
                 )
@@ -386,14 +382,12 @@ class ClosureTests(unittest.TestCase):
                         ),
                     )
                     energies = ensemble.spectral_radius * np.array([0.0, 0.4, 1.2])
-                    actual = self_consistent_transmission(
-                        energies=energies, compound=compound
-                    )
+                    actual = predict_transmission(energies=energies, compound=compound)
                     with patch(
-                        "rmtpy.simulations.transmission_coefficients.transmission_closure._ApertureEigenbasis",
+                        "rmtpy.theory.transmission_closure._ApertureEigenbasis",
                         side_effect=lambda algebra: algebra,
                     ):
-                        original = self_consistent_transmission(
+                        original = predict_transmission(
                             energies=energies, compound=compound
                         )
                     np.testing.assert_allclose(
@@ -507,22 +501,18 @@ class ClosureTests(unittest.TestCase):
                 energies = ensemble.spectral_radius * np.array(
                     [-1.2, -0.4, 0.0, 0.4, 0.99, 1.0, 1.2]
                 )
-                optimized = self_consistent_transmission(
-                    energies=energies, compound=compound
-                )
+                optimized = predict_transmission(energies=energies, compound=compound)
                 with (
                     patch(
-                        "rmtpy.simulations.transmission_coefficients.transmission_closure.ENERGY_SEED_CACHE_BYTES",
+                        "rmtpy.theory.transmission_closure.ENERGY_SEED_CACHE_BYTES",
                         0,
                     ),
                     patch(
-                        "rmtpy.simulations.transmission_coefficients.transmission_covariance.MAX_PREPARED_UNKNOWNS",
+                        "rmtpy.theory.covariance.MAX_PREPARED_UNKNOWNS",
                         0,
                     ),
                 ):
-                    control = self_consistent_transmission(
-                        energies=energies, compound=compound
-                    )
+                    control = predict_transmission(energies=energies, compound=compound)
                 np.testing.assert_allclose(
                     optimized.transmission_coefficients,
                     control.transmission_coefficients,
@@ -544,7 +534,7 @@ class ClosureTests(unittest.TestCase):
             ensemble=GOE(num_majoranas=4),
             couplings=np.array([7.5, 12.5]),
         )
-        result = self_consistent_transmission(
+        result = predict_transmission(
             energies=4 * np.array([0.0, 0.84, 1.128, 1.2]), compound=compound
         )
         self.assertTrue(
@@ -578,7 +568,7 @@ class ClosureTests(unittest.TestCase):
                     * strength
                     * np.array([0.0, 0.5, 1.0, 2.0]),
                 )
-                prediction = self_consistent_transmission(
+                prediction = predict_transmission(
                     energies=ensemble.spectral_radius * np.array([0.0, 0.99, 1.0, 1.2]),
                     compound=compound,
                 )
@@ -591,12 +581,12 @@ class ClosureTests(unittest.TestCase):
                 )
         with (
             patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_closure.newton_krylov",
+                "rmtpy.theory.transmission_closure.newton_krylov",
                 side_effect=ValueError("deliberate failure"),
             ),
             self.assertRaisesRegex(RuntimeError, "E=.*backend=.*iterations="),
         ):
-            _ = self_consistent_transmission(
+            _ = predict_transmission(
                 energies=np.array([0.0, 1.0]),
                 compound=PoissonCompoundEnsemble(
                     num_free_complex_fermions=1,
@@ -667,8 +657,8 @@ class ClosureTests(unittest.TestCase):
         )
         energies = ensemble.spectral_radius * np.array([-1.2, -0.6, 0.0, 0.6, 1.2])
         state = copy.deepcopy(ensemble.sequence)
-        result = self_consistent_transmission(energies=energies, compound=compound)
-        selected = self_consistent_transmission(
+        result = predict_transmission(energies=energies, compound=compound)
+        selected = predict_transmission(
             energies=energies, compound=compound, channel_indices=(2,)
         )
         np.testing.assert_array_equal(result.transmission_coefficients[0], 0)
@@ -695,11 +685,11 @@ class ClosureTests(unittest.TestCase):
             num_free_complex_fermions=1, ensemble=ensemble, couplings=np.zeros(4)
         )
         with patch(
-            "rmtpy.simulations.transmission_coefficients.transmission_closure.newton_krylov",
+            "rmtpy.theory.transmission_closure.newton_krylov",
             side_effect=AssertionError,
         ):
             np.testing.assert_array_equal(
-                self_consistent_transmission(
+                predict_transmission(
                     energies=energies, compound=closed
                 ).transmission_coefficients,
                 0,
@@ -730,7 +720,7 @@ class ClosureTests(unittest.TestCase):
                 * algebra.trace(algebra.aperture).real
                 * algebra.contraction(algebra.identity).real
             )
-            pred = self_consistent_transmission(
+            pred = predict_transmission(
                 energies=ensemble.spectral_radius * np.array([12.0, 24.0]),
                 compound=compound,
             )
@@ -808,8 +798,7 @@ class SymplecticPoissonTests(unittest.TestCase):
             if flag == "GSE":
                 exact = (x.sum() + 2 * x - np.roll(x, 2)) / (3 * 5)
                 np.testing.assert_allclose(sampled, exact, atol=0.009)
-                # The documented complex-basis closure omits the partner term.
-                np.testing.assert_allclose(closure, (x.sum() + x) / (3 * 5), atol=1e-15)
+                np.testing.assert_allclose(closure, exact, atol=1e-15)
             else:
                 np.testing.assert_allclose(sampled, closure, atol=0.009)
 

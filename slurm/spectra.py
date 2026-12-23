@@ -40,6 +40,11 @@ def _layout(plan: Plan, count: int) -> dict:
             leakage=("draw", "time"),
         )
     sizes = dict(draw=count, level=d, basis=d, time=t)
+    if plan.experiment == "transmission":
+        axes["amplitudes"] = ("draw", "multiplier", "energy", "slot")
+        axes["evidence"] = ("draw", "multiplier", "energy", "diagnostic")
+        sizes.update(zip(axes["amplitudes"][1:], plan.amplitude_shape, strict=True))
+        sizes["diagnostic"] = plan.evidence_shape[-1]
     if plan.experiment == "resonances":
         axes["poles"] = ("draw", "opening", "pole")
         axes["evidence"] = ("draw", "opening", "pole", "diagnostic")
@@ -51,7 +56,9 @@ def _layout(plan: Plan, count: int) -> dict:
         name: dict(
             axes=labels,
             shape=tuple(sizes[label] for label in labels),
-            dtype=np.dtype(np.complex128 if name == "poles" else np.float64).str,
+            dtype=np.dtype(
+                np.complex128 if name in ("poles", "amplitudes") else np.float64
+            ).str,
             order="C",
         )
         for name, labels in axes.items()
@@ -193,6 +200,11 @@ def _save_estimate(run, spec: ScientificSpec) -> None:
             return
         statistic = {"kind": "widths", **spec.plot_arguments}
         quantity = None
+    elif run.plan.experiment == "transmission":
+        if not spec.plot:
+            return
+        statistic = {"kind": "transmission"}
+        quantity = "T"
     elif run.plan.experiment == "states":
         if not spec.plot:
             return
@@ -250,7 +262,7 @@ def merge(
     private = Path(tempfile.mkdtemp(prefix=f".{workspace.name}.", dir=workspace.parent))
     offline = workspace.rename(private / "offline")
     try:
-        if plan.experiment in ("states", "widths", "resonances"):
+        if plan.experiment in ("states", "widths", "resonances", "transmission"):
             _verify_publication(run, sample)
         reopened = api.load(run.id, store=spec.directory)
         if _contributions(reopened) != _contributions(sample):

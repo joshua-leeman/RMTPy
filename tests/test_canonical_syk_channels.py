@@ -23,13 +23,13 @@ from rmtpy.simulations.correlation_statistics import validate_correlation_compou
 from rmtpy.simulations.resonance_statistics.width_references import (
     width_reference_parameters,
 )
-from rmtpy.simulations.transmission_coefficients import predict_transmission
-from rmtpy.simulations.transmission_coefficients.transmission_covariance import (
+from rmtpy.theory.covariance import (
     CliffordCovariance,
     DiagonalAperture,
     prepare_aperture,
 )
-from rmtpy.simulations.transmission_coefficients.transmission_prediction import (
+from rmtpy.theory.transmission import predict_transmission
+from rmtpy.theory.transmission_prediction import (
     MODEL_IDENTIFIER,
 )
 from tests.support import PlotTestCase
@@ -250,7 +250,7 @@ class CanonicalSYKChannelTests(unittest.TestCase):
             SYKCompoundEnsemble.create(source)
         with self.assertRaises(ValueError):
             attrs.evolve(c, channel_model="legacy")
-        self.assertEqual(MODEL_IDENTIFIER, "ensemble-transmission-v4")
+        self.assertEqual(MODEL_IDENTIFIER, "ensemble-transmission-v5")
 
     def test_width_reference_symmetry_checks_actual_occupation_partners(self):
         for nm, nf, allowed in (

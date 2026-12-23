@@ -5,12 +5,12 @@ from typing import cast, override
 import numpy as np
 from scipy import sparse
 
-from ...compounds import CompoundEnsemble, SYKCompoundEnsemble
-from ...compounds.fermionic_compound import FermionicCompoundEnsemble
-from ...ensembles.many_body_ensemble import ManyBodyEnsemble
-from ...ensembles.poisson_ensemble import PoissonEnsemble
-from ...ensembles.syk_model import SachdevYeKitaevEnsemble
-from ...ensembles.wigner_dyson_ensemble import WignerDysonEnsemble
+from ..compounds import CompoundEnsemble, SYKCompoundEnsemble
+from ..compounds.fermionic_compound import FermionicCompoundEnsemble
+from ..ensembles.many_body_ensemble import ManyBodyEnsemble
+from ..ensembles.poisson_ensemble import PoissonEnsemble
+from ..ensembles.syk_model import SachdevYeKitaevEnsemble
+from ..ensembles.wigner_dyson_ensemble import WignerDysonEnsemble
 
 type ComplexArray = np.ndarray[tuple[int, ...], np.dtype[np.complexfloating]]
 type RealArray = np.ndarray[tuple[int, ...], np.dtype[np.floating]]
@@ -18,6 +18,60 @@ type IntArray = np.ndarray[tuple[int, ...], np.dtype[np.integer]]
 type BoolArray = np.ndarray[tuple[int, ...], np.dtype[np.bool_]]
 
 MAX_PREPARED_UNKNOWNS: int = 128
+
+
+def _poisson_action(frame, dimension, total, matrix, transposed, dual):
+    match frame:
+        case "GOE":
+            return (total + matrix + transposed) / (3 * (dimension + 2))
+        case "GUE":
+            return (total + matrix) / (3 * (dimension + 1))
+        case "GSE":
+            if dimension == 2:
+                return matrix / 3
+            return (total + matrix + (matrix - dual)) / (3 * (dimension + 1))
+        case _:
+            raise ValueError("Poisson closure requires a GOE, GUE or GSE frame")
+
+
+def _gaussian_action(family, dimension, total, transposed, dual):
+    match family:
+        case "GOE":
+            numerator = total + transposed
+        case "GUE":
+            numerator = total + np.zeros_like(transposed)
+        case "GSE":
+            numerator = total - dual
+        case "BdGC":
+            numerator = total + dual
+        case "BdGD":
+            numerator = total - transposed
+        case _:
+            raise ValueError("Unknown Gaussian generator")
+    return numerator / (4 * dimension)
+
+
+def covariance(ensemble: ManyBodyEnsemble, matrix: np.ndarray) -> np.ndarray:
+    dimension = ensemble.dimension
+    matrix = np.asarray(matrix, dtype=complex)
+    if matrix.shape != (dimension, dimension) or not np.isfinite(matrix).all():
+        raise ValueError("Expected a finite matrix in the Hamiltonian basis")
+    if isinstance(ensemble, SachdevYeKitaevEnsemble):
+        return CliffordCovariance(ensemble).dense(matrix)
+    total = matrix.trace() * np.eye(dimension)
+    half = dimension // 2
+    signs = np.where(np.arange(dimension) < half, -1, 1)
+    dual = signs[:, None] * np.roll(matrix.T, (half, half), axis=(0, 1)) * signs
+    if isinstance(ensemble, PoissonEnsemble):
+        return _poisson_action(
+            ensemble.eigvec_ensemble_flag.upper(),
+            dimension,
+            total,
+            matrix,
+            matrix.T,
+            dual,
+        )
+    return _gaussian_action(ensemble.initialism, dimension, total, matrix.T, dual)
 
 
 def majorana_masks(
@@ -183,7 +237,7 @@ class ApertureAlgebra:
             sector_list = cast(list[int], sectors.tolist())
             diagonal = cast(ComplexArray, aperture.diagonal())
             if aperture.nnz == np.count_nonzero(diagonal) and all(
-                np.ptp(diagonal[labels == j]) < 1e-13 for j in range(len(sectors))
+                np.ptp(diagonal[labels == j]) == 0 for j in range(len(sectors))
             ):
                 self.sector_rows = labels
                 self.weights = np.bincount(labels) / dimension
@@ -312,30 +366,20 @@ class ApertureAlgebra:
         values: ComplexArray = matrix[:, 0, 0]
         total = complex(cast(np.complexfloating, values.sum()))
         ensemble = self.ensemble
+        partner = np.roll(values, self.dimension // 2)
         if isinstance(ensemble, PoissonEnsemble):
-            factor = 2 if ensemble.eigvec_ensemble_flag.upper() == "GOE" else 1
-            mapped = (total + factor * values) / (3 * (self.dimension + factor))
-        else:
-            if not isinstance(ensemble, WignerDysonEnsemble):
-                raise TypeError(f"Unsupported covariance: {type(ensemble).__name__}")
-
-            s2 = 1 / (
-                (4 if ensemble.initialism in ("GOE", "BdGD") else 8) * self.dimension
+            mapped = _poisson_action(
+                ensemble.eigvec_ensemble_flag.upper(),
+                self.dimension,
+                total,
+                values,
+                values,
+                partner,
             )
-            partner = np.roll(values, self.dimension // 2)
-            match ensemble.initialism:
-                case "GOE":
-                    mapped = s2 * (total + values)
-                case "GUE":
-                    mapped = np.full_like(values, 2 * s2 * total)
-                case "GSE":
-                    mapped = 2 * s2 * (total - partner)
-                case "BdGC":
-                    mapped = 2 * s2 * (total + partner)
-                case "BdGD":
-                    mapped = s2 * (total - values)
-                case _:
-                    raise TypeError(f"Unsupported covariance: {type(ensemble).__name__}")
+        else:
+            mapped = _gaussian_action(
+                ensemble.initialism, self.dimension, total, values, partner
+            )
         return mapped[:, None, None]
 
     def _apply_contraction(self, matrix: ComplexArray) -> ComplexArray:
@@ -473,7 +517,8 @@ class DiagonalAperture:
         self.variance = 0.0
         self.kernel: RealArray | None = None
         self.clifford: CliffordCovariance | None = None
-        self.poisson_factor = 0
+        self.frame = ""
+        self.partners = np.arange(len(aperture))
         self.dimension = compound.ensemble.dimension
 
     def inverse(self, matrix: ComplexArray) -> ComplexArray:
@@ -490,54 +535,68 @@ class DiagonalAperture:
             return self.kernel @ matrix
         if self.clifford is not None:
             return self.clifford.band(matrix, 0)
-        factor = self.poisson_factor
-        return (self.dimension * self.trace(matrix) + factor * matrix) / (
-            3 * (self.dimension + factor)
+        return _poisson_action(
+            self.frame,
+            self.dimension,
+            self.dimension * self.trace(matrix),
+            matrix,
+            matrix,
+            matrix[self.partners],
         )
 
     def retarded(self, matrix: ComplexArray, tolerance: float = 1e-9) -> bool:
         return bool(np.all(matrix.imag < tolerance))
 
 
+def _groups(compound: CompoundEnsemble, *, paired: bool):
+    dimension = compound.ensemble.dimension
+    strengths = (
+        compound.couplings / math.sqrt(compound.ensemble.spectral_radius)
+    ) ** 2 / 2
+    if not np.isfinite(strengths).all():
+        raise ValueError("Aperture strengths must be finite after scaling.")
+    contacts = compound._basis_contact_indices
+    rows = dict(zip(contacts.tolist(), strengths.tolist(), strict=True))
+    if paired:
+        half = dimension // 2
+        for row in contacts.tolist():
+            rows.setdefault((row + half) % dimension, 0.0)
+    keys = {
+        row: (value, rows[(row + dimension // 2) % dimension] if paired else 0.0)
+        for row, value in rows.items()
+    }
+    counts = {}
+    if len(rows) < dimension:
+        counts[0.0, 0.0] = dimension - len(rows)
+    for key in keys.values():
+        counts[key] = counts.get(key, 0) + 1
+    groups = sorted(counts)
+    lookup = {key: index for index, key in enumerate(groups)}
+    partners = np.array(
+        [
+            lookup[other, own] if paired else index
+            for index, (own, other) in enumerate(groups)
+        ],
+        dtype=int,
+    )
+    return (
+        np.array([key[0] for key in groups]),
+        np.array([counts[key] / dimension for key in groups]),
+        np.array([lookup[keys[row]] for row in contacts], dtype=int),
+        partners,
+    )
+
+
 class GaussianAperture(DiagonalAperture):
     def __init__(self, compound: CompoundEnsemble):
-        dimension = compound.ensemble.dimension
-        strengths = (
-            compound.couplings / math.sqrt(compound.ensemble.spectral_radius)
-        ) ** 2 / 2
-        if not np.isfinite(strengths).all():
-            raise ValueError("Gaussian aperture strengths must be finite after scaling.")
         family = compound.ensemble.initialism
-        paired = family in ("GSE", "BdGC")
-        physical = np.zeros(dimension)
-        physical[compound._basis_contact_indices] = strengths
-        half = dimension // 2
-        row_keys = [
-            (float(value), float(physical[(index + half) % dimension]) if paired else 0.0)
-            for index, value in enumerate(physical)
-        ]
-        keys = [row_keys[index] for index in compound._basis_contact_indices]
-        multiplicities: dict[tuple[float, float], int] = {}
-        for key in row_keys:
-            multiplicities[key] = multiplicities.get(key, 0) + 1
-        groups = sorted(multiplicities)
-        lookup = {key: index for index, key in enumerate(groups)}
-        super().__init__(
-            compound,
-            np.array([key[0] for key in groups]),
-            np.array([multiplicities[key] / dimension for key in groups]),
-            np.array([lookup[key] for key in keys], dtype=int),
-            "gaussian-finite-opening",
+        aperture, weights, channels, partners = _groups(
+            compound, paired=family in ("GSE", "BdGC")
         )
+        super().__init__(compound, aperture, weights, channels, "gaussian-finite-opening")
+        self.partners = partners
         self.correction = {"GOE": 1, "GSE": -1, "BdGC": 1, "BdGD": -1}.get(family, 0)
-        self.partners = np.array(
-            [
-                lookup[key[1], key[0]] if paired else index
-                for index, key in enumerate(groups)
-            ],
-            dtype=int,
-        )
-        self.variance = (1 + self.correction / dimension) / 4
+        self.variance = (1 + self.correction / self.dimension) / 4
 
     @override
     def covariance(self, matrix: ComplexArray) -> ComplexArray:
@@ -608,23 +667,13 @@ def prepare_aperture(
     if not reduce_sectors:
         return ApertureAlgebra(compound, reduce_sectors=False)
     if isinstance(ensemble, PoissonEnsemble):
-        strengths = (compound.couplings / math.sqrt(ensemble.spectral_radius)) ** 2 / 2
-
-        unselected = ensemble.dimension - compound.num_open_channels
-        values = np.append(strengths, 0.0) if unselected else strengths
-        aperture, labels, counts = np.unique(
-            values, return_inverse=True, return_counts=True
-        )
-        if unselected:
-            counts[labels[-1]] += unselected - 1
-        result = DiagonalAperture(
-            compound,
-            aperture,
-            counts / ensemble.dimension,
-            labels[: compound.num_open_channels],
-            "poisson-groups",
-        )
-        result.poisson_factor = 2 if ensemble.eigvec_ensemble_flag.upper() == "GOE" else 1
+        frame = ensemble.eigvec_ensemble_flag.upper()
+        if frame not in ("GOE", "GUE", "GSE"):
+            raise ValueError("Poisson closure requires a GOE, GUE or GSE frame")
+        aperture, weights, channels, partners = _groups(compound, paired=frame == "GSE")
+        result = DiagonalAperture(compound, aperture, weights, channels, "poisson-groups")
+        result.frame = frame
+        result.partners = partners
         result.variance = 1 / 3
         return result
     if isinstance(ensemble, SachdevYeKitaevEnsemble):

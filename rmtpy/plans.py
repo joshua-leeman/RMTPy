@@ -10,7 +10,7 @@ import numpy as np
 import psutil
 
 from .draws import Generation, Sequence, SYKGeneration, unsigned
-from .records import ContactPlan, Plan, ResonancePlan, WidthPlan
+from .records import ContactPlan, Plan, ResonancePlan, TransmissionPlan, WidthPlan
 
 
 def normal_scale(law: str, radius: float, dimension: int) -> float:
@@ -196,6 +196,13 @@ def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
         work += 8 * matrix + 96 * d * plan.contacts.channels + 4 * record_bytes
         receipts += (workers + 1) * record_bytes
         inference += 6 * count * plan.row_bytes
+    if isinstance(plan, TransmissionPlan):
+        channels = plan.contacts.channels
+        tile = min(plan.tile, len(plan.energies))
+        work += 256 * tile * channels**2
+        inference += 1024 * count * len(plan.slots) + 1024 * len(plan.pairs) * math.prod(
+            plan.amplitude_shape[:2]
+        )
     process_bytes = workers * psutil.Process().memory_info().rss if workers > 1 else 0
     return dict(
         workers=process_bytes + active * (work + 128 * d * tile + 4 * plan.row_bytes),
@@ -237,7 +244,7 @@ def validate_plan(plan: Plan) -> None:
             plan.initial is not None
             or plan.times
             or plan.evolution != "native"
-            or plan.tile != 128
+            or (plan.tile != 128 and not isinstance(plan, TransmissionPlan))
             or plan.contact_record != _contact_record(plan.contacts)
         ):
             raise ValueError("Invalid physical contact request")
@@ -248,7 +255,24 @@ def validate_plan(plan: Plan) -> None:
         ):
             raise ValueError("Specify finite real amplitude multipliers")
         validate_multipliers(plan.contacts, plan.multipliers)
-    if isinstance(plan, ResonancePlan):
+    if isinstance(plan, TransmissionPlan):
+        from .families.transmission import slots
+
+        if (
+            plan.experiment != "transmission"
+            or plan.fields != ("amplitudes",)
+            or type(plan.energies) is not tuple
+            or not plan.energies
+            or any(type(z) is not float or not math.isfinite(z) for z in plan.energies)
+            or type(plan.pairs) is not tuple
+            or type(plan.columns) is not tuple
+            or any(type(pair) is not tuple for pair in plan.pairs)
+            or plan.slots != slots(plan.contacts.channels, plan.pairs, plan.columns)
+        ):
+            raise ValueError(
+                "Require ordered physical probes and selected channel amplitudes"
+            )
+    elif isinstance(plan, ResonancePlan):
         if plan.experiment != "resonances" or plan.fields != ("poles",):
             raise ValueError("Request every algebraic pole for each opening")
     elif isinstance(plan, WidthPlan):
@@ -315,8 +339,11 @@ def plan(
     required = {"fields", "coordinate"}
     optional = set()
     settings = {}
-    if experiment in ("widths", "resonances"):
+    if experiment in ("widths", "resonances", "transmission"):
         required.update(("contacts", "multipliers"))
+    if experiment == "transmission":
+        required.add("energies")
+        optional.update(("pairs", "columns", "tile"))
     if experiment == "widths":
         required.update(("states", "channels", "totals"))
     if experiment == "states":
@@ -334,7 +361,7 @@ def plan(
             tile=measurements.get("tile", 128),
             evolution=measurements.get("evolution", "native"),
         )
-    if experiment in ("widths", "resonances"):
+    if experiment in ("widths", "resonances", "transmission"):
         from .contacts import prepare
 
         contacts = prepare(measurements["contacts"], ensemble=generation)
@@ -342,7 +369,7 @@ def plan(
         if any(
             isinstance(m, bool)
             or not isinstance(m, (int, float, np.integer, np.floating))
-            or float(m) != m
+            or (float(m) != int(m) if isinstance(m, np.integer) else float(m) != m)
             for m in multipliers
         ):
             raise ValueError(
@@ -352,13 +379,33 @@ def plan(
             contact_record=_contact_record(contacts),
             multipliers=tuple(map(float, multipliers)),
         )
+        if experiment == "transmission":
+            from .families.resonances import coordinates
+
+            probes = coordinates(measurements["energies"])
+            if probes.ndim != 1:
+                raise ValueError("Require a one-dimensional physical probe vector")
+
+            def indices(values):
+                return tuple(int(i) if isinstance(i, np.integer) else i for i in values)
+
+            settings.update(
+                energies=tuple(map(float, probes)),
+                pairs=tuple(indices(pair) for pair in measurements.get("pairs", ())),
+                columns=indices(measurements.get("columns", ())),
+                tile=measurements.get("tile", 128),
+            )
         if experiment == "widths":
             settings.update(
                 states=tuple(measurements["states"]),
                 channels=tuple(measurements["channels"]),
                 totals=measurements["totals"],
             )
-    plan_type = {"widths": WidthPlan, "resonances": ResonancePlan}.get(experiment, Plan)
+    plan_type = {
+        "widths": WidthPlan,
+        "resonances": ResonancePlan,
+        "transmission": TransmissionPlan,
+    }.get(experiment, Plan)
     spec = plan_type(
         sequence=replace(sequence, generation=generation),
         experiment=experiment,

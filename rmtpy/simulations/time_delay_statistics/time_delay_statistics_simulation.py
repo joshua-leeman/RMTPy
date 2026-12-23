@@ -8,6 +8,10 @@ from typing import SupportsIndex, cast, override
 import attrs
 import numpy as np
 
+from rmtpy.theory.transmission import (
+    predict_transmission,
+)
+
 from ... import solves
 from ...compounds import CompoundEnsemble
 from ...grids import is_support, to_support_pair
@@ -19,9 +23,6 @@ from ..coupling_sweep import (
 )
 from ..enums import ExecutionState
 from ..time_scales import LOG_D_TIME_SUPPORT, LOG_D_UNFOLDED_TIME_SUPPORT
-from ..transmission_coefficients.transmission_coefficients_theory import (
-    predict_transmission,
-)
 from ..unfolding import TruncatedPolynomialCDFFactory, truncated_polynomial_degree_range
 from .spectral_form_factors_overlay import SpectralFormFactorsOverlay
 from .time_delay_histogram import (

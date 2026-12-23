@@ -4,6 +4,8 @@ from typing import ClassVar, cast, override
 import attrs
 import numpy as np
 
+from rmtpy.theory.transmission_prediction import DIAGNOSTIC_COLUMNS
+
 from ....grids import to_increasing_energy_grid
 from ....validators import is_finite_number
 from ...base_data import Data
@@ -18,7 +20,6 @@ from ...statistics import (
     merge_realization_cross_products,
     update_realization_cross_products,
 )
-from ...transmission_coefficients.transmission_prediction import DIAGNOSTIC_COLUMNS
 from ..wigner_time_delay.wigner_time_delay_data import (
     FloatVector,
     pointwise_wigner_time_delay,

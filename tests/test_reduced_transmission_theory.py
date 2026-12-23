@@ -13,22 +13,19 @@ import numpy as np
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, Poisson
 from rmtpy.simulations.resonance_statistics.weisskopf_reference import WeisskopfReference
-from rmtpy.simulations.transmission_coefficients import predict_transmission
-from rmtpy.simulations.transmission_coefficients.self_consistent_transmission import (
-    self_consistent_transmission,
-)
-from rmtpy.simulations.transmission_coefficients.transmission_closure import (
-    solve_transmission_closure,
-)
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients_theory import (
-    semicircle_weisskopf,
-)
-from rmtpy.simulations.transmission_coefficients.transmission_covariance import (
+from rmtpy.theory.covariance import (
     ApertureAlgebra,
     DiagonalAperture,
     prepare_aperture,
 )
-from rmtpy.simulations.transmission_coefficients.transmission_prediction import (
+from rmtpy.theory.transmission import (
+    predict_transmission,
+    semicircle_weisskopf,
+)
+from rmtpy.theory.transmission_closure import (
+    solve_transmission_closure,
+)
+from rmtpy.theory.transmission_prediction import (
     MODEL_IDENTIFIER,
 )
 
@@ -49,11 +46,11 @@ class GaussianOpticalTests(unittest.TestCase):
             state = copy.deepcopy(ensemble.sequence)
             with (
                 patch(
-                    "rmtpy.simulations.transmission_coefficients.transmission_covariance.ApertureAlgebra",
+                    "rmtpy.theory.covariance.ApertureAlgebra",
                     side_effect=AssertionError("matrix setup"),
                 ),
                 patch(
-                    "rmtpy.simulations.transmission_coefficients.transmission_closure.newton_krylov",
+                    "rmtpy.theory.transmission_closure.newton_krylov",
                     side_effect=AssertionError("nonlinear solve"),
                 ),
             ):
@@ -120,7 +117,7 @@ class GaussianOpticalTests(unittest.TestCase):
             reference.save(directory=directory)
             loaded = WeisskopfReference.load(Path(directory) / reference.to_path)
             with patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_theory.predict_transmission",
+                "rmtpy.theory.transmission.predict_transmission",
                 side_effect=AssertionError("unexpected solve"),
             ):
                 np.testing.assert_array_equal(
@@ -211,11 +208,19 @@ class ReducedClosureTests(unittest.TestCase):
                 symmetry_preserving_contacts=False,
             )
             a = prepare_aperture(c)
-            self.assertEqual(a.identity.size, 4)
             strengths = np.zeros(e.dimension)
             strengths[:6] = c.couplings**2 / (2 * e.spectral_radius)
-            _, labels = np.unique(strengths, return_inverse=True)
-            m = np.arange(4) + 0.3 - 1j * (np.arange(4) + 1)
+            self.assertEqual(len(np.unique(strengths)), 4)
+            partners = (
+                np.roll(strengths, e.dimension // 2)
+                if frame == "GSE"
+                else np.zeros_like(strengths)
+            )
+            groups, labels = np.unique(
+                np.column_stack((strengths, partners)), axis=0, return_inverse=True
+            )
+            self.assertEqual(a.identity.size, 7 if frame == "GSE" else 4)
+            m = np.arange(len(groups)) + 0.3 - 1j * (np.arange(len(groups)) + 1)
             direct = ApertureAlgebra(c, reduce_sectors=False)
             np.testing.assert_allclose(
                 a.covariance(m)[labels],
@@ -240,7 +245,7 @@ class ReducedClosureTests(unittest.TestCase):
                 rtol=1e-6,
             )
             self.assertTrue(np.all(result.transmission_coefficients[1:, -1] > 0))
-            selected = self_consistent_transmission(
+            selected = predict_transmission(
                 compound=c, energies=energies, channel_indices=(5, 2)
             )
             np.testing.assert_allclose(

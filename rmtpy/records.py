@@ -163,6 +163,55 @@ class ContactPlan(Plan):
 
 
 @dataclass(frozen=True, kw_only=True)
+class TransmissionPlan(ContactPlan):
+    energies: tuple[float, ...]
+    pairs: tuple[tuple[int, int, int, int], ...]
+    columns: tuple[int, ...]
+
+    @cached_property
+    def slots(self):
+        from .families.transmission import slots
+
+        return slots(self.contacts.channels, self.pairs, self.columns)
+
+    @property
+    def amplitude_shape(self):
+        return len(self.multipliers), len(self.energies), len(self.slots)
+
+    @property
+    def evidence_shape(self):
+        from .families.transmission import EVIDENCE
+
+        return *self.amplitude_shape[:2], len(EVIDENCE)
+
+    @property
+    def row_bytes(self):
+        return (
+            super().row_bytes
+            + 16 * math.prod(self.amplitude_shape)
+            + 8 * math.prod(self.evidence_shape)
+        )
+
+    @property
+    def measurement_id(self):
+        return digest(
+            dict(
+                method="physical-transmission-v1",
+                spectrum=super().measurement_id,
+                contacts=self.contact_record,
+                multipliers=self.multipliers,
+                energies=self.energies,
+                pairs=self.pairs,
+                columns=self.columns,
+                slots=self.slots,
+                convention="S=I-iB†(EI-H+iBB†/2)^(-1)B",
+                background="identity",
+                absorption=0.0,
+            )
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class ResonancePlan(ContactPlan):
     solver = "zgeev-binary64-left-right-v1"
 
@@ -249,6 +298,7 @@ class Observation:
     norm_error: np.ndarray | None = None
     leakage: np.ndarray | None = None
     intensity: np.ndarray | None = None
+    amplitudes: np.ndarray | None = None
     poles: np.ndarray | None = None
     evidence: np.ndarray | None = None
 
@@ -263,6 +313,7 @@ class Observation:
             "norm_error",
             "leakage",
             "intensity",
+            "amplitudes",
             "poles",
             "evidence",
         ):
@@ -329,6 +380,12 @@ class StagedSample:
         if self.plan.experiment != "states":
             raise ValueError("A spectrum does not contain a state evolution")
         return readonly(np.stack([row.populations for row in self.rows]))
+
+    @property
+    def amplitudes(self) -> np.ndarray:
+        if self.plan.experiment != "transmission":
+            raise ValueError("No physical amplitudes in this measurement")
+        return readonly(np.stack([row.amplitudes for row in self.rows]))
 
     @property
     def poles(self) -> np.ndarray:
@@ -519,6 +576,20 @@ class StateResult(SeriesResult):
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
+class TransmissionResult(SeriesResult):
+    def point_status(self, name):
+        if self.kind == "transmission_prediction":
+            return np.where(
+                np.isfinite(self.payload[name]),
+                "ok",
+                self.details.get("reasons", {}).get(name, "unavailable"),
+            )
+        from .inference.transmission import point_status
+
+        return point_status(self, name)
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
 class ResonanceResult(SeriesResult):
     def point_status(self, name):
         if self.method == "open_powers":
@@ -635,7 +706,13 @@ def _validate_resonance(result: ResonanceResult):
 
 def validate_result(result: Result) -> None:
     if not isinstance(
-        result, Estimate | Prediction | StateResult | ResonanceResult | WidthResult
+        result,
+        Estimate
+        | Prediction
+        | StateResult
+        | ResonanceResult
+        | TransmissionResult
+        | WidthResult,
     ):
         raise TypeError("Expected an estimate or prediction")
     ids = (result.parent_id, *result.reference_ids)
@@ -645,6 +722,33 @@ def validate_result(result: Result) -> None:
         raise ValueError("Invalid record identifier")
     if result._digest() != result.calculation_digest:
         raise ValueError("Result differs from the bound calculation")
+    if isinstance(result, TransmissionResult):
+        if (
+            result.kind not in ("transmission", "transmission_prediction")
+            or not result.method
+            or not 0 <= result.retained <= result.attempted
+            or not 0 <= result.excluded <= result.attempted - result.retained
+            or not result.values
+            or "times" in result.values
+            or result.times.ndim != 1
+            or not result.times.size
+            or result.times.dtype != np.float64
+            or not np.isfinite(result.times).all()
+        ):
+            raise ValueError("Invalid transmission record")
+        for name, values in result.values.items():
+            axes = result.details["axes"][name]
+            if (
+                not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]*", name)
+                or values.dtype.kind not in "biufc"
+                or len(axes) != values.ndim
+                or (
+                    "energy" in axes
+                    and values.shape[axes.index("energy")] != len(result.times)
+                )
+            ):
+                raise ValueError(f"Invalid transmission field {name}")
+        return
     if isinstance(result, ResonanceResult):
         return _validate_resonance(result)
     if isinstance(result, WidthResult):

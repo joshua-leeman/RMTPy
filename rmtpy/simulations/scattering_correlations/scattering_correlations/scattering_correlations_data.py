@@ -4,7 +4,15 @@ from typing import ClassVar, cast, override
 import attrs
 import numpy as np
 
+from rmtpy.theory.transmission_prediction import DIAGNOSTIC_COLUMNS
+
 from ....compounds.base_compound import MatrixFloatFunction
+from ....inference.connected import (
+    connected_covariance,
+    correlation_features,
+    correlation_standard_errors,
+)
+from ....inference.transmission import from_moments
 from ....scattering import (
     ChannelIndices,
     ComplexSeries,
@@ -13,22 +21,15 @@ from ....scattering import (
 )
 from ....validators import is_finite_number, validate_array
 from ...base_data import Data
-from ...correlation_statistics import (
-    connected_covariance,
-    correlation_features,
-    correlation_standard_errors,
-    to_correlation_indices,
-)
+from ...correlation_statistics import to_correlation_indices
 from ...scattering_diagnostics import initialize_accuracy, reset_accuracy
 from ...statistics import (
     SCATTERING_ESTIMATOR,
     merge_complex_variance,
     merge_realization_cross_products,
-    transmission_estimates,
     update_complex_variance,
     update_realization_cross_products,
 )
-from ...transmission_coefficients.transmission_prediction import DIAGNOSTIC_COLUMNS
 from ..coordinates import to_weisskopf_grid
 from ..fluctuation_statistics import (
     ComplexArray,
@@ -486,9 +487,7 @@ class ScatteringCorrelationsData(Data):
         if self.realizs:
             self.mean_s[:] = self.scattering_diagonal_mean
         self.transmission_coefficients[:], self.transmission_coefficients_plugin[:] = (
-            transmission_estimates(
-                self.mean_s, self.scattering_diagonal_norm_sum, self.realizs
-            )
+            from_moments(self.mean_s, self.scattering_diagonal_norm_sum, self.realizs)
         )
         self.connected_correlation[:] = connected_covariance(
             self.realiz_cross_products, self.realizs

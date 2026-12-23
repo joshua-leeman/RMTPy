@@ -9,7 +9,7 @@ from ..grids import to_increasing_energy_grid
 from .base_data import Data
 
 if TYPE_CHECKING:
-    from .transmission_coefficients.transmission_prediction import (
+    from rmtpy.theory.transmission_prediction import (
         TransmissionPrediction,
     )
 
@@ -26,7 +26,7 @@ class RawTransmissionTheory(Data):
     )
     theory_energies: np.ndarray = attrs.field(converter=to_increasing_energy_grid)
     num_open_channels: int = attrs.field(validator=attrs.validators.gt(0))
-    theory_model_identifier: str = attrs.field(default="ensemble-transmission-v4")
+    theory_model_identifier: str = attrs.field(default="ensemble-transmission-v5")
     theory_backend: str = attrs.field(default="pending", init=False)
     theory_computed: bool = attrs.field(
         default=False, init=False, validator=attrs.validators.instance_of(bool)
@@ -37,7 +37,7 @@ class RawTransmissionTheory(Data):
     theory_diagnostics: np.ndarray = attrs.field(init=False)
 
     def __attrs_post_init__(self) -> None:
-        from .transmission_coefficients.transmission_prediction import (
+        from rmtpy.theory.transmission_prediction import (
             DIAGNOSTIC_COLUMNS,
             MODEL_IDENTIFIER,
         )
@@ -91,7 +91,7 @@ class RawTransmissionTheory(Data):
         object.__setattr__(self, "theory_computed", True)
 
     def prediction(self, *, energies: np.ndarray | None = None) -> TransmissionPrediction:
-        from .transmission_coefficients.transmission_prediction import (
+        from rmtpy.theory.transmission_prediction import (
             TransmissionPrediction,
         )
 

@@ -7,19 +7,20 @@ import attrs
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
+from rmtpy.theory.transmission import (
+    PreparedTransmission,
+    semicircle_weisskopf,
+)
+from rmtpy.theory.transmission_prediction import (
+    MODEL_IDENTIFIER,
+    TransmissionPrediction,
+)
+
 from ...compounds import CompoundEnsemble
 from ...serialization import json_value
 from ..base_data import Data
 from ..base_simulation import physical_inputs
 from ..raw_transmission_theory import RawTransmissionTheory
-from ..transmission_coefficients.transmission_coefficients_theory import (
-    PreparedTransmission,
-    semicircle_weisskopf,
-)
-from ..transmission_coefficients.transmission_prediction import (
-    MODEL_IDENTIFIER,
-    TransmissionPrediction,
-)
 
 WEISSKOPF_RTOL: float = 1e-3
 WEISSKOPF_FLOOR: float = 1e-12

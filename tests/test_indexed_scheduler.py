@@ -101,11 +101,14 @@ def fixture(directory, family="time-delay-statistics", **request):
             "compute_theory": False,
         },
         "time-delay-statistics": {"energies": [-0.25, 0.0, 0.25]},
-        "transmission-coefficients": {
-            "channel_indices": [1, 0],
-            "correlation_indices": [[0, 0, 0, 0]],
-            "compute_theory": False,
-        },
+        "transmission": dict(
+            fields=["amplitudes"],
+            coordinate="raw",
+            contacts=[[0.7, 0.0], [0.0, 0.7]] + [[0.0, 0.0]] * 6,
+            multipliers=[1.0],
+            energies=[-0.31, 0.17, 0.42],
+            pairs=[[0, 0, 0, 0]],
+        ),
         "scattering-correlations": {
             "correlation_indices": [[0, 0, 0, 0]],
             "epsilon_over_gamma_w": [0.0, 0.05, 0.1],
@@ -116,7 +119,7 @@ def fixture(directory, family="time-delay-statistics", **request):
         simulation=family,
         ensemble={"name": "GOE", "N": 8, "max_degree": 0, "seed": 231, "stream": 0},
         compound=None
-        if family in ("spectra", "widths", "resonances")
+        if family in ("spectra", "widths", "resonances", "transmission")
         else {"Nf": 1, "v": 0.7},
         simulation_arguments=settings[family],
         directory=directory,
@@ -134,7 +137,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
             "widths": [[1, 2], [3, 4]],
             "scattering-correlations": [[1, 2], [3, 4]],
             "time-delay-statistics": [[1, 2], [3, 4]],
-            "transmission-coefficients": [[1, 2], [3, 4]],
+            "transmission": [[1, 2], [3, 4]],
         }
         for family, layout in layouts.items():
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
@@ -143,7 +146,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
                     Path(root) / "output", family, realizs=total, tasks=len(layout)
                 )
                 destination = generated_job(spec)
-                if family in ("spectra", "widths", "resonances"):
+                if family in ("spectra", "widths", "resonances", "transmission"):
                     run = api.load(destination.name, store=spec.directory)
                     self.assertEqual(run.plan, spec.manifest.plan())
                     self.assertEqual([list(r.indices) for r in run.receipts], layout)
@@ -168,6 +171,10 @@ class GeneratedSchedulerTests(unittest.TestCase):
                             [bool(r.observations) for r in run.receipts],
                             list(map(bool, layout)),
                         )
+                    if family == "transmission":
+                        import numpy as np
+
+                        np.testing.assert_array_equal(run.amplitudes, serial.amplitudes)
                     if family == "widths":
                         import numpy as np
 

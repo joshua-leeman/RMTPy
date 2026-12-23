@@ -29,13 +29,6 @@ from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
     UnfoldedTimeDelayHistogramPlot,
 )
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
-    TransmissionCoefficientsData,
-)
-from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
-    WeisskopfEstimateData,
-    WeisskopfEstimatePlot,
-)
 from tests.resonance_support import plot_data
 from tests.scattering_support import mock_references
 from tests.support import (
@@ -51,7 +44,6 @@ from tests.test_time_delay_weisskopf import saved_overlay
 
 PLOTTERS: dict[SimulationFamily, Callable[..., None]] = {
     "delays": simulations.plot_time_delay_statistics_simulation,
-    "transmission": simulations.plot_transmission_coefficients_simulation,
     "correlations": simulations.plot_scattering_correlations_simulation,
 }
 
@@ -69,12 +61,6 @@ class OutputPlot(Plot[Data]):
 class PlotTests(PlotTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.enterContext(
-            patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
-                5,
-            )
-        )
 
     def test_rendered_legend_uses_instance_styles_and_finalized_density_label(
         self,
@@ -168,36 +154,11 @@ class PlotTests(PlotTestCase):
                     self.assertTrue((directory / plot.data.to_path).is_file())
                     plotted[plot.data.file_name] = plot
                     titles = [plot.axes.title]
-                    if isinstance(plot, WeisskopfEstimatePlot):
-                        titles.append(plot._linear_axes.title)
                     self.assertEqual(
                         sum(title.count(plot.simulation_statement()) for title in titles),
                         1,
                     )
                     self.assertNotIn("MC:", "\n".join(plot.legend.labels))
-                    if isinstance(plot.data, TransmissionCoefficientsData):
-                        np.testing.assert_array_equal(
-                            np.asarray(plot.ax.lines[0].get_xdata(), dtype=float),
-                            plot.data.energies,
-                        )
-                        np.testing.assert_allclose(
-                            np.asarray(plot.ax.lines[0].get_ydata(), dtype=float),
-                            plot.data.transmission_coefficients,
-                        )
-                        np.testing.assert_array_equal(
-                            np.asarray(plot.ax.lines[-1].get_xdata(), dtype=float),
-                            plot.data.theory_energies,
-                        )
-                        np.testing.assert_allclose(
-                            np.asarray(plot.ax.lines[-1].get_ydata(), dtype=float),
-                            plot.data.theory_transmission_coefficients,
-                        )
-                    elif isinstance(plot.data, WeisskopfEstimateData):
-                        np.testing.assert_allclose(
-                            np.asarray(plot.ax.lines[0].get_ydata(), dtype=float),
-                            plot.data.weisskopf_estimate,
-                            equal_nan=True,
-                        )
                     plt.close(plot.fig)
 
                 with (
@@ -205,8 +166,7 @@ class PlotTests(PlotTestCase):
                     no_references(),
                     patch.object(Plot, "finish_plot", new=inspect_plot),
                     patch(
-                        "rmtpy.simulations.transmission_coefficients."
-                        + "transmission_coefficients_simulation.predict_transmission",
+                        "rmtpy.theory.transmission.predict_transmission",
                         side_effect=AssertionError("Unexpected solve during plot"),
                     ),
                 ):
@@ -458,15 +418,9 @@ class PlotTests(PlotTestCase):
 class SweepPlotTests(PlotTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.enterContext(
-            patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
-                5,
-            )
-        )
 
     def test_strength_paths_labels_and_delay_range(self) -> None:
-        for family in ("transmission", "correlations", "delays"):
+        for family in FAMILIES:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
                 simulation = build_simulation(
                     family, max_degree=1, coupling_multipliers=(0.1, 1.0, 10.0)
@@ -490,11 +444,7 @@ class SweepPlotTests(PlotTestCase):
                         plot.coupling_multiplier * simulation.compound.couplings,
                     )
                     self.assertNotIn("g=", plot.axes.title)
-                    title = (
-                        plot._linear_axes.title
-                        if isinstance(plot, WeisskopfEstimatePlot)
-                        else plot.axes.title
-                    )
+                    title = plot.axes.title
                     self.assertIn(plot.simulation_statement(), title)
                     self.assertIn(f"{plot.compound.coupling_alpha:.2f}]", title)
                     if isinstance(plot, TimeDelayHistogramPlot):
@@ -518,5 +468,5 @@ class SweepPlotTests(PlotTestCase):
                     simulation.plot(destination)
                 self.assertEqual(
                     len(paths),
-                    {"transmission": 15, "correlations": 18, "delays": 30}[family],
+                    {"correlations": 18, "delays": 30}[family],
                 )

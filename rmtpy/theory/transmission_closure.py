@@ -8,13 +8,12 @@ from typing import Literal, cast, final
 import numpy as np
 from scipy.optimize import NoConvergence, newton_krylov
 
-from ...compounds import CompoundEnsemble
-from ...ensembles.many_body_ensemble import ManyBodyEnsemble
-from ...ensembles.poisson_ensemble import PoissonEnsemble
-from ...ensembles.syk_model import SachdevYeKitaevEnsemble
-from ...ensembles.wigner_dyson_ensemble import WignerDysonEnsemble
-from ...grids import to_increasing_energy_grid
-from .transmission_covariance import (
+from ..compounds import CompoundEnsemble
+from ..ensembles.many_body_ensemble import ManyBodyEnsemble
+from ..ensembles.poisson_ensemble import PoissonEnsemble
+from ..ensembles.syk_model import SachdevYeKitaevEnsemble
+from ..ensembles.wigner_dyson_ensemble import WignerDysonEnsemble
+from .covariance import (
     ApertureAlgebra,
     ComplexArray,
     DiagonalAperture,
@@ -22,22 +21,19 @@ from .transmission_covariance import (
     _ApertureEigenbasis,
     prepare_aperture,
 )
-from .transmission_prediction import DIAGNOSTIC_COLUMNS, MODEL_IDENTIFIER
-from .transmission_prediction import TransmissionPrediction as TransmissionPrediction
-from .transmission_solver import (
-    ABSOLUTE_TOLERANCE as ABSOLUTE_TOLERANCE,
+from .transmission_prediction import (
+    DIAGNOSTIC_COLUMNS,
+    MODEL_IDENTIFIER,
+    TransmissionPrediction,
 )
 from .transmission_solver import (
-    ENERGY_SEED_CACHE_BYTES as ENERGY_SEED_CACHE_BYTES,
-)
-from .transmission_solver import (
-    RELATIVE_TOLERANCE as RELATIVE_TOLERANCE,
-)
-from .transmission_solver import (
-    RESIDUAL_TOLERANCE as RESIDUAL_TOLERANCE,
-)
-from .transmission_solver import (
-    _solve_from_energy_seed as _solve_from_energy_seed,
+    ABSOLUTE_TOLERANCE,
+    ENERGY_SEED_CACHE_BYTES,
+    RELATIVE_TOLERANCE,
+    RESIDUAL_TOLERANCE,
+    _solve_from_energy_seed,
+    prediction_arguments,
+    scaled_energies,
 )
 
 _NEWTON_TOLERANCE = 2e-11
@@ -90,36 +86,12 @@ def solve_transmission_closure(
     reference_model: Literal["ensemble"] = "ensemble",
     _algebra: ApertureAlgebra | DiagonalAperture | None = None,
 ) -> TransmissionPrediction:
-    energy_values = np.asarray(energies, dtype=np.float64)
-    if energy_values.shape == (1,) and np.all(np.isfinite(energy_values)):
-        energies = energy_values.copy()
-        energies.flags.writeable = False
-    else:
-        energies = to_increasing_energy_grid(energies)
+    energies, indices = prediction_arguments(energies, compound, channel_indices)
     if reference_model != "ensemble":
         raise ValueError(f"Unknown transmission reference model: {reference_model}.")
     scaled_energy_label = "E/R"
     energy_scale = compound.ensemble.spectral_radius
     model_identifier = MODEL_IDENTIFIER
-    indices = (
-        tuple(range(compound.num_open_channels))
-        if channel_indices is None
-        else tuple(channel_indices)
-    )
-    if any(
-        isinstance(index, bool) or not isinstance(index, (int, np.integer))
-        for index in cast(tuple[object, ...], indices)
-    ):
-        raise ValueError("Selected channel indices must be distinct valid integers.")
-    if (
-        not indices
-        or len(set(indices)) != len(indices)
-        or any(
-            isinstance(i, bool) or i < 0 or i >= compound.num_open_channels
-            for i in indices
-        )
-    ):
-        raise ValueError("Selected channel indices must be distinct valid integers.")
     algebra = (
         _algebra
         if _algebra is not None
@@ -146,7 +118,7 @@ def solve_transmission_closure(
         algebra, transform, energy_scale, model_identifier, scaled_energy_label
     )
 
-    scaled = np.asarray(energies) / energy_scale
+    scaled = scaled_energies(energies, energy_scale)
     cache: dict[float, tuple[ComplexArray, RealArray, RealArray]] = {}
     aperture_scale = (
         float(np.max(algebra.aperture.real))
@@ -157,14 +129,10 @@ def solve_transmission_closure(
     max_stages = max(
         19, math.ceil(math.log(initial_absorption / 1e-10) / math.log(5)) + 4
     )
-    for energy in sorted(
-        {round(abs(float(value)), 14) for value in cast(list[float], scaled.tolist())}
-    ):
-        cache[float(energy)] = solver.refine_energy(
-            energy, initial_absorption, max_stages
-        )
+    for energy in sorted({abs(float(value)) for value in scaled}):
+        cache[energy] = solver.refine_energy(energy, initial_absorption, max_stages)
     for j, energy in enumerate(cast(list[float], scaled.tolist())):
-        amplitudes, values, row = cache[round(abs(energy), 14)]
+        amplitudes, values, row = cache[abs(energy)]
         mean[:, j] = (
             amplitudes[list(indices)].conj() if energy < 0 else amplitudes[list(indices)]
         )
@@ -376,6 +344,7 @@ class _ClosureSolver:
                     NoConvergence,
                     ValueError,
                     RuntimeWarning,
+                    ArithmeticError,
                     np.linalg.LinAlgError,
                 ) as exc:
                     raise RuntimeError(

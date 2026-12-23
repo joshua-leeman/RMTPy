@@ -20,13 +20,6 @@ from .time_delay_statistics import (
     plot_time_delay_statistics_simulation,
     run_time_delay_statistics_simulation,
 )
-from .transmission_coefficients import (
-    TransmissionCoefficientsResult,
-    TransmissionCoefficientsSimulation,
-    load_transmission_coefficients_simulation,
-    plot_transmission_coefficients_simulation,
-    run_transmission_coefficients_simulation,
-)
 
 __all__ = [
     "compute_simulation_theory",
@@ -40,15 +33,10 @@ __all__ = [
     "ScatteringCorrelationsSimulation",
     "TimeDelayStatisticsResult",
     "TimeDelayStatisticsSimulation",
-    "TransmissionCoefficientsResult",
-    "TransmissionCoefficientsSimulation",
     "load_scattering_correlations_simulation",
     "load_time_delay_statistics_simulation",
-    "load_transmission_coefficients_simulation",
     "plot_scattering_correlations_simulation",
     "plot_time_delay_statistics_simulation",
-    "plot_transmission_coefficients_simulation",
     "run_scattering_correlations_simulation",
     "run_time_delay_statistics_simulation",
-    "run_transmission_coefficients_simulation",
 ]

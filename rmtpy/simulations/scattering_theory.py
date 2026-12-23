@@ -5,6 +5,11 @@ from typing import Protocol, cast
 import attrs
 import numpy as np
 
+from rmtpy.theory.transmission import (
+    predict_transmission,
+)
+from rmtpy.theory.transmission_prediction import TransmissionPrediction
+
 from ..compounds import CompoundEnsemble
 from ..scattering import (
     VWZ,
@@ -16,10 +21,6 @@ from ..scattering import (
 )
 from .base_data import Data
 from .coupling_sweep import normalize_coupling_multipliers
-from .transmission_coefficients.transmission_coefficients_theory import (
-    predict_transmission,
-)
-from .transmission_coefficients.transmission_prediction import TransmissionPrediction
 
 
 @dataclass(frozen=True)

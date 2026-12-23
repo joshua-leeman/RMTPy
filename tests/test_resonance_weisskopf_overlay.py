@@ -1,6 +1,5 @@
 import tempfile
 from contextlib import contextmanager
-from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -12,19 +11,15 @@ from matplotlib.colors import to_rgba
 
 from rmtpy import api, sampling
 from rmtpy.families import resonances
-from rmtpy.simulations import (
-    TransmissionCoefficientsSimulation,
-    compute_simulation_theory,
-)
 from rmtpy.simulations.resonance_statistics.weisskopf_reference import WeisskopfReference
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients_theory import (
+from rmtpy.theory.transmission import (
     predict_transmission,
 )
 from slurm.configuration import ScientificSpec
+from tests import transmission_support as tx
 from tests.resonance_support import compare_payload, estimate, saved, scale
 from tests.support import (
     PlotTestCase,
-    assert_data_equal,
     assert_errorbar,
     assert_line,
     build_compound,
@@ -32,10 +27,7 @@ from tests.support import (
 )
 from tests.test_state_workers import generated
 
-SOLVER = (
-    "rmtpy.simulations.transmission_coefficients."
-    "transmission_coefficients_simulation.predict_transmission"
-)
+SOLVER = "rmtpy.theory.transmission.predict_transmission"
 
 BINS = dict(
     edges=np.linspace(-1.2, 1.2, 21), width_edges=np.geomspace(10**-2.5, 10**4.5, 22)
@@ -68,37 +60,26 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
     def setUp(self):
         super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for name in (
-            "raw_transmission_theory.NUM_RAW_THEORY_POINTS",
-            "transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
-        ):
-            self.enterContext(patch("rmtpy.simulations." + name, 7))
 
     def resonance(self, **options):
         return saved(self.root, indices=(1, 2), **options)
 
-    def transmission(
-        self, *, theory=False, seed=456, count=3, multipliers=(1.0,), folder=None
-    ):
-        run = TransmissionCoefficientsSimulation(
-            compound=build_compound(seed=seed),
-            realizs=count,
-            channel_indices=(1,),
-            correlation_indices=((0, 0, 0, 0),),
-            coupling_multipliers=multipliers,
-            compute_theory=theory,
+    def transmission(self, *, seed=456, count=3, multipliers=(1.0,), theory=False):
+        source = tx.saved(self.root, seed=seed, count=count, multipliers=multipliers)
+        measured = tx.retained(source, tx.estimate(source))
+        model = tx.retained(
+            source,
+            tx.predict(source, zero_gap=theory, **({"inner_order": 8} if theory else {})),
         )
-        run.execute()
-        return run, run.save(self.root if folder is None else folder)
+        return source, dict(
+            transmission_id=source.id,
+            estimate_id=measured.id,
+            prediction_id=model.id,
+            transmission_opening=0,
+        )
 
-    def cross(self, run, directory, **changes):
-        options = dict(
-            store=self.root,
-            resonance_id=run.id,
-            opening=0,
-            transmission_directory=directory,
-            source_id=api.transmission_id(directory),
-        )
+    def cross(self, run, ids, **changes):
+        options = dict(store=self.root, resonance_id=run.id, opening=0, **ids)
         identifier = api.compare_transmission(**(options | changes))
         result = api.load(identifier, store=self.root)
         self.assertEqual(result.parent_id, run.id)
@@ -106,7 +87,8 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
         self.assertEqual(
             result.details["direction"], "transmission over resonance widths"
         )
-        self.assertEqual(result.details["transmission_id"], options["source_id"])
+        for key in ids:
+            self.assertEqual(result.details[key], (options | changes)[key])
         return result
 
     def retain(self, run, result):
@@ -125,7 +107,14 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
                 with patch(SOLVER, wraps=predict_transmission) as solver:
                     transmission, dest = self.transmission(theory=ready)
                 self.assertEqual(solver.call_count, 1)
-                original = contents(dest)
+                originals = {
+                    key: contents(self.root / "objects" / key)
+                    for key in (
+                        transmission.id,
+                        dest["estimate_id"],
+                        dest["prediction_id"],
+                    )
+                }
                 first = None
                 for available in (False, True):
                     if available:
@@ -135,34 +124,27 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
                             prediction.values["transmissions"].sum(axis=0) / (2 * np.pi),
                         )
                     with offline():
-                        loaded = TransmissionCoefficientsSimulation.load(dest)
-                        restored = api.load(run.id, store=self.root)
+                        measured = api.load(dest["estimate_id"], store=self.root)
+                        model = api.load(dest["prediction_id"], store=self.root)
                         result = self.cross(run, dest)
-                    if available:
-                        self.assertEqual(result.id, first)
-                    else:
+                    if first is None:
                         first = result.id
-                    self.assertEqual(restored.plan, run.plan)
-                    self.assertEqual(restored.membership, run.membership)
+                    self.assertEqual(first, result.id)
                     self.assertEqual(result.retained, 2)
                     self.assertEqual(result.details["realizations"], 3)
                     self.assertEqual(contents(folder), before)
-                    self.assertEqual(contents(dest), original)
-                    raw = loaded.results[1.0]
-                    self.assertEqual(raw.correlation_data.theory_computed, ready)
+                    for key, value in originals.items():
+                        self.assertEqual(contents(self.root / "objects" / key), value)
+                    self.assertEqual("cov" in model.values, ready)
                     np.testing.assert_array_equal(
-                        result.values["measured"], raw.weisskopf_data.weisskopf_estimate
+                        result.values["measured"], measured.values["escape"][0, 0]
                     )
                     np.testing.assert_array_equal(
+                        result.values["plugin"], measured.values["escape"][1, 0]
+                    )
+                    np.testing.assert_allclose(
                         result.values["weisskopf"],
-                        raw.correlation_data.theory_transmission_coefficients.sum(axis=0)
-                        / (2 * np.pi),
-                    )
-                    np.testing.assert_array_equal(
-                        transmission.results[1.0]
-                        .transmission_data[0]
-                        .theory_transmission_coefficients,
-                        raw.correlation_data.theory_transmission_coefficients[1],
+                        model.values["T"].sum(axis=1) / (2 * np.pi),
                     )
 
     def test_resonance_theory_is_required_and_immutable(self):
@@ -185,43 +167,26 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
 
     def test_deferred_transmission_completion_and_force(self):
         run = self.resonance()
-        transmission, dest = self.transmission()
-        prior = self.cross(run, dest)
-        source = api.transmission_id(dest)
-        measured = deepcopy(tuple(transmission))
-        with offline():
-            for force in (False, True):
-                completed = compute_simulation_theory(
-                    dest / "manifest.json", replot=False, force=force
-                )
-                for before, after in zip(measured, completed, strict=True):
-                    for name in (
-                        "scattering_diagonal_sum",
-                        "realiz_feature_mean",
-                        "realiz_cross_products",
-                    ):
-                        if hasattr(before, name):
-                            np.testing.assert_array_equal(
-                                getattr(before, name), getattr(after, name)
-                            )
-                self.assertNotEqual(api.transmission_id(dest), source)
-                with self.assertRaisesRegex(ValueError, "Stale"):
-                    self.cross(run, dest, source_id=source)
-                replacement = self.cross(run, dest)
-                self.assertNotEqual(replacement.id, prior.id)
-                with self.assertRaisesRegex(ValueError, "committed ID"):
-                    api.attach(run, replace(replacement, id=prior.id))
-                compare_payload(self, prior, api.load(prior.id, store=self.root))
-                np.testing.assert_equal(
-                    prior.values["measured"], replacement.values["measured"]
-                )
-                source = api.transmission_id(dest)
-                prior = replacement
+        source, ids = self.transmission()
+        prior = self.cross(run, ids)
+        before = contents(self.root / "objects")
+        with no_sampling():
+            revised = tx.retained(
+                source, tx.predict(source, zero_gap=True, inner_order=8)
+            )
+            self.assertNotEqual(revised.id, ids["prediction_id"])
+            other = self.cross(run, ids, prediction_id=revised.id)
+            self.assertNotEqual(other.id, prior.id)
+            self.assertEqual(self.cross(run, ids).id, prior.id)
+            for path, data in before.items():
+                self.assertEqual((self.root / "objects" / path).read_bytes(), data)
 
     def test_effective_strength_matching_and_early_rejection(self):
         base = build_compound()
         run = self.resonance(compound=attrs.evolve(base, couplings=0.1 * base.couplings))
-        transmission, dest = self.transmission(multipliers=(0.1, 1.0))
+        source, ids = self.transmission(multipliers=(0.1, 1.0))
+        narrow = tx.retained(source, tx.predict(source, energies=[0.0]))
+        dense = tx.retained(source, tx.predict(source, energies=np.linspace(-1, 1, 51)))
         _, wrong = self.transmission()
         larger = self.resonance(
             compound=attrs.evolve(
@@ -231,37 +196,28 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
             )
         )
         with offline():
-            result = self.cross(run, dest)
-            self.assertEqual(result.details["transmission_multiplier"], 0.1)
-            with self.assertRaisesRegex(ValueError, "matching physical opening"):
+            self.assertEqual(self.cross(run, ids).details["transmission_multiplier"], 0.1)
+            with self.assertRaisesRegex(ValueError, "cover"):
+                self.cross(run, ids, prediction_id=narrow.id)
+            overlay = self.cross(run, ids, prediction_id=dense.id)
+            np.testing.assert_array_equal(overlay.values["theory_energies"], dense.times)
+            np.testing.assert_array_equal(overlay.times, source.plan.energies)
+            with self.assertRaisesRegex(ValueError, "matching physical"):
                 self.cross(run, wrong)
             with self.assertRaisesRegex(ValueError, "generation"):
-                self.cross(larger, dest)
-            with self.assertRaisesRegex(ValueError, "Stale"):
-                self.cross(run, wrong, source_id=api.transmission_id(dest))
+                self.cross(larger, ids)
             before = contents(self.root / "objects")
-            for options in (
-                dict(source_id="0" * 64),
+            for changes in (
+                dict(prediction_id=wrong["prediction_id"]),
+                dict(estimate_id=ids["prediction_id"]),
+                dict(transmission_id="0" * 64),
                 dict(resonance_id="bad"),
-                dict(resonance_id=api.transmission_id(dest), source_id=run.id),
-                dict(resonance_id=result.id),
-                dict(transmission_directory=dest / "missing"),
+                dict(transmission_opening=1),
+                dict(resonance_id=ids["transmission_id"], transmission_id=run.id),
             ):
-                with (
-                    self.subTest(options=options),
-                    self.assertRaises((ValueError, FileNotFoundError)),
-                ):
-                    self.cross(run, dest, **options)
-            width = transmission.results[0.1].weisskopf_data
-            object.__setattr__(width, "theory_energies", width.theory_energies[1:-1])
-            with (
-                patch.object(
-                    TransmissionCoefficientsSimulation, "load", return_value=transmission
-                ),
-                self.assertRaisesRegex(ValueError, "support"),
-            ):
-                self.cross(run, dest)
-            self.assertEqual(before, contents(self.root / "objects"))
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self.cross(run, ids, **changes)
+            self.assertEqual(contents(self.root / "objects"), before)
 
     def test_portable_plot_uses_white_points_green_theory_and_physical_energy(self):
         run = self.resonance()
@@ -269,11 +225,9 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
         theory = self.retain(run, scale(run))
         transmission, dest = self.transmission()
         result = self.cross(run, dest)
-        width = transmission.results[1.0].weisskopf_data
-        _, lone_directory = self.transmission(count=1, folder=self.root / "single")
+        width = tx.estimate(transmission)
+        _, lone_directory = self.transmission(count=1)
         lone = self.cross(run, lone_directory)
-        lone_directory.rename(self.root / "single-moved")
-        dest.rename(self.root / "moved")
         with offline():
             view, theory, result = [
                 api.load(item.id, store=self.root) for item in (view, theory, result)
@@ -318,15 +272,15 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
                 self.assertIn("Weisskopf theory (gaussian-finite-opening)", labels)
                 self.assertIn("Moldauer–Simonius (gaussian-finite-opening)", labels)
                 self.assertIn("Weisskopf estimate (Monte Carlo)", labels)
-                valid = np.isfinite(width.weisskopf_estimate) & (
-                    width.weisskopf_estimate > 0
+                valid = np.isfinite(width.values["escape"][0, 0]) & (
+                    width.values["escape"][0, 0] > 0
                 )
                 self.assertTrue(valid.any())
                 np.testing.assert_array_equal(
-                    markers.get_xdata(), width.energies[valid] / radius
+                    markers.get_xdata(), width.times[valid] / radius
                 )
                 np.testing.assert_array_equal(
-                    markers.get_ydata(), width.weisskopf_estimate[valid]
+                    markers.get_ydata(), width.values["escape"][0, 0][valid]
                 )
 
     def test_raw_curve_is_saved_and_unfolded_complex_histograms_are_absent(self):
@@ -350,84 +304,57 @@ class ResonanceWeisskopfOverlayTests(PlotTestCase):
         self.assertEqual(contents(self.root / "objects"), original)
 
     def test_transmission_replot_keeps_required_source_reference_unchanged(self):
-        run = self.resonance()
-        theory = self.retain(run, scale(run))
-        view = self.retain(run, estimate(run, "complex_histogram", **BINS))
-        _, dest = self.transmission(theory=True)
-        result = self.cross(run, dest)
-        before = contents(self.root / "objects")
+        source, ids = self.transmission(theory=True)
+        original = contents(self.root / "objects")
         with offline():
-            compute_simulation_theory(dest / "manifest.json", replot=False)
-            _, ax = plt.subplots()
-            api.plot(view, predictions=[theory, result], axes=ax)
-        self.assertEqual(before, contents(self.root / "objects"))
+            measured = api.load(ids["estimate_id"], store=self.root)
+            model = api.load(ids["prediction_id"], store=self.root)
+            for name in ("T", "escape", "cov"):
+                axis = tx.draw(measured, name, [model])
+                self.assertTrue(axis.lines)
+        self.assertEqual(original, contents(self.root / "objects"))
 
     def test_aggregation_preserves_reference_counts_and_reuses_its_theory(self):
-        run = self.resonance()
-        view = self.retain(run, estimate(run, "complex_histogram", **BINS))
-        jobs = self.root / "jobs"
-        for rank in range(2):
-            self.transmission(folder=jobs / f"job_{rank}_outputs", seed=rank)
-        with offline():
-            pooled = TransmissionCoefficientsSimulation.aggregate(
-                jobs, compute_theory=True
-            )
-            self.assertEqual(pooled.realizs, 6)
-            dest = pooled.save(self.root)
-            result = self.cross(run, dest)
-            self.assertEqual(result.retained, 2)
-            self.assertEqual(result.details["realizations"], 6)
-            compare_payload(self, view, api.load(view.id, store=self.root))
-            loaded = TransmissionCoefficientsSimulation.load(dest)
-            assert_data_equal(
-                self,
-                pooled.results[1.0].weisskopf_data,
-                loaded.results[1.0].weisskopf_data,
-            )
-            np.testing.assert_array_equal(
-                result.values["measured"],
-                loaded.results[1.0].weisskopf_data.weisskopf_estimate,
-            )
+        first, ids = self.transmission(seed=456)
+        second, _ = self.transmission(seed=789)
+        pooled = api.save(api.pool([second, first]), store=self.root)
+        model = tx.retained(pooled, tx.predict(pooled))
+        reference = api.load(ids["prediction_id"], store=self.root)
+        self.assertEqual(model.retained, 6)
+        self.assertEqual(reference.retained, 3)
+        for key in model.values:
+            np.testing.assert_array_equal(reference.values[key], model.values[key])
 
     def test_reference_does_not_change_physical_measurements_or_theory(self):
         run = self.resonance()
-        _, dest = self.transmission(theory=True)
-        independent, _ = self.transmission(theory=True, folder=self.root / "control")
-        before = contents(dest)
-        with offline():
-            self.cross(run, dest)
-            loaded = TransmissionCoefficientsSimulation.load(dest)
-        self.assertEqual(contents(dest), before)
-        for actual, expected in zip(
-            loaded.results[1.0], independent.results[1.0], strict=True
-        ):
-            assert_data_equal(self, actual, expected)
+        source, ids = self.transmission(theory=True)
+        independent, _ = self.transmission(theory=True)
+        prior = tx.estimate(source)
+        self.cross(run, ids)
+        np.testing.assert_array_equal(source.amplitudes, independent.amplitudes)
+        compare_payload(self, prior, api.load(ids["estimate_id"], store=self.root))
 
     def test_calculation_failures_leave_both_saved_runs_unchanged(self):
         run = self.resonance()
-        _, dest = self.transmission()
+        source, ids = self.transmission()
         before = contents(self.root / "objects")
-        original = contents(dest)
         with (
-            patch.object(
-                TransmissionCoefficientsSimulation,
-                "_compute_correlation_theory",
+            patch(
+                "rmtpy.theory.comparison.evaluate_scattering_correlations",
                 side_effect=RuntimeError("test failure"),
             ),
             self.assertRaisesRegex(RuntimeError, "test failure"),
         ):
-            compute_simulation_theory(dest / "manifest.json", replot=False, force=True)
+            tx.predict(source, zero_gap=True)
         with (
             offline(),
             patch("rmtpy.store._commit", side_effect=RuntimeError("cannot publish")),
             self.assertRaisesRegex(RuntimeError, "cannot publish"),
         ):
-            self.cross(run, dest)
-        for path, data in original.items():
-            self.assertEqual((dest / path).read_bytes(), data)
+            self.cross(run, ids)
         self.assertEqual(contents(self.root / "objects"), before)
         with offline():
-            self.cross(run, dest)
+            self.cross(run, ids)
 
     def test_resonance_slurm_workers_share_the_required_reference_once(self):
         spec = ScientificSpec.create(

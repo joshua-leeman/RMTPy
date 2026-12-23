@@ -34,9 +34,6 @@ from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
     TimeDelayHistogramPlot,
     UnfoldedTimeDelayHistogramPlot,
 )
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
-    TransmissionCoefficientsPlot,
-)
 from tests.scattering_support import build_scattering_simulation
 from tests.support import PlotTestCase, build_simulation
 from tests.test_elastic_enhancement_factor import build as build_enhancement_simulation
@@ -170,20 +167,19 @@ class PlottingEditTests(PlotTestCase):
     def test_scalar_errorbars_respect_ordinate_policy_without_modifying_errors(
         self,
     ):
-        transmission = build_simulation("transmission", max_degree=0)
-        from rmtpy.simulations import TransmissionCoefficientsSimulation
+        from tests.transmission_support import draw, series
 
-        assert isinstance(transmission, TransmissionCoefficientsSimulation)
-        transmission_data = transmission.results[1.0].transmission_data[0]
-        transmission_data.transmission_coefficients[:] = 0.1
-        transmission_data.transmission_coefficients_standard_error[:] = 0.4
+        data = series(T=0.1, T_se=0.4)
+        axis = draw(data)
+        self.assertLess(axis.get_ylim()[0], -0.3)
+        np.testing.assert_array_equal(data.values["T_se"], 0.4)
+        self.assertAlmostEqual(
+            np.array(axis.collections[0].get_segments())[:, :, 1].min(), -0.3
+        )
         enhancement = build_enhancement_simulation(degree=0)
         enhancement.data.enhancement_factor[:] = 0.1
         enhancement.data.enhancement_standard_error[:] = 0.4
         plots = (
-            TransmissionCoefficientsPlot(
-                data=transmission_data, context=transmission.manifest
-            ),
             ElasticEnhancementFactorPlot(
                 data=enhancement.data, context=enhancement.manifest
             ),
@@ -205,9 +201,6 @@ class PlottingEditTests(PlotTestCase):
                 cast(LineCollection, plot.ax.collections[0]).get_segments()
             )
             self.assertAlmostEqual(float(endpoints[:, :, 1].min()), -0.3)
-        np.testing.assert_array_equal(
-            transmission_data.transmission_coefficients_standard_error, 0.4
-        )
         np.testing.assert_array_equal(enhancement.data.enhancement_standard_error, 0.4)
 
     def test_pole_width_heights_are_pdf_values_without_changing_saved_data(self):

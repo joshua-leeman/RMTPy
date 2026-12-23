@@ -18,7 +18,7 @@ from rmtpy.simulations.theory_lifecycle import (
 from tests.scattering_support import build_scattering_simulation
 from tests.test_elastic_enhancement_factor import build as enhancement
 from tests.test_wigner_time_delay import correlation_data
-from tests.test_zero_separation_correlations import simulation as transmission
+from tests.transmission_support import predict, retained, saved
 
 
 class SavedScatteringAccuracyTests(unittest.TestCase):
@@ -57,10 +57,40 @@ class SavedScatteringAccuracyTests(unittest.TestCase):
 
     def test_new_fields_roundtrip_for_all_four_data_families(self):
         scatter = build_scattering_simulation()
-        zero = transmission()
         items = [next(iter(scatter)), enhancement().data, correlation_data()]
-        items += [data for data in zero if hasattr(data, "theory_accuracy_status")]
-        self.assertEqual(len(items), 5)  # two coupling strengths for transmission
+        with tempfile.TemporaryDirectory() as root:
+            run = saved(root, multipliers=(0.5, 1.0), energies=(0.0,))
+            attachments = []
+            for opening in (0, 1):
+                with warnings.catch_warnings(record=True):
+                    prediction = predict(
+                        run,
+                        opening=opening,
+                        zero_gap=True,
+                        inner_order=8,
+                        max_inner_order=8,
+                    )
+                restored = retained(run, prediction)
+                for field in (
+                    "inner_error_estimate",
+                    "accuracy_status",
+                    "inner_order_used",
+                    "outer_error",
+                ):
+                    np.testing.assert_array_equal(
+                        restored.values[field], prediction.values[field]
+                    )
+                    self.assertFalse(restored.values[field].flags.writeable)
+                self.assertTrue(
+                    np.any(
+                        restored.values["accuracy_status"] == AccuracyStatus.NOT_CONVERGED
+                    )
+                )
+                self.assertTrue(np.all(np.asarray(restored.details["evaluations"]) > 0))
+                self.assertEqual(restored.details["opening"], opening)
+                self.assertIn("unverified", str(restored.details["messages"]))
+                attachments.append(restored.id)
+            self.assertEqual(len(items) + len(set(attachments)), 5)
         for data in items:
             with self.subTest(data=type(data).__name__):
                 for name in data._statistics:

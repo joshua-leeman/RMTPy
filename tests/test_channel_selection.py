@@ -19,10 +19,6 @@ from rmtpy.fermions import MajoranaFermionBasis
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
     TimeDelayStatisticsSimulation,
-    TransmissionCoefficientsSimulation,
-)
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
-    TransmissionCoefficientsPlot,
 )
 from slurm.configuration import ScientificSpec
 
@@ -348,20 +344,15 @@ class ChannelSelectionTests(unittest.TestCase):
                 ensemble=GUE(seed=123, num_majoranas=8, max_spectral_polynomial_degree=0),
                 **selector,
             )
-            simulation = TransmissionCoefficientsSimulation(
-                compound=compound,
-                channel_indices=(0,),
-                correlation_indices=((0, 0, 0, 0),),
-                realizs=2,
-            )
-            plot = TransmissionCoefficientsPlot(
-                data=simulation.results[1.0].transmission_data[0],
-                context=simulation.manifest,
-            )
-            plot.set_derived_attributes()
-            self.assertIn(f"; {compound.num_open_channels},", plot.axes.title)
-            self.assertEqual(f"${label}$", compound.channel_label)
-            self.assertNotIn("None", plot.monte_carlo_label())
+            from tests.transmission_support import draw, estimate, saved
+
+            with tempfile.TemporaryDirectory() as root:
+                run = saved(root, compound=compound, count=2)
+                axis = draw(estimate(run))
+                self.assertEqual(f"${label}$", compound.channel_label)
+                self.assertEqual(run.plan.contacts.channels, compound.num_open_channels)
+                self.assertIn(str(run.plan.contacts.labels[0]), axis.get_ylabel())
+                self.assertNotIn("None", axis.get_title())
 
     def test_slurm_direct_counts_and_required_selectors(self) -> None:
         for name in ("GOE", "Poisson", "SYK"):

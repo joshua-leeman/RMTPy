@@ -22,10 +22,10 @@ from rmtpy.simulations.scattering_theory import (
     evaluate_scattering_correlations,
     predict_scattering_inputs,
 )
-from rmtpy.simulations.transmission_coefficients.self_consistent_transmission import (
-    TransmissionPrediction,
-    self_consistent_transmission,
+from rmtpy.theory.transmission import (
+    predict_transmission,
 )
+from rmtpy.theory.transmission_prediction import TransmissionPrediction
 from tests.scattering_support import build_scattering_simulation
 from tests.support import no_sampling
 from tests.test_elastic_enhancement_factor import build
@@ -71,7 +71,7 @@ class DeterministicTheoryTests(unittest.TestCase):
             )
             energy = 0.2
             self.assertAlmostEqual(inputs.energy, energy)
-            direct = self_consistent_transmission(
+            direct = predict_transmission(
                 compound=attrs.evolve(compound, couplings=3 * compound.couplings),
                 energies=np.array([energy, energy + 0.1]),
             )
@@ -106,9 +106,7 @@ class DeterministicTheoryTests(unittest.TestCase):
         self.assertEqual(state, compound.ensemble.sequence)
         for invalid in ([], [np.nan], [np.inf]):
             with self.assertRaises(ValueError):
-                self_consistent_transmission(
-                    compound=compound, energies=np.array(invalid)
-                )
+                predict_transmission(compound=compound, energies=np.array(invalid))
 
     def test_scattering_and_gaussian_inputs_are_independent(
         self,

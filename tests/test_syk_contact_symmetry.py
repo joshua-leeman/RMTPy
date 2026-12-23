@@ -23,12 +23,12 @@ from rmtpy.simulations import ScatteringCorrelationsSimulation
 from rmtpy.simulations.resonance_statistics.width_references import (
     width_reference_parameters,
 )
-from rmtpy.simulations.transmission_coefficients import predict_transmission
-from rmtpy.simulations.transmission_coefficients.transmission_closure import (
-    solve_transmission_closure,
-)
-from rmtpy.simulations.transmission_coefficients.transmission_covariance import (
+from rmtpy.theory.covariance import (
     prepare_aperture,
+)
+from rmtpy.theory.transmission import predict_transmission
+from rmtpy.theory.transmission_closure import (
+    solve_transmission_closure,
 )
 
 

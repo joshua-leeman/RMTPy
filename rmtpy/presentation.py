@@ -10,6 +10,7 @@ from .records import (
     Prediction,
     ResonanceResult,
     StateResult,
+    TransmissionResult,
     WidthResult,
     validate_result,
 )
@@ -37,12 +38,23 @@ def _mark_unavailable(axes, times, missing):
 
 
 def plot(
-    estimate: Estimate | StateResult | WidthResult | ResonanceResult,
+    estimate: Estimate | StateResult | WidthResult | ResonanceResult | TransmissionResult,
     *,
-    predictions: Iterable[Prediction | StateResult | WidthResult | ResonanceResult],
+    predictions: Iterable[
+        Prediction | StateResult | WidthResult | ResonanceResult | TransmissionResult
+    ],
     axes,
     quantity=None,
+    **settings,
 ) -> tuple:
+    if isinstance(estimate, TransmissionResult):
+        from . import transmission_plots
+
+        return transmission_plots.plot(
+            estimate, axes=axes, predictions=predictions, quantity=quantity, **settings
+        )
+    if settings:
+        raise ValueError("Unsupported plotting options")
     if isinstance(estimate, ResonanceResult):
         from . import pole_plots
 
@@ -149,12 +161,17 @@ def plot(
 
 
 def export(
-    result: Estimate | Prediction | StateResult | WidthResult | ResonanceResult,
+    result: Estimate
+    | Prediction
+    | StateResult
+    | WidthResult
+    | ResonanceResult
+    | TransmissionResult,
     *,
     selection: str,
     destination: str | Path,
 ) -> None:
-    if isinstance(result, ResonanceResult):
+    if isinstance(result, ResonanceResult | TransmissionResult):
         from . import pole_plots
 
         return pole_plots.export(result, selection, destination)

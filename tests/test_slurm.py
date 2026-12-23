@@ -57,10 +57,14 @@ SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
         multipliers=[1.0],
     ),
     "time-delay-statistics": {"energies": [-0.25, 0.0, 0.25]},
-    "transmission-coefficients": {
-        "channel_indices": [1, 0],
-        "correlation_indices": [[0, 0, 0, 0]],
-    },
+    "transmission": dict(
+        fields=["amplitudes"],
+        coordinate="raw",
+        contacts=np.eye(8, 2).tolist(),
+        multipliers=[1.0],
+        energies=[-0.25, 0.0, 0.25],
+        pairs=[[0, 0, 0, 0]],
+    ),
 }
 
 
@@ -80,14 +84,14 @@ def create_spec(
         "stream": 456,
     }
     if ensemble == "SYK":
-        source.update(q=4, parity=family != "transmission-coefficients")
+        source.update(q=4, parity=family != "transmission")
     return ScientificSpec.create(
         simulation=family,
         ensemble=source,
         compound=None
-        if family == "resonances"
+        if family in ("resonances", "transmission")
         else {
-            "Nf": 1 if family == "transmission-coefficients" and ensemble == "SYK" else 2,
+            "Nf": 2,
             "v": 0.5,
         },
         simulation_arguments=SIMULATION_ARGUMENTS[family],
@@ -324,7 +328,7 @@ class ScientificSpecificationTests(unittest.TestCase):
                 restored = ScientificSpec.from_json(spec.to_json())
                 self.assertEqual(restored, spec)
                 self.assertEqual(restored.total_realizs, 4)
-                if family == "resonances":
+                if family in ("resonances", "transmission"):
                     plan = restored.manifest.plan()
                     self.assertEqual(plan.generation.precision, "float64")
                     self.assertEqual(plan.generation.law, "SYK")
@@ -401,7 +405,11 @@ class ScientificSpecificationTests(unittest.TestCase):
                         totals=False,
                     ),
                 ),
-                ("transmission-coefficients", {"Nf": 2}, {"channel_indices": [0, 0]}),
+                (
+                    "transmission",
+                    None,
+                    SIMULATION_ARGUMENTS["transmission"] | {"columns": [0, 0]},
+                ),
                 ("resonance-statistics", {"Nf": 1}, {}),
                 ("resonances", None, {}),
                 (
@@ -587,12 +595,6 @@ class SlurmScriptTests(unittest.TestCase):
 class DistributedRuntimeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(mock_references())
-        self.enterContext(
-            patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_coefficients_simulation.NUM_THEORY_POINTS",
-                5,
-            )
-        )
 
     def test_generated_script_executes_all_three_stages(self) -> None:
         with tempfile.TemporaryDirectory() as root:
@@ -617,7 +619,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                 workspace = prepare_workspace(directory / "workspace", spec)
                 self.assertEqual(load_spec(workspace), spec)
                 _ = run_ranks(workspace)
-                if family == "resonances":
+                if family in ("resonances", "transmission"):
                     from tests.test_state_workers import compare_rows
 
                     serial = api.sample(
@@ -643,6 +645,8 @@ class DistributedRuntimeTests(unittest.TestCase):
                             json.loads(receipt.attempt)["job_id"], "offline-test"
                         )
                     compare_rows(saved, serial)
+                    if family == "transmission":
+                        np.testing.assert_array_equal(saved.amplitudes, serial.amplitudes)
                     continue
                 policy = cast(
                     dict[str, object], spec.manifest.configuration["parameters"]
@@ -824,27 +828,32 @@ class DistributedRuntimeTests(unittest.TestCase):
 
 class SweepConfigurationTests(unittest.TestCase):
     def test_transmission_requires_correlation_selection(self):
-        with self.assertRaisesRegex(ValueError, "correlation_indices"):
-            ScientificSpec.create(
-                simulation="transmission-coefficients",
-                ensemble=dict(name="GOE", N=8, seed=4, max_degree=0),
-                simulation_arguments=dict(channel_indices=[0]),
-                realizs=6,
-                tasks=2,
-            )
+        for pair in ([0, 0, 1], [0, 1, 0, 2]):
+            with self.assertRaises(ValueError):
+                ScientificSpec.create(
+                    simulation="transmission",
+                    ensemble=dict(name="GOE", N=8, seed=4, max_degree=0),
+                    simulation_arguments=SIMULATION_ARGUMENTS["transmission"]
+                    | {"pairs": [pair]},
+                    realizs=6,
+                    tasks=2,
+                )
 
     def test_slurm_registers_and_serializes_simulation_level_inputs(self):
+        request = ScientificSpec.create(
+            simulation="transmission",
+            ensemble=dict(name="GUE", N=8, seed=4, max_degree=0),
+            simulation_arguments=SIMULATION_ARGUMENTS["transmission"]
+            | {"multipliers": [10, 1, 0.1], "tile": 2},
+            realizs=6,
+            tasks=2,
+            plot=False,
+        )
+        plan = ScientificSpec.from_json(request.to_json()).manifest.plan()
+        self.assertEqual(plan.multipliers, (10.0, 1.0, 0.1))
+        self.assertEqual(plan.tile, 2)
+        self.assertEqual(plan.pairs, ((0, 0, 0, 0),))
         for family, args in (
-            (
-                "transmission-coefficients",
-                dict(
-                    channel_indices=[0],
-                    correlation_indices=[[0, 0, 0, 0]],
-                    theory_inner_order=16,
-                    theory_atol=1e-8,
-                    theory_rtol=1e-7,
-                ),
-            ),
             (
                 "time-delay-statistics",
                 dict(
@@ -877,9 +886,6 @@ class SweepConfigurationTests(unittest.TestCase):
             self.assertEqual(simulation.realizs, 6)
             assert isinstance(simulation, CouplingSweepSimulation)
             self.assertEqual(tuple(simulation.results), (10, 1, 0.1))
-            if family == "transmission-coefficients":
-                for name in ("theory_inner_order", "theory_atol", "theory_rtol"):
-                    self.assertEqual(getattr(simulation, name), args[name])
             if family == "time-delay-statistics":
                 self.assertFalse(hasattr(simulation, "raw_linear_delay_range"))
                 self.assertFalse(hasattr(simulation, "unfolded_linear_delay_range"))

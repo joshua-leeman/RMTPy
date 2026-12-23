@@ -8,7 +8,6 @@ type RealArray = np.ndarray[tuple[int, ...], np.dtype[np.floating]]
 type IntegerArray = np.ndarray[tuple[int, ...], np.dtype[np.integer]]
 type ComplexArray = np.ndarray[tuple[int, ...], np.dtype[np.complexfloating]]
 
-TRANSMISSION_ESTIMATOR: str = "transmission-u2-v1"
 SCATTERING_ESTIMATOR: str = "scattering-u2-u4-v1"
 ENHANCEMENT_ESTIMATOR: str = "enhancement-group-jackknife-u2-v1"
 
@@ -72,20 +71,6 @@ def jackknife_statistics(
         np.where(valid, full - center, np.nan),
         np.where(valid, np.sqrt(variance), np.nan),
     )
-
-
-def transmission_estimates(
-    mean: ComplexArray, centered_norm_sum: RealArray, count: int
-) -> tuple[RealArray, RealArray]:
-    """Exactly unbiased IID transmission and the previous clipped plug-in."""
-    raw = 1 - np.abs(mean) ** 2
-    plugin = np.clip(raw, 0.0, 1.0) if count else np.zeros(mean.shape)
-    corrected = (
-        raw + centered_norm_sum / (count * (count - 1))
-        if count >= 2
-        else np.full(mean.shape, np.nan)
-    )
-    return corrected, plugin
 
 
 def update_complex_variance(

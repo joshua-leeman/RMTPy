@@ -24,11 +24,11 @@ from rmtpy.simulations import (
 from rmtpy.simulations.resonance_statistics.width_references import (
     width_reference_parameters,
 )
-from rmtpy.simulations.transmission_coefficients import predict_transmission
-from rmtpy.simulations.transmission_coefficients.transmission_covariance import (
+from rmtpy.theory.covariance import (
     coupling_matrix,
 )
 from rmtpy.theory.spectra import gaussian_bulk
+from rmtpy.theory.transmission import predict_transmission
 
 
 def symplectic_form(dimension):

@@ -26,7 +26,6 @@ from rmtpy.simulations import (
     ScatteringCorrelationsSimulation,
     Simulation,
     TimeDelayStatisticsSimulation,
-    TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.base_simulation import SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
@@ -63,7 +62,6 @@ COMPOUND_TYPES: dict[str, type[CompoundEnsemble]] = {
 SIMULATION_TYPES: dict[str, type[Simulation]] = {
     "elasticenhancementfactor": ElasticEnhancementFactorSimulation,
     "timedelaystatistics": TimeDelayStatisticsSimulation,
-    "transmissioncoefficients": TransmissionCoefficientsSimulation,
     "scatteringcorrelations": ScatteringCorrelationsSimulation,
 }
 
@@ -129,20 +127,18 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
         },
         {"energies"},
     ),
-    "transmissioncoefficients": (
+    "transmission": (
         {
-            "channel_indices",
-            "correlation_indices",
-            "theory_inner_order",
-            "theory_inner_mode",
-            "theory_max_inner_order",
-            "theory_on_nonconvergence",
-            "theory_atol",
-            "theory_rtol",
-            "coupling_multipliers",
-            "compute_theory",
+            "fields",
+            "coordinate",
+            "contacts",
+            "multipliers",
+            "energies",
+            "pairs",
+            "columns",
+            "tile",
         },
-        {"channel_indices", "correlation_indices"},
+        {"fields", "coordinate", "contacts", "multipliers", "energies"},
     ),
     "scatteringcorrelations": (
         {
@@ -406,7 +402,7 @@ class ContactRequest(SpectralRequest):
     prefix: str | None
 
     def plan(self):
-        if self.experiment not in ("resonances", "widths"):
+        if self.experiment not in ("resonances", "widths", "transmission"):
             raise ValueError("Expected a physical contact measurement")
         ensemble = _build_ensemble(self.ensemble)
         plan = api.plan(
@@ -492,9 +488,12 @@ class ScientificSpec:
                 if self.plot or histogram:
                     _check_histogram(self.manifest.plan(), histogram)
                 return
-            if isinstance(self.manifest, StateRequest):
+            if isinstance(self.manifest, StateRequest) or (
+                isinstance(self.manifest, ContactRequest)
+                and self.manifest.experiment == "transmission"
+            ):
                 if validate_mapping(self.plot_arguments, label="Plot arguments"):
-                    raise ValueError("State figures use the measured physical grid.")
+                    raise ValueError("These figures use the measured physical grid.")
                 return
             arguments = validate_mapping(self.plot_arguments, label="Power")
             reject_unknown_keys(
@@ -658,11 +657,11 @@ class ScientificSpec:
         if (realizs is None) == (indices is None):
             raise ValueError("Specify either the total realizs or explicit indices.")
         if prefix is not None and (
-            simulation_name not in ("states", "widths", "resonances")
+            simulation_name not in ("states", "widths", "resonances", "transmission")
             or indices is not None
         ):
             raise ValueError(
-                "Use a saved prefix with states, widths or resonances and an additional count."
+                "Use a saved prefix with states, widths, resonances or transmission and an additional count."
             )
         if indices is None:
             validate_positive_integer(realizs, label="realizs")
@@ -678,7 +677,7 @@ class ScientificSpec:
         if "spectral_overlay" in arguments:
             plot_arguments["spectral_overlay"] = arguments.pop("spectral_overlay")
         ensemble_instance = _build_ensemble(ensemble)
-        if simulation_name in ("widths", "resonances"):
+        if simulation_name in ("widths", "resonances", "transmission"):
             if compound is not None:
                 raise ValueError("Supply realized contacts in the measurement")
             plot_arguments = arguments.pop(
@@ -699,6 +698,13 @@ class ScientificSpec:
                 contacts=plan.contacts.record,
                 multipliers=list(plan.multipliers),
             )
+            if simulation_name == "transmission":
+                measurements.update(
+                    energies=list(plan.energies),
+                    pairs=list(map(list, plan.pairs)),
+                    columns=list(plan.columns),
+                    tile=plan.tile,
+                )
             if simulation_name == "widths":
                 measurements.update(
                     states=list(plan.states),

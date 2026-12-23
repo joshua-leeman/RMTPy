@@ -251,7 +251,7 @@ class ScatteringSimulationTests(unittest.TestCase):
 
     def test_ideal_and_closed_transmission_predictions_set_or_reject_the_scale(self):
         from rmtpy.simulations.scattering_theory import ScatteringTheoryInputs
-        from rmtpy.simulations.transmission_coefficients.transmission_prediction import (
+        from rmtpy.theory.transmission_prediction import (
             TransmissionPrediction,
         )
 

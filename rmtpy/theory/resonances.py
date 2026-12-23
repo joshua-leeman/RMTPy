@@ -1,14 +1,8 @@
-from hashlib import sha256
-from pathlib import Path
-
 import numpy as np
 
-from ..compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from ..families.pole_statistics import endpoints, grid, result, select
-from ..plans import ensemble_for, generation_for
-from ..records import Run, digest
+from ..records import Run, TransmissionResult
 from ..scattering import VWZ, EricsonCorrelation, GUECorrelation
-from ..simulations import TransmissionCoefficientsSimulation
 from ..simulations.resonance_statistics.weisskopf_reference import WeisskopfReference
 from ..simulations.resonance_statistics.width_references import (
     perfect_coupling_width_pdf,
@@ -16,39 +10,21 @@ from ..simulations.resonance_statistics.width_references import (
     width_reference_parameters,
 )
 from ..simulations.scattering_theory import predict_scattering_inputs
-from ..simulations.transmission_coefficients.transmission_prediction import (
+from ..store import attach, load
+from .transmission_prediction import (
     DIAGNOSTIC_COLUMNS,
 )
-from ..store import attach, load
 
 
 def physical_compound(plan, index):
-    g = plan.generation
-    c = plan.contacts
-    record = c.record
-    if not c.orthogonal:
-        raise ValueError("Ensemble closure requires orthogonal physical contacts")
-    if g.multiplicity == 2 and (
-        not c.preserves_antiunitary or not record.get("partners")
-    ):
-        raise ValueError("Asymmetric or unverified paired normalization is unavailable")
-    if (g.frame or g.law) == "GOE" and not c.real:
-        raise ValueError("Real orthogonal contact frame required")
-    strength = abs(plan.multipliers[index])
-    if not strength or not np.any(c.norms):
+    from .transmission import contact_compound
+
+    multiplier = plan.multipliers[index]
+    if not multiplier or not np.any(plan.contacts.norms):
         raise ValueError("Zero Weisskopf scale for a closed opening")
-    source = ensemble_for(g)
-    cls = {"SYK": SYKCompoundEnsemble, "Poisson": PoissonCompoundEnsemble}.get(
-        g.law, CompoundEnsemble
+    return contact_compound(
+        ensemble=plan.generation, contacts=plan.contacts, multiplier=multiplier
     )
-    if "strengths" not in record and (g.frame or g.law) not in ("GOE", "GUE"):
-        raise ValueError("Unsupported orientation for the ensemble closure")
-    options = dict(symmetry_preserving_contacts=record.get("symmetry_preserving", False))
-    if record.get("fermions") is not None:
-        options["num_free_complex_fermions"] = record["fermions"]
-    else:
-        options["num_open_channels"] = c.channels
-    return cls(ensemble=source, couplings=c.norms * strength, **options)
 
 
 def escape_scale(values):
@@ -213,100 +189,89 @@ def predict(run, *, law, opening, **options):
     )
 
 
-def transmission_id(directory):
-    root = Path(directory)
-    manifest = root / "manifest.json"
-    if not manifest.is_file():
-        raise ValueError("Supply the exact saved transmission directory")
-    files = [manifest, *sorted(root.rglob("*.npz"))]
-    hashes = {}
-    for p in files:
-        if p.is_symlink() or not p.resolve().is_relative_to(root.resolve()):
-            raise ValueError("Transmission source must be self-contained")
-        h = sha256()
-        with p.open("rb") as stream:
-            for block in iter(lambda: stream.read(1048576), b""):
-                h.update(block)
-        hashes[p.relative_to(root).as_posix()] = h.hexdigest()
-    return digest(dict(family="transmission", files=hashes))
-
-
 def compare_transmission(
-    *, store, resonance_id, opening, transmission_directory, source_id
+    *,
+    store,
+    resonance_id,
+    opening,
+    transmission_id,
+    estimate_id,
+    prediction_id,
+    transmission_opening,
 ):
     run = load(resonance_id, store=store)
+    source = load(transmission_id, store=store)
     if not isinstance(run, Run) or run.plan.experiment != "resonances":
         raise ValueError("Specify the numerical resonance ID")
+    if not isinstance(source, Run) or source.plan.experiment != "transmission":
+        raise ValueError("Specify the numerical transmission ID")
     rows = select(run, opening)
-    if transmission_id(transmission_directory) != source_id:
-        raise ValueError("Stale transmission source")
-    transmission = TransmissionCoefficientsSimulation.load(transmission_directory)
-    plan = run.plan
-    contacts = plan.contacts
-    if generation_for(transmission.compound.ensemble) != plan.generation:
-        raise ValueError("Incompatible generation")
-    target = plan.multipliers[opening]
-    matches = []
-    for m in transmission.coupling_multipliers:
-        candidate = transmission.effective_compound(m).contacts
-        if candidate.labels == contacts.labels and all(
-            np.array_equal(candidate.column(i), target * contacts.column(i))
-            for i in range(contacts.channels)
-        ):
-            matches.append(m)
-    if len(matches) != 1:
-        raise ValueError("Require exactly one matching physical opening")
-    measured = transmission.results[matches[0]].weisskopf_data
-    energies = grid(measured.energies, edges=True)
-    ensemble = transmission.compound.ensemble
-    theory_grid = grid(measured.theory_energies, edges=True)
-    if (
-        theory_grid[-1] < ensemble.spectral_support[0]
-        or theory_grid[0] > ensemble.spectral_support[1]
-        or energies[0] < measured.theory_energies[0]
-        or energies[-1] > measured.theory_energies[-1]
-        or not measured.statistics_computed
-        or measured.realizs != transmission.realizs
-        or not measured.theory_computed
-    ):
-        raise ValueError("Invalid transmission support or status")
-    if transmission_id(transmission_directory) != source_id:
-        raise ValueError("Transmission changed while reading")
-    data = dict(
-        measured=measured.weisskopf_estimate,
-        measured_se=measured.weisskopf_estimate_standard_error,
-        plugin=measured.weisskopf_estimate_plugin,
-        theory_energies=measured.theory_energies,
-        weisskopf=measured.theory_weisskopf_estimate,
-    )
-    for name, y in data.items():
-        expected = theory_grid if name in {"theory_energies", "weisskopf"} else energies
+    estimate = load(estimate_id, store=store)
+    theory = load(prediction_id, store=store)
+    for item, kind in ((estimate, "transmission"), (theory, "transmission_prediction")):
         if (
-            y.shape != expected.shape
-            or (
-                name != "measured_se"
-                and not (measured.realizs == 1 and name == "measured")
-                and not np.isfinite(y).all()
-            )
-            or np.isinf(y).any()
-            or (name == "measured_se" and np.any(y < 0))
+            not isinstance(item, TransmissionResult)
+            or item.kind != kind
+            or item.parent_id != source.id
         ):
-            raise ValueError("Invalid transmission comparison data")
+            raise ValueError("Stale or incompatible transmission attachment")
+    plan = source.plan
+    i = transmission_opening
+    if (
+        theory.times.min() > estimate.times.min()
+        or theory.times.max() < estimate.times.max()
+    ):
+        raise ValueError("Transmission theory must cover the measured energy range")
+    if (
+        type(i) is not int
+        or i != theory.details["opening"]
+        or plan.generation != run.plan.generation
+    ):
+        raise ValueError("Incompatible generation or physical opening")
+    target = run.plan.contacts
+    measured = plan.contacts
+    if (
+        measured.labels != target.labels
+        or measured.channels != target.channels
+        or any(
+            measured.record.get(k) != target.record.get(k)
+            for k in ("partners", "occupations")
+        )
+        or any(
+            not np.array_equal(
+                measured.column(a) * plan.multipliers[i],
+                target.column(a) * run.plan.multipliers[opening],
+            )
+            for a in range(target.channels)
+        )
+    ):
+        raise ValueError("Require matching physical contacts and signed strengths")
+    data = dict(
+        measured=estimate.values["escape"][0, i],
+        measured_se=estimate.values["escape_se"][0, i],
+        plugin=estimate.values["escape"][1, i],
+        plugin_se=estimate.values["escape_se"][1, i],
+        retained=estimate.values["retained"][i],
+        theory_energies=theory.times,
+        weisskopf=theory.values["escape"],
+    )
     info = dict(
         reasons=dict(
             measured="insufficient_draws",
-            measured_se="insufficient_draws"
-            if measured.realizs == 1
-            else "transmission_se_unresolved",
+            measured_se="transmission_se_unresolved",
+            plugin="insufficient_draws",
+            plugin_se="transmission_se_unresolved",
         ),
-        transmission_id=source_id,
+        transmission_id=source.id,
+        estimate_id=estimate.id,
+        prediction_id=theory.id,
         resonance_id=run.id,
-        transmission_multiplier=matches[0],
-        model=measured.theory_model_identifier,
-        backend=measured.theory_backend,
-        support=list(map(float, ensemble.spectral_support)),
-        realizations=measured.realizs,
-        units=dict(theory_energies="E"),
+        transmission_opening=i,
+        transmission_multiplier=plan.multipliers[i],
+        model=theory.details["model"],
+        backend=theory.details["backend"],
+        realizations=len(source.rows),
+        units=dict(theory_energies="E", retained="draws"),
         direction="transmission over resonance widths",
         uncertainty="separate measured series, no independent-difference assumption",
     )
@@ -314,11 +279,12 @@ def compare_transmission(
         run,
         opening,
         "transmission_overlay",
-        energies,
+        estimate.times,
         data,
         details=info,
         retained=sum(int(p.valid) for p in rows),
         prediction=True,
         axis_unit="E",
+        unit="spacings",
     )
     return attach(run, comparison)

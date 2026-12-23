@@ -4,45 +4,117 @@ from typing import Literal, cast, final
 import numpy as np
 from scipy.integrate import IntegrationWarning, quad
 
-from ...compounds import CompoundEnsemble
-from ...density import DensityModel
-from ...ensembles.wigner_dyson_ensemble import WignerDysonEnsemble
-from ...grids import to_increasing_energy_grid
-from ...validators import validate_array
+from ..compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
+from ..contacts import Contacts, prepare, validate_multipliers
+from ..density import DensityModel
+from ..draws import Generation
+from ..ensembles.wigner_dyson_ensemble import WignerDysonEnsemble
+from ..families.resonances import coordinates
+from ..grids import to_increasing_energy_grid
+from ..plans import ensemble_for, generation_for
+from ..validators import validate_array
 from .transmission_prediction import DIAGNOSTIC_COLUMNS, TransmissionPrediction
+from .transmission_solver import prediction_arguments
 
 type RealSeries = np.ndarray[tuple[int], np.dtype[np.floating]]
 type RealCurves = np.ndarray[tuple[int, int], np.dtype[np.floating]]
 
 
-def _arguments(
-    energies: np.ndarray,
-    compound: CompoundEnsemble,
-    channel_indices: tuple[int, ...] | None,
-) -> tuple[np.ndarray, tuple[int, ...]]:
-    values = np.asarray(energies, dtype=float)
-    energies = (
-        values.copy()
-        if values.shape == (1,) and np.isfinite(values).all()
-        else to_increasing_energy_grid(values)
+def contact_compound(
+    *, ensemble, contacts: Contacts, multiplier: float
+) -> CompoundEnsemble:
+    generation = (
+        ensemble if isinstance(ensemble, Generation) else generation_for(ensemble)
     )
-    indices = (
-        tuple(range(compound.num_open_channels))
-        if channel_indices is None
-        else tuple(channel_indices)
-    )
-    if (
-        not indices
-        or any(
-            isinstance(i, (bool, np.bool_))
-            or not isinstance(i, (int, np.integer))
-            or not 0 <= i < compound.num_open_channels
-            for i in indices
-        )
-        or len(set(indices)) != len(indices)
+    source = ensemble_for(generation)
+    bound = prepare(contacts, ensemble=generation)
+    validate_multipliers(bound, (multiplier,))
+    if not bound.orthogonal:
+        raise ValueError("Transmission theory requires orthogonal physical contacts")
+    record = bound.record
+    frame = generation.frame or generation.law
+    if generation.law == "Poisson" and frame not in ("GOE", "GUE", "GSE"):
+        raise ValueError("Poisson closure requires a GOE, GUE or GSE frame")
+    if frame in ("GOE", "BdGD") and not bound.real:
+        raise ValueError("Real orthogonal contact frame required")
+    if frame in ("SYK", "BdGC") and record["model"] in ("fixed-haar", "matrix"):
+        raise ValueError(f"Unsupported orientation for {frame} transmission")
+    paired = generation.multiplicity == 2
+    if paired and (
+        not bound.preserves_antiunitary
+        or record.get("partners") != [i ^ 1 for i in range(bound.channels)]
     ):
-        raise ValueError("Selected channel indices must be distinct valid integers.")
-    return energies, indices
+        raise ValueError("Asymmetric or unverified paired normalization is unavailable")
+    strengths = np.asarray(record.get("strengths", bound.norms), dtype=float)
+    if not np.allclose(
+        strengths, bound.norms, rtol=128 * np.finfo(np.dtype(record["dtype"])).eps, atol=0
+    ):
+        raise ValueError("Inconsistent physical channel norms")
+    if paired and "strengths" not in record:
+        strengths = np.array(
+            [
+                np.hypot.reduce(np.sort(np.abs(bound.column(i).astype(complex))))
+                for i in range(bound.channels)
+            ]
+        )
+    factory = {"SYK": SYKCompoundEnsemble, "Poisson": PoissonCompoundEnsemble}.get(
+        generation.law, CompoundEnsemble
+    )
+    fermions = record.get("fermions")
+    return factory(
+        ensemble=source,
+        num_open_channels=bound.channels if fermions is None else None,
+        num_free_complex_fermions=fermions,
+        couplings=strengths * abs(multiplier),
+        symmetry_preserving_contacts=record.get("symmetry_preserving", paired),
+    )
+
+
+def predict_contacts(
+    *,
+    ensemble,
+    contacts: Contacts,
+    multiplier: float,
+    energies,
+    reference_model: Literal["optical", "self_consistent"],
+) -> TransmissionPrediction:
+    if reference_model not in ("optical", "self_consistent"):
+        raise ValueError(f"Unknown transmission reference model: {reference_model}.")
+    channel_indices = None
+    if isinstance(contacts, Contacts) and contacts.record["model"] == "matrix":
+        partners = contacts.record.get("partners")
+        if partners and any(j != i ^ 1 for i, j in enumerate(partners)):
+            bound = prepare(contacts, ensemble=ensemble)
+            paired = [k for i, j in enumerate(partners) if i < j for k in (i, j)]
+            contacts = prepare(
+                bound.matrix[:, paired],
+                ensemble=ensemble,
+                labels=[bound.labels[i] for i in paired],
+                partners=[i ^ 1 for i in range(bound.channels)],
+            )
+            channel_indices = tuple(np.argsort(paired).tolist())
+    compound = contact_compound(
+        ensemble=ensemble, contacts=contacts, multiplier=multiplier
+    )
+    values = coordinates(energies)
+    if values.ndim != 1 or not values.size or not np.isfinite(values).all():
+        raise ValueError("Expected finite physical probe energies")
+    probes, order = np.unique(values, return_inverse=True)
+    result = predict_transmission(
+        compound=compound,
+        energies=probes,
+        channel_indices=channel_indices,
+        reference_model="semicircle-optical"
+        if reference_model == "optical"
+        else "ensemble",
+    )
+    return TransmissionPrediction(
+        result.mean_scattering_amplitudes[:, order],
+        result.transmission_coefficients[:, order],
+        result.diagnostics[order],
+        result.backend,
+        result.model_identifier,
+    )
 
 
 def _semicircle_components(
@@ -81,7 +153,7 @@ def semicircle_weisskopf(
 ) -> np.ndarray:
     if not isinstance(compound.ensemble, WignerDysonEnsemble):
         raise TypeError("Analytic Weisskopf normalization requires a Gaussian ensemble.")
-    values = np.asarray(energies, dtype=float)
+    values = np.asarray(coordinates(energies), dtype=float)
     if not np.isfinite(values).all():
         raise ValueError("Weisskopf energies must be finite.")
     _, root = _semicircle_components(values, compound.ensemble.spectral_radius)
@@ -123,7 +195,7 @@ class PreparedTransmission:
         reduce_sectors: bool = True,
         reference_model: Literal["ensemble", "semicircle-optical"] = "ensemble",
     ):
-        from .transmission_covariance import prepare_aperture
+        from .covariance import prepare_aperture
 
         if reference_model not in ("ensemble", "semicircle-optical"):
             raise ValueError(f"Unknown transmission reference model: {reference_model}.")
@@ -143,15 +215,17 @@ class PreparedTransmission:
     def predict(
         self, *, energies: np.ndarray, channel_indices: tuple[int, ...] | None = None
     ) -> TransmissionPrediction:
-        energies, indices = _arguments(energies, self.compound, channel_indices)
         if self.algebra is None:
+            energies, indices = prediction_arguments(
+                energies, self.compound, channel_indices
+            )
             return _semicircle_prediction(energies, self.compound, indices)
         from .transmission_closure import solve_transmission_closure
 
         return solve_transmission_closure(
             energies=energies,
             compound=self.compound,
-            channel_indices=indices,
+            channel_indices=channel_indices,
             _algebra=self.algebra,
         )
 
@@ -164,13 +238,15 @@ def predict_transmission(
     reduce_sectors: bool = True,
     reference_model: Literal["ensemble", "semicircle-optical"] = "ensemble",
 ) -> TransmissionPrediction:
-    energies, indices = _arguments(energies, compound, channel_indices)
     return PreparedTransmission(
         compound, reduce_sectors=reduce_sectors, reference_model=reference_model
-    ).predict(energies=energies, channel_indices=indices)
+    ).predict(energies=energies, channel_indices=channel_indices)
 
 
 def weight_resolvent(*, energies: RealSeries, density: DensityModel) -> RealSeries:
+    energies = coordinates(energies)
+    if energies.ndim != 1 or not np.isfinite(energies).all():
+        raise ValueError("Require finite physical energies")
     lower, upper = density.support
     values = np.empty(len(energies), dtype=np.float64)
 
@@ -231,7 +307,7 @@ def weight_resolvent(*, energies: RealSeries, density: DensityModel) -> RealSeri
 def theoretical_transmission_coefficients(
     *, energies: RealSeries, density: DensityModel, couplings: RealSeries
 ) -> RealCurves:
-    energies = to_increasing_energy_grid(energies)
+    energies = to_increasing_energy_grid(coordinates(energies))
     couplings = np.asarray(couplings, dtype=np.float64)
     if couplings.ndim != 1 or not np.all(np.isfinite(couplings) & (couplings >= 0)):
         raise ValueError("Couplings must be a finite, nonnegative one-dimensional array.")

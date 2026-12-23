@@ -14,7 +14,7 @@ MAJOR_TICK_STEPS: tuple[float, ...] = (1.0, 2.0, 2.5, 5.0, 10.0)
 
 def power_of_ten_labels(exponents: Sequence[float]) -> tuple[str, ...]:
     return tuple(
-        "$10^{0}$" if exponent == 0 else rf"$10^{{{int(exponent):d}}}$"
+        "$10^{0}$" if exponent == 0 else rf"$10^{{{int(exponent):+d}}}$"
         for exponent in exponents
     )
 

@@ -9,13 +9,11 @@ import numpy as np
 
 from rmtpy.compounds import CompoundEnsemble
 from rmtpy.ensembles import GOE, GSE, GUE, BdGC, BdGD
-from rmtpy.simulations.transmission_coefficients import predict_transmission
-from rmtpy.simulations.transmission_coefficients.gaussian_transmission import (
+from rmtpy.theory.covariance import (
+    ApertureAlgebra,
     GaussianAperture,
 )
-from rmtpy.simulations.transmission_coefficients.transmission_covariance import (
-    ApertureAlgebra,
-)
+from rmtpy.theory.transmission import predict_transmission
 
 
 class GaussianFiniteOpeningTests(unittest.TestCase):
@@ -108,7 +106,7 @@ class GaussianFiniteOpeningTests(unittest.TestCase):
         for family, nm in product((GOE, GUE, GSE, BdGC, BdGD), (24, 26, 28)):
             c = CompoundEnsemble(ensemble=family(num_majoranas=nm), num_open_channels=2)
             with patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_covariance.ApertureAlgebra",
+                "rmtpy.theory.covariance.ApertureAlgebra",
                 side_effect=AssertionError("full setup"),
             ):
                 a = GaussianAperture(c)
@@ -168,7 +166,7 @@ class GaussianFiniteOpeningTests(unittest.TestCase):
             energies = e.spectral_radius * np.array([0.0, 0.8, 1.0, 1.2])
             ordinary = predict_transmission(compound=c, energies=energies)
             with patch(
-                "rmtpy.simulations.transmission_coefficients.transmission_solver.ENERGY_SEED_CACHE_BYTES",
+                "rmtpy.theory.gaussian_transmission.ENERGY_SEED_CACHE_BYTES",
                 0,
             ):
                 uncached = predict_transmission(compound=c, energies=energies)

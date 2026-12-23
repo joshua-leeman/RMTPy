@@ -8,15 +8,13 @@ import numpy as np
 from scipy.integrate import IntegrationWarning
 
 from rmtpy.ensembles import GOE, SYK, PoissonEnsemble
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients_theory import (
+from rmtpy.theory.transmission import (
     RealSeries,
     theoretical_transmission_coefficients,
     weight_resolvent,
 )
 
-THEORY_MODULE = (
-    "rmtpy.simulations.transmission_coefficients.transmission_coefficients_theory"
-)
+THEORY_MODULE = "rmtpy.theory.transmission"
 
 
 class TransmissionTheoryTests(unittest.TestCase):

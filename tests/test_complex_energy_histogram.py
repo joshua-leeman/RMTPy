@@ -19,7 +19,7 @@ from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
     ComplexEnergyHistogram,
     ComplexEnergyHistogramPlot,
 )
-from rmtpy.simulations.transmission_coefficients.self_consistent_transmission import (
+from rmtpy.theory.transmission_prediction import (
     TransmissionPrediction,
 )
 from tests.resonance_support import compare_payload, estimate, plot_data, saved

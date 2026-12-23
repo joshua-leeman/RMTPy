@@ -7,7 +7,6 @@ from scipy.sparse import diags_array
 from ..compounds import CompoundEnsemble, SYKCompoundEnsemble
 from ..compounds.fermionic_compound import FermionicCompoundEnsemble
 from ..scattering import ChannelIndices, ComplexSeries, RealSeries, to_channel_indices
-from .statistics import RealizationFeatureArray, project_realization_cross_products
 
 
 def to_correlation_indices(
@@ -19,66 +18,6 @@ def to_correlation_indices(
             "`correlation_indices` must be nonempty and contain unique quadruples."
         )
     return normalized
-
-
-def correlation_standard_errors(
-    feature_mean: RealizationFeatureArray,
-    cross_products: RealizationFeatureArray,
-    realizs: int,
-    /,
-) -> tuple[RealSeries, RealSeries]:
-    if realizs < 3:
-        return np.full(len(feature_mean), np.nan), np.full(len(feature_mean), np.nan)
-    first_real, first_imaginary = feature_mean[:, 0], feature_mean[:, 1]
-    second_real, second_imaginary = feature_mean[:, 2], feature_mean[:, 3]
-    unit_projection = np.ones_like(first_real)
-    zero_projection = np.zeros_like(first_real)
-    real_projection = np.column_stack(
-        (
-            -second_real,
-            -second_imaginary,
-            -first_real,
-            -first_imaginary,
-            unit_projection,
-            zero_projection,
-        )
-    )
-    imaginary_projection = np.column_stack(
-        (
-            second_imaginary,
-            -second_real,
-            -first_imaginary,
-            first_real,
-            zero_projection,
-            unit_projection,
-        )
-    )
-    normalization = realizs / ((realizs - 1) * (realizs - 2) ** 2)
-    real_variance = project_realization_cross_products(cross_products, real_projection)
-    imaginary_variance = project_realization_cross_products(
-        cross_products, imaginary_projection
-    )
-    return (
-        np.sqrt(normalization * real_variance),
-        np.sqrt(normalization * imaginary_variance),
-    )
-
-
-def correlation_features(
-    first: ComplexSeries, second: ComplexSeries
-) -> RealizationFeatureArray:
-    product = first * second.conj()
-    return np.column_stack(
-        (first.real, first.imag, second.real, second.imag, product.real, product.imag)
-    )
-
-
-def connected_covariance(products: np.ndarray, realizs: int) -> np.ndarray:
-    if realizs < 2:
-        return np.zeros(products.shape[:-1], dtype=np.complex128)
-    return (
-        products[..., 2] + products[..., 8] + 1j * (products[..., 7] - products[..., 3])
-    ) / (realizs - 1)
 
 
 def validate_correlation_compound(

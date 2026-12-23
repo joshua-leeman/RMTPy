@@ -7,13 +7,12 @@ from typing import cast, final
 import numpy as np
 from scipy.optimize import NoConvergence, newton_krylov
 
-from ...compounds import CompoundEnsemble
-from .transmission_covariance import (
+from ..compounds import CompoundEnsemble
+from .covariance import (
     ApertureAlgebra,
     ComplexArray,
     DiagonalAperture,
 )
-from .transmission_covariance import GaussianAperture as GaussianAperture
 from .transmission_prediction import DIAGNOSTIC_COLUMNS, TransmissionPrediction
 from .transmission_solver import (
     ABSOLUTE_TOLERANCE,
@@ -21,6 +20,7 @@ from .transmission_solver import (
     RELATIVE_TOLERANCE,
     RESIDUAL_TOLERANCE,
     _solve_from_energy_seed,
+    scaled_energies,
 )
 
 
@@ -40,14 +40,14 @@ def solve_gaussian_transmission(
         return TransmissionPrediction(
             mean, transmission, diagnostics, "gaussian-finite-opening"
         )
-    scaled = np.asarray(energies) / compound.ensemble.spectral_radius
+    scaled = scaled_energies(energies, compound.ensemble.spectral_radius)
     cache: dict[float, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     solver = _GaussianSolver(algebra)
 
-    for energy in sorted({round(abs(float(value)), 14) for value in scaled}):
+    for energy in sorted({abs(float(value)) for value in scaled}):
         cache[energy] = solver.refine_energy(energy)
     for column, energy in enumerate(scaled):
-        amplitudes, values, row = cache[round(abs(float(energy)), 14)]
+        amplitudes, values, row = cache[abs(float(energy))]
         mean[:, column] = (
             amplitudes[indices].conj() if energy < 0 else amplitudes[indices]
         )
@@ -208,7 +208,8 @@ class _GaussianSolver:
                     ):
                         return candidate, error
                 raise RuntimeError(
-                    f"Gaussian transmission failed at E/R={energy:g}, eta={eta:g}."
+                    f"Gaussian transmission failed at E/R={energy:.16g}, eta={eta:g}, "
+                    f"backend={algebra.backend}, iterations={self.iterations}, residual={error}."
                 ) from None
 
         seed = self.seeds.get(eta)
