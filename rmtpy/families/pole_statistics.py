@@ -1,3 +1,6 @@
+from fractions import Fraction
+from math import ldexp, sqrt
+
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
@@ -14,11 +17,11 @@ def select(run, index):
 
 
 def grid(values, *, edges=False):
-    x = np.asarray(values)
-    if x.dtype.kind not in "fiu" or x.ndim != 1 or not len(x) or not np.isfinite(x).all():
+    x = resonances.coordinates(values)
+    if x.ndim != 1 or not len(x) or not np.isfinite(x).all():
         raise ValueError("Specify a finite real vector")
     x = x.astype(float)
-    if edges and (len(x) < 2 or not (np.diff(x) > 0).all()):
+    if edges and (len(x) < 2 or not (x[1:] > x[:-1]).all()):
         raise ValueError("Require increasing bin edges")
     return x
 
@@ -326,31 +329,156 @@ def complex_histogram(run, *, opening, edges, width_edges):
 
 def endpoints(ensemble, center, separations):
     low, high = ensemble.spectral_support
-    center = (low + high) / 2 if center is None else float(center)
+    midpoint = resonances.coordinates((low + high) / 2 if center is None else center)
+    if midpoint.ndim or not np.isfinite(midpoint):
+        raise ValueError("Require a finite real midpoint")
+    center = float(midpoint)
+    separations = grid(separations)
     density = float(ensemble.spectral_density.weight_pdf(np.array([center]))[0])
     if not low < center < high or not np.isfinite(density) or density <= 0:
         raise ValueError("Require a midpoint with positive finite closed density")
     d = 1 / (ensemble.dimension * density)
-    shift = separations * d / 2
-    if not (np.min(center - abs(shift)) > low and np.max(center + abs(shift)) < high):
+    with np.errstate(over="raise", invalid="raise"):
+        shift = separations * d / 2
+        first, second = center - shift, center + shift
+    if np.any((separations != 0) & ((first == center) | (second == center))):
+        raise ValueError("Nonzero separation collapses a probe onto the midpoint")
+    probes = np.r_[first, second, center]
+    if not (np.min(probes) > low and np.max(probes) < high):
         raise ValueError("Delay correlation probes must lie inside spectral support")
-    return center, d, np.r_[center - shift, center + shift, center]
+    return center, d, probes
+
+
+def _representable(value, exponent=0):
+    try:
+        restored = ldexp(float(value), int(exponent))
+    except OverflowError:
+        return np.nan
+    return np.nan if value and not restored else restored
+
+
+def _delay_summary(traces, channels):
+    n, probes = traces.shape
+    if not n:
+        return np.full((4, probes), np.nan)
+    exponent = np.frexp(traces.max(axis=0))[1]
+    smallest = traces.min(axis=0, where=traces > 0, initial=np.inf)
+    wide = exponent - np.frexp(smallest)[1] > 1021
+    if not wide.any():
+        return _scaled_summary(traces, exponent, channels)
+    summary = np.empty((4, probes))
+    summary[:, ~wide] = _scaled_summary(traces[:, ~wide], exponent[~wide], channels)
+    for j in np.flatnonzero(wide):
+        scale = Fraction(traces[:, j].max())
+        relative = [Fraction(x) / scale for x in traces[:, j]]
+        mean = sum(relative) / n
+        variance = sum((x - mean) ** 2 for x in relative) / (n - 1)
+        spread = scale * Fraction(sqrt(variance)) / channels
+        summary[:, j] = (
+            _representable(scale * mean),
+            _representable(scale * mean / channels),
+            _representable(spread),
+            _representable(spread / Fraction(sqrt(n))),
+        )
+    return summary
+
+
+def _scaled_summary(traces, exponent, channels):
+    n = len(traces)
+    scaled = np.ldexp(traces, -exponent)
+    origin = scaled.min(axis=0)
+    offsets = scaled - origin
+    average = offsets.mean(axis=0)
+
+    def restore(values):
+        return np.array(
+            [_representable(v, k) for v, k in zip(values, exponent, strict=True)]
+        )
+
+    mean = origin + average
+    trace_mean = restore(mean)
+    delay = restore(mean / channels)
+    if n == 1:
+        missing = np.full_like(mean, np.nan)
+        return trace_mean, delay, missing, missing
+    norm = np.hypot.reduce(offsets - average, axis=0)
+    spread = norm / np.sqrt(n - 1) / channels
+    return trace_mean, delay, restore(spread), restore(spread / np.sqrt(n))
+
+
+def _exact_correlation(first, second, center):
+    n = len(first)
+    a, b, d = (list(map(Fraction, column)) for column in (first, second, center))
+    total_a, total_b, total_d = sum(a), sum(b), sum(d)
+    total_ab = sum(x * y for x, y in zip(a, b, strict=True))
+
+    def ratio(count, x, y, xy, z):
+        covariance = (xy - x * y / count) / (count - 1)
+        return covariance / (z / count) ** 2
+
+    value = ratio(n, total_a, total_b, total_ab, total_d)
+    if n < 3 or max(d) == total_d:
+        return _representable(value), np.nan
+    deleted = [
+        ratio(n - 1, total_a - x, total_b - y, total_ab - x * y, total_d - z)
+        for x, y, z in zip(a, b, d, strict=True)
+    ]
+    offsets = [r - deleted[0] for r in deleted]
+    scale = max(map(abs, offsets))
+    if not scale:
+        return _representable(value), 0.0
+    relative = np.array([float(x / scale) for x in offsets])
+    error = scale * Fraction(jackknife(relative))
+    return _representable(value), _representable(error)
+
+
+def _scaled_correlation(first, second, center):
+    n = len(first)
+    a = first - first.min(axis=0)
+    b = second - second.min(axis=0)
+    a -= a.mean(axis=0)
+    b -= b.mean(axis=0)
+    products = a * b
+    h = center.mean()
+    total = products.sum(axis=0)
+    value = total / (n - 1) / h**2
+    scale = np.hypot.reduce(a, axis=0) * np.hypot.reduce(b, axis=0)
+    sensitive = abs(total) < scale / 4096
+    if n < 3 or np.count_nonzero(center) < 2:
+        return value, np.full_like(value, np.nan), sensitive
+    means = remaining(center)[:, None] / (n - 1)
+    if means.min() < h / 8:
+        sensitive |= scale > 0
+    offsets = center - center.min()
+    shift = (offsets - offsets.mean())[:, None] / (n - 1)
+    change = total * (shift * (h + means) / h**2) - n / (n - 1) * products
+    error = jackknife(change / (n - 2) / means**2)
+    sensitive |= error < scale / (n - 1) / h**2 / np.sqrt(n) / 4096
+    return value, error, sensitive
 
 
 def correlation(first, second, center):
-    n = len(first)
-    empty = np.full(first.shape[1:], np.nan)
-    if n < 2 or center.mean() <= 0:
-        return empty, empty.copy()
-    a = first - np.median(first, axis=0)
-    b = second - np.median(second, axis=0)
-    h = center.mean()
-    value = ((a - a.mean(0)) * (b - b.mean(0))).sum(0) / (n - 1) / h / h
-    if n == 2:
-        return value, empty
-    deleted = (remaining(a * b) - remaining(a) / (n - 1) * remaining(b)) / (n - 2)
-    means = remaining(center) / (n - 1)
-    return value, jackknife(divide(divide(deleted, means[:, None]), means[:, None]))
+    value = np.full(first.shape[1:], np.nan)
+    error = value.copy()
+    if len(first) < 2 or not np.any(center):
+        return value, error
+    exponent = np.frexp(center.max())[1]
+
+    def comparable(values):
+        distance = abs(np.frexp(values)[1] - exponent)
+        return np.all((values == 0) | (distance <= 180), axis=0)
+
+    regular = comparable(first) & comparable(second) & comparable(center)
+    if regular.any():
+        value[regular], error[regular], sensitive = _scaled_correlation(
+            np.ldexp(first[:, regular], -exponent),
+            np.ldexp(second[:, regular], -exponent),
+            np.ldexp(center, -exponent),
+        )
+        regular[regular] = ~sensitive
+    for j in np.flatnonzero(~regular):
+        value[j], error[j] = _exact_correlation(first[:, j], second[:, j], center)
+    return value, error
 
 
 def delays(run, *, opening, energies=None, separations=None, center=None):
@@ -381,7 +509,7 @@ def delays(run, *, opening, energies=None, separations=None, center=None):
         excluded_count=sum(int(p.valid) for p in poles) - n,
     )
     values = dict(probes=probes, trace=traces)
-    h = traces[usable] / channels
+    retained = traces[usable]
     if separations is None:
         values["density_reference"] = (
             2
@@ -390,19 +518,19 @@ def delays(run, *, opening, energies=None, separations=None, center=None):
             * ensemble.spectral_density.weight_pdf(axis)
             / channels
         )
-        mean = h.mean(0) if n else np.full_like(axis, np.nan)
-        spread = h.std(axis=0, ddof=1) if n > 1 else np.full_like(mean, np.nan)
+        trace_mean, mean, spread, error = _delay_summary(retained, channels)
         values.update(
             delay=mean,
             delay_spread=spread,
-            delay_se=spread / np.sqrt(max(n, 1)),
-            trace_mean=mean * channels,
+            delay_se=error,
+            trace_mean=trace_mean,
         )
         details.update(
             reasons=dict(
-                delay="no_visible_trace",
-                delay_se="insufficient_draws",
-                delay_spread="insufficient_draws",
+                delay="no_visible_trace" if not n else "unrepresentable",
+                trace_mean="no_visible_trace" if not n else "unrepresentable",
+                delay_se="insufficient_draws" if n < 2 else "unrepresentable",
+                delay_spread="insufficient_draws" if n < 2 else "unrepresentable",
             ),
             units=dict(probes="E"),
         )
@@ -417,16 +545,27 @@ def delays(run, *, opening, energies=None, separations=None, center=None):
             unit="1/E",
             axis_unit="E",
         )
-    first, second = np.split(h[:, :-1], 2, axis=1)
-    middle = h[:, -1]
+    first, second = np.split(retained[:, :-1], 2, axis=1)
+    middle = retained[:, -1]
     estimate, error = correlation(first, second, middle)
-    values.update(correlation=estimate, correlation_se=error, center_delay=middle)
+    tiny = (middle > 0) & (middle < np.finfo(float).tiny * channels)
+    center_delay = np.divide(middle, channels, where=~tiny, out=np.empty_like(middle))
+    for i in np.flatnonzero(tiny):
+        center_delay[i] = _representable(Fraction(middle[i]) / channels)
+    values.update(correlation=estimate, correlation_se=error, center_delay=center_delay)
     details.update(
         reasons=dict(
-            correlation="insufficient_draws" if n < 2 else "zero_center_delay",
+            center_delay="unrepresentable",
+            correlation="insufficient_draws"
+            if n < 2
+            else "zero_center_delay"
+            if not middle.any()
+            else "unrepresentable",
             correlation_se="insufficient_draws"
             if n < 3
-            else "zero_center_delay_in_deletion",
+            else "zero_center_delay_in_deletion"
+            if np.count_nonzero(middle) < 2
+            else "unrepresentable",
         ),
         units=dict(probes="E", trace="1/E", center_delay="1/E"),
     )

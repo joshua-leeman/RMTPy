@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from enum import IntEnum
 from fractions import Fraction
-from math import fsum
+from math import frexp, fsum
 from numbers import Real
 
 import numpy as np
@@ -107,17 +107,16 @@ class Solution:
 
     def gaps(self, levels=None):
         return distinct_gaps(
-            self.poles.real if levels is None else levels, groups=self.groups
+            self.poles.real if levels is None else coordinates(levels), groups=self.groups
         )
 
     def trace(self, energies):
         return self.delay(energies, channel_count=1)
 
     def delay(self, energies, *, channel_count):
-        grid = np.asarray(energies)
+        grid = coordinates(energies)
         if (
-            grid.dtype.kind not in "iuf"
-            or grid.ndim != 1
+            grid.ndim != 1
             or not grid.size
             or not np.isfinite(grid).all()
             or type(channel_count) is not int
@@ -126,7 +125,7 @@ class Solution:
             raise ValueError("Require real probe energies and a physical channel count")
         if not self.valid or np.any(self.column("visibility") < 0):
             return np.full(grid.shape, np.nan)
-        grid = grid.astype(float)
+        grid = grid.astype(float, copy=False)
         values = np.zeros_like(grid)
         centers = self.poles.real[self.visible]
         widths = self.widths[self.visible]
@@ -142,6 +141,22 @@ class Solution:
                     values[tile][np.any(radius <= errors, axis=1)] = np.nan
         values[~np.isfinite(values)] = np.nan
         return values
+
+
+def coordinates(values, *, hamiltonian=False):
+    x = np.asarray(values)
+    if x.dtype.kind not in ("fciu" if hamiltonian else "fiu"):
+        raise ValueError("Require numerical Hamiltonian entries or real coordinates")
+    if (x.dtype.kind in "iu" or isinstance(values, (list, tuple))) and x.size:
+        source = x if x.dtype.kind in "iu" else np.asarray(values, dtype=object)
+        for value in source.flat:
+            if np.asarray(value).dtype.kind in "iu" and int(value) != float(value):
+                raise ValueError("Unrepresentable integer coordinate in double precision")
+    if x.dtype.kind in "iu":
+        return x.astype(float)
+    if x.real.dtype.itemsize > 8:
+        return solves._coordinates(x, np.complex128)
+    return x
 
 
 def opening(row, i):
@@ -292,7 +307,8 @@ def _couplings(w, multiplier, dimension):
             or not np.isfinite(columns).all()
         ):
             raise ValueError("Expected a finite physical contact matrix")
-    B = columns.astype(np.complex128, copy=False) * multiplier
+    with np.errstate(under="raise"):
+        B = columns.astype(np.complex128, copy=False) * multiplier
     data = B.data if issparse(B) else B
     width_sum = float(np.sum(np.abs(data) ** 2))
     if (
@@ -365,6 +381,28 @@ def _check_trace(poles, widths, scale, trace_h, trace_width):
         raise ValueError("Open trace differs from input")
 
 
+def _shift_energy(values, exponent):
+    shifted = np.empty_like(values)
+    with np.errstate(under="raise"):
+        np.ldexp(values.real, exponent, out=shifted.real)
+        np.ldexp(values.imag, exponent, out=shifted.imag)
+    return shifted
+
+
+def _solver_input(operator, scale):
+    limit = 400
+    if scale == 0 or 2.0**-limit <= scale <= 2.0**limit:
+        return operator, 0
+    exponent = frexp(scale)[1]
+    try:
+        return _shift_energy(operator, -exponent), exponent
+    except FloatingPointError:
+        if exponent < 0:
+            raise
+    exponent -= limit
+    return _shift_energy(operator, -exponent), exponent
+
+
 def _diagonalize(h, w, multiplier, generation, frame_structure):
     n = len(h)
     operator, rows, B, trace_width = _couplings(w, multiplier, n)
@@ -378,14 +416,19 @@ def _diagonalize(h, w, multiplier, generation, frame_structure):
         frame_structure = Structure.SELF_DUAL if _self_dual(h, generation) else None
     structure = _structure(h, operator, generation, frame_structure)
     trace_h = fsum(h.diagonal().real)
-    operator *= -0.5j
+    with np.errstate(under="raise"):
+        operator *= -0.5j
     operator += h
     scale = float(np.linalg.norm(operator, np.inf))
     if not np.isfinite(scale):
         return _failed(n, "range")
     if n == 2 and not structure:
         structure = _two_level_structure(operator)
-    solved = zgeev(operator, compute_vl=1, compute_vr=1, overwrite_a=0)
+    matrix, exponent = _solver_input(operator, scale)
+    solved = zgeev(
+        matrix, compute_vl=1, compute_vr=1, overwrite_a=int(matrix is not operator)
+    )
+    del matrix
     if not isinstance(solved, tuple) or len(solved) != 4:
         return _failed(n, "shape")
     poles, left, right, status = solved
@@ -400,6 +443,8 @@ def _diagonalize(h, w, multiplier, generation, frame_structure):
             return _failed(n, "precision")
         if not np.isfinite(result).all():
             return _failed(n, "nonfinite")
+    if exponent:
+        poles = _shift_energy(poles, exponent)
     center_bound = max(
         float(np.sum(np.abs(h[tile]), axis=1, dtype=float).max()) for tile in _tiles(n)
     )
@@ -442,14 +487,8 @@ def _diagonalize(h, w, multiplier, generation, frame_structure):
 
 
 def solve(h, w, *, multiplier=1.0, generation=None, _frame_structure=None):
-    h = np.asarray(h)
-    if (
-        h.ndim != 2
-        or not len(h)
-        or h.shape[1] != len(h)
-        or h.dtype.kind not in "fciu"
-        or not np.isfinite(h).all()
-    ):
+    h = coordinates(h, hamiltonian=True)
+    if h.ndim != 2 or not len(h) or h.shape[1] != len(h) or not np.isfinite(h).all():
         raise ValueError("Expected a finite Hermitian Hamiltonian")
     if any(not np.array_equal(h[tile], h[:, tile].conj().T) for tile in _tiles(len(h))):
         skew = np.linalg.norm(h - h.conj().T, np.inf)
