@@ -58,6 +58,13 @@ def generated_job(spec: ScientificSpec, *, job_id: str = "offline-v02") -> Path:
             SLURM_JOB_ID=job_id,
             SLURM_NTASKS=str(spec.tasks),
         )
+        if (
+            shutil.which("srun", path=environment["PATH"]) != str(launcher)
+            or shutil.which("python", path=environment["PATH"])
+            != str(directory / "python")
+            or not (directory / "python").samefile(sys.executable)
+        ):
+            raise AssertionError("Unexpected local launcher")
         result = subprocess.run(
             ["/bin/bash", str(script)], env=environment, capture_output=True, text=True
         )
@@ -81,9 +88,11 @@ def fixture(directory, family="time-delay-statistics", **request):
             multipliers=[1.0],
             totals=True,
         ),
-        "resonance-statistics": {
-            "epsilon_over_d": [-0.4, 0.0, 0.4],
-            "compute_theory": False,
+        "resonances": {
+            "fields": ["poles"],
+            "coordinate": "raw",
+            "contacts": [[1.0, 0.0], [0.0, 1.0]] + [[0.0, 0.0]] * 6,
+            "multipliers": [1.0],
         },
         "elastic-enhancement-factor": {
             "channel_pairs": [[0, 1]],
@@ -106,7 +115,9 @@ def fixture(directory, family="time-delay-statistics", **request):
     return ScientificSpec.create(
         simulation=family,
         ensemble={"name": "GOE", "N": 8, "max_degree": 0, "seed": 231, "stream": 0},
-        compound=None if family in ("spectra", "widths") else {"Nf": 1, "v": 0.7},
+        compound=None
+        if family in ("spectra", "widths", "resonances")
+        else {"Nf": 1, "v": 0.7},
         simulation_arguments=settings[family],
         directory=directory,
         plot=False,
@@ -119,7 +130,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
         layouts = {
             "spectra": [[1], [2], [3], [], []],
             "elastic-enhancement-factor": [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11]],
-            "resonance-statistics": [[1, 2], [3, 4]],
+            "resonances": [[1, 2], [3, 4]],
             "widths": [[1, 2], [3, 4]],
             "scattering-correlations": [[1, 2], [3, 4]],
             "time-delay-statistics": [[1, 2], [3, 4]],
@@ -132,7 +143,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
                     Path(root) / "output", family, realizs=total, tasks=len(layout)
                 )
                 destination = generated_job(spec)
-                if family in ("spectra", "widths"):
+                if family in ("spectra", "widths", "resonances"):
                     run = api.load(destination.name, store=spec.directory)
                     self.assertEqual(run.plan, spec.manifest.plan())
                     self.assertEqual([list(r.indices) for r in run.receipts], layout)
@@ -147,6 +158,16 @@ class GeneratedSchedulerTests(unittest.TestCase):
                     serial = api.sample(
                         spec.manifest.plan(), indices=spec.indices, workers=1
                     )
+                    if family == "resonances":
+                        from tests.test_state_workers import compare_rows
+
+                        compare_rows(run, serial)
+                        self.assertEqual(len(run.rows), total)
+                        self.assertTrue(all(row.valid for row in run.rows))
+                        self.assertEqual(
+                            [bool(r.observations) for r in run.receipts],
+                            list(map(bool, layout)),
+                        )
                     if family == "widths":
                         import numpy as np
 
@@ -405,9 +426,10 @@ class SchedulerValidationTests(unittest.TestCase):
         self.reject()
 
     def test_changed_reference_is_rejected_before_sampling(self):
-        spec = fixture(self.root / "result", "resonance-statistics", tasks=2, realizs=3)
+        spec = fixture(self.root / "result", "resonances", tasks=2, realizs=3)
         prepare_workspace(self.workspace, spec)
         reference = self.workspace / "weisskopf_reference.npz"
+        self.assertFalse(reference.exists())
         reference.write_bytes(b"changed")
         with (
             patch.dict(os.environ, SLURM_PROCID="0", SLURM_NTASKS="2"),

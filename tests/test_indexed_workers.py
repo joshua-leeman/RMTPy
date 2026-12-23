@@ -8,8 +8,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from rmtpy import draws, solves
+from rmtpy import api, draws, solves
 from rmtpy.draws import Sequence
+from rmtpy.families import resonances
 from rmtpy.sampling import partition
 from rmtpy.simulations import Simulation
 from rmtpy.simulations.elastic_enhancement_factor import ElasticEnhancementFactorData
@@ -398,23 +399,27 @@ class IndexedWorkerTests(unittest.TestCase):
     def test_reject_failed_pole_solve_and_changed_groups(self):
         run = fixture(self.root).create_simulation()
         compound = run.compound
-        observed = []
-        with (
-            patch.object(
-                type(compound),
-                "_pick_lapack_geev",
-                return_value=lambda *args, **kwargs: (
-                    np.arange(8, dtype=complex),
-                    None,
-                    None,
-                    17,
-                ),
+        plan = api.plan(
+            compound.ensemble,
+            "resonances",
+            sequence=compound.ensemble.sequence,
+            measurements=dict(
+                fields=["poles"], coordinate="raw", contacts=compound, multipliers=[1.0]
             ),
-            self.assertRaises(solves.SolveError) as failure,
+        )
+        with patch.object(
+            resonances,
+            "zgeev",
+            return_value=(np.arange(8, dtype=complex), None, None, 17),
         ):
-            list(compound.resonances_stream((19, 23), observe=observed.append))
-        self.assertEqual([item.index for item in observed], [19])
-        self.assertEqual((failure.exception.index, failure.exception.status), (19, 17))
+            data = api.sample(plan, indices=[19, 23], workers=1)
+        saved = api.save(data, store=self.root)
+        self.assertEqual([item.index for item in saved.rows], [19, 23])
+        for index, row in zip((19, 23), saved.rows, strict=True):
+            self.assertEqual((row.index, row.status), (index, 17))
+            self.assertFalse(row.valid)
+            self.assertTrue(np.isnan(row.poles).all())
+            self.assertEqual(resonances.opening(row, 0).reason, "solver_status")
         run.execute()
         run.data.group_counts[:2] = [2, 4]
         with self.assertRaisesRegex(ValueError, "group counts"):

@@ -16,14 +16,15 @@ from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import Simulation, TimeDelayStatisticsSimulation
-from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY
+from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY, Data
 from rmtpy.simulations.base_simulation import SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
 from rmtpy.simulations.histograms import Histogram
-from rmtpy.simulations.resonance_statistics._form_factors import FormFactorsData
 from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
     TransmissionCoefficientsData,
 )
+from tests.resonance_support import compare_payload, estimate
+from tests.resonance_support import saved as save_poles
 from tests.scattering_support import mock_references
 from tests.support import (
     FAMILIES,
@@ -42,13 +43,11 @@ from tests.support import (
 from tests.test_elastic_enhancement_factor import build as build_enhancement
 
 RUNNERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
-    "resonance": simulations.run_resonance_statistics_simulation,
     "delays": simulations.run_time_delay_statistics_simulation,
     "transmission": simulations.run_transmission_coefficients_simulation,
     "correlations": simulations.run_scattering_correlations_simulation,
 }
 LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
-    "resonance": simulations.load_resonance_statistics_simulation,
     "delays": simulations.load_time_delay_statistics_simulation,
     "transmission": simulations.load_transmission_coefficients_simulation,
     "correlations": simulations.load_scattering_correlations_simulation,
@@ -66,22 +65,19 @@ class PersistenceTests(unittest.TestCase):
         )
 
     def test_nondefault_form_factor_state_round_trips(self) -> None:
-        data = FormFactorsData(
-            dimension=4,
-            degeneracy=2,
-            num_times=5,
-            gaussian_window_width=0.8,
-            unfolding="variate",
-            polynomial_degree=2,
-        )
-        for shift in (0.0, 0.1, -0.2, 0.3):
-            data.compute_moment_contributions(np.array([-1.0, -1.0, 0.5, 0.5]) + shift)
-        data.compute_statistics()
+        from rmtpy import api
+
         with tempfile.TemporaryDirectory() as root:
-            data.save(directory=root)
+            run = save_poles(root)
+            data = estimate(
+                run,
+                "open_powers",
+                times=[0, 0.1, 0.2, 0.5, 1.0],
+                window=dict(kind="gaussian", center=0, width=0.8),
+            )
+            key = api.attach(run, data)
             with no_sampling():
-                restored = FormFactorsData.load(Path(root) / data.to_path)
-            assert_data_equal(self, data, restored)
+                compare_payload(self, data, api.load(key, store=root))
 
     def test_syk_round_trips_with_and_without_the_former_q_directory(self) -> None:
         for family in ("correlations",):
@@ -184,6 +180,10 @@ class PersistenceTests(unittest.TestCase):
 
         source = GOE(num_majoranas=8, seed=123)
         for family, fields in (
+            (
+                "resonances",
+                dict(fields=("poles",), contacts=np.eye(8, 2), multipliers=(1.0,)),
+            ),
             ("spectra", dict(fields=("energies",))),
             (
                 "widths",
@@ -219,6 +219,23 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(len(set(fingerprints)), 1)
 
     def test_unequal_jobs_aggregate_and_round_trip_every_family(self) -> None:
+        from rmtpy import api
+        from tests.support import build_compound
+
+        with tempfile.TemporaryDirectory() as root:
+            a = save_poles(root, compound=build_compound(seed=101), indices=(1,))
+            b = save_poles(root, compound=build_compound(seed=202), indices=(1, 2, 3))
+            with no_sampling():
+                joined = api.save(api.pool([b, a]), store=root)
+                full = estimate(joined, "open_powers", times=[0.0, 1.0], window=None)
+                amplitudes = np.array(
+                    [np.exp(-1j * r.poles[0]).mean() for r in a.rows + b.rows]
+                )
+                self.assertAlmostEqual(
+                    full.values["ordinary"][0, 1, 1], np.mean(abs(amplitudes) ** 2)
+                )
+                self.assertEqual(joined.membership, a.membership + b.membership)
+                np.testing.assert_array_equal(joined.rows[0].poles, a.rows[0].poles)
         for family in FAMILIES:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
                 sources: list[StatisticsSimulation] = []
@@ -275,23 +292,6 @@ class PersistenceTests(unittest.TestCase):
                                 cast(NumericArray | float, getattr(first, name))
                                 + cast(NumericArray | float, getattr(second, name)),
                             )
-                    if isinstance(pooled, FormFactorsData):
-                        assert isinstance(first, FormFactorsData)
-                        assert isinstance(second, FormFactorsData)
-                        normalization = (
-                            1.0
-                            if pooled.gaussian_window_width is None
-                            else pooled.diagonal_weight_sum / 4
-                        )
-                        np.testing.assert_allclose(
-                            pooled.form_factor,
-                            (first.second_moment + second.second_moment)
-                            / (4 * normalization),
-                        )
-                        np.testing.assert_array_equal(
-                            pooled.fourier_amplitude_reference,
-                            first.fourier_amplitude_reference,
-                        )
                     if isinstance(pooled, TransmissionCoefficientsData):
                         assert isinstance(first, TransmissionCoefficientsData)
                         self.assertEqual(
@@ -429,7 +429,7 @@ class PersistenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             target.restore(Histogram(support=(0.0, 2.0), num_bins=2))
         with self.assertRaises(TypeError):
-            target.restore(FormFactorsData(dimension=2, num_times=2))
+            target.restore(Data(file_name="different"))
 
     def test_manifest_conversion_preserves_rng_dtypes_and_detaches_values(self) -> None:
         for seed in (

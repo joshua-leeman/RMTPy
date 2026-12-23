@@ -3,7 +3,6 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-import attrs
 import numpy as np
 
 from rmtpy import api
@@ -11,8 +10,8 @@ from rmtpy.simulations import (
     TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.enums import ExecutionState
-from rmtpy.simulations.resonance_statistics import ResonanceStatisticsSimulation
 from rmtpy.simulations.time_delay_statistics import TimeDelayStatisticsSimulation
+from tests.resonance_support import estimate, saved
 from tests.scattering_support import mock_references
 from tests.support import (
     FAMILIES,
@@ -44,6 +43,10 @@ class SimulationWorkflowTests(unittest.TestCase):
         ):
             draws = []
             for experiment, measurements in (
+                (
+                    "resonances",
+                    dict(fields=("poles",), contacts=np.eye(8, 2), multipliers=(1.0,)),
+                ),
                 ("spectra", dict(fields=("energies",))),
                 (
                     "widths",
@@ -74,6 +77,7 @@ class SimulationWorkflowTests(unittest.TestCase):
                 draws.append([row.fingerprint for row in sample.rows])
             self.assertEqual(draws[0], draws[1])
             self.assertEqual(draws[0], draws[2])
+            self.assertEqual(draws[0], draws[3])
             self.assertEqual(len(set(draws[0])), 3)
         for family in FAMILIES:
             for source in ("GOE", "SYK"):
@@ -97,10 +101,7 @@ class SimulationWorkflowTests(unittest.TestCase):
                     self.assertTrue(all(data.realizs == 3 for data in simulation))
                     if isinstance(
                         simulation,
-                        (
-                            ResonanceStatisticsSimulation,
-                            TimeDelayStatisticsSimulation,
-                        ),
+                        (TimeDelayStatisticsSimulation,),
                     ):
                         self.assertEqual(
                             tuple(
@@ -149,26 +150,21 @@ class SimulationWorkflowTests(unittest.TestCase):
                         _ = action()
 
     def test_degree_zero_and_window_fractions_control_buffers(self) -> None:
-        from rmtpy.simulations.resonance_statistics._form_factors import FormFactorsData
+        import tempfile
 
-        for family in ("resonance",):
-            simulation = build_simulation(family, max_degree=0)
-            assert isinstance(simulation, (ResonanceStatisticsSimulation))
-            simulation.execute()
-            self.assertEqual(simulation.var_unfolded_buffers, ())
-            self.assertEqual(simulation.coefficient_buffers, ())
-            self.assertEqual({data.unfolding for data in simulation}, {"raw", "weight"})
-            ensemble = simulation_ensemble(simulation)
-            for data in simulation:
-                if isinstance(data, FormFactorsData):
-                    self.assertEqual(data.degeneracy, ensemble.eigval_degeneracy)
-                    if data.gaussian_window_width is not None:
-                        self.assertAlmostEqual(
-                            data.gaussian_window_width, 0.2 * ensemble.dimension
-                        )
-            for fraction in (0.0, -0.1, np.nan, np.inf):
-                with self.assertRaises(ValueError):
-                    _ = attrs.evolve(simulation, gaussian_window_width_fraction=fraction)
+        with tempfile.TemporaryDirectory() as root:
+            run = saved(root)
+            for fraction in (0.2, 0.0, -0.1, np.nan, np.inf):
+                window = dict(
+                    kind="gaussian", center=0.0, width=fraction * run.plan.dimension
+                )
+                if fraction == 0.2:
+                    view = estimate(run, "open_powers", times=[0.0, 1.0], window=window)
+                    self.assertEqual(view.details["window"], window)
+                    self.assertIsNone(view.details["openings"][0]["degree"])
+                else:
+                    with self.assertRaises(ValueError):
+                        estimate(run, "open_powers", times=[0.0, 1.0], window=window)
 
     def test_selection_and_energy_validation_preserve_input_ownership(self) -> None:
         compound = build_compound()

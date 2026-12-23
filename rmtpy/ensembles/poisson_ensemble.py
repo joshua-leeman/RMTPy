@@ -165,9 +165,6 @@ class PoissonEnsemble(ManyBodyEnsemble):
         return self.eigvec_ensemble._pick_blas_her(use_complex_dtype=use_complex_dtype)
 
     @override
-    def _pick_lapack_geev(self, *, use_complex_dtype: bool = False):
-        return self.eigvec_ensemble._pick_lapack_geev(use_complex_dtype=use_complex_dtype)
-
     def _pick_symmetrizer(
         self,
         *,

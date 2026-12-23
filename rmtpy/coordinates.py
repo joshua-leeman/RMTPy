@@ -135,7 +135,31 @@ def map_levels(
     return Coordinates(values, coefficients, reason, residual, minimum, slope)
 
 
-def distinct_gaps(levels, *, multiplicity):
+def distinct_gaps(levels, *, multiplicity=None, groups=None):
+    if groups is not None:
+        centers = np.asarray(levels, dtype=float)
+        labels = np.asarray(groups)
+        if (
+            multiplicity is not None
+            or centers.ndim != 1
+            or not centers.size
+            or labels.shape != centers.shape
+            or labels.dtype.kind not in "iu"
+            or np.any(labels < 0)
+            or not np.isfinite(centers).all()
+            or np.any(np.diff(centers) < 0)
+        ):
+            raise ValueError("Require sorted centers and one group per root")
+        start = np.r_[0, np.flatnonzero(labels[1:] != labels[:-1]) + 1]
+        resolved = labels[start] != 0
+        known = labels[start][resolved]
+        if len(np.unique(known)) != len(known):
+            raise ValueError("Center groups must be contiguous")
+        counts = np.diff(np.r_[start, len(centers)])
+        base = np.repeat(centers[start], counts)
+        means = centers[start] + np.add.reduceat(centers - base, start) / counts
+        return np.diff(means)[resolved[:-1] & resolved[1:]]
+
     if multiplicity not in (1, 2) or len(levels) % multiplicity:
         raise ValueError("Incomplete symmetry blocks")
     blocks = np.asarray(levels, dtype=float).reshape(-1, multiplicity)

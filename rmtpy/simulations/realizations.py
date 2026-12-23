@@ -78,9 +78,6 @@ def probes(simulation: Simulation) -> dict:
         fields["energies"] = array_identity(simulation.energies)
     if hasattr(simulation, "energy_routes"):
         fields["routes"] = [array_identity(route) for route in simulation.energy_routes]
-    reference = getattr(simulation, "resonance_reference", None)
-    if reference is not None:
-        fields["reference"] = digest(reference.manifest.rng)
     return fields
 
 

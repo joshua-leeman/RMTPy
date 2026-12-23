@@ -1,9 +1,7 @@
 """Independent physical, statistical, theory, and lifecycle checks for Wigner delay."""
 
-import json
 import tempfile
 import unittest
-from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,9 +10,9 @@ import numpy as np
 from matplotlib.figure import Figure
 from scipy.integrate import quad
 
+from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble
 from rmtpy.scattering import VWZ, EricsonCorrelation, GUECorrelation
-from rmtpy.simulations import ResonanceStatisticsSimulation, compute_simulation_theory
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.resonance_statistics.wigner_time_delay import (
@@ -26,18 +24,14 @@ from rmtpy.simulations.resonance_statistics.wigner_time_delay_correlations impor
     WignerTimeDelayCorrelationsData,
     WignerTimeDelayCorrelationsPlot,
 )
-from rmtpy.simulations.theory_lifecycle import theory_fields
+from tests.resonance_support import compare_payload, estimate, plot_data, saved
 from tests.support import (
     PlotTestCase,
-    ResonanceSettings,
     assert_data_equal,
     assert_errorbar,
     assert_line,
     build_compound,
-    build_resonance_simulation,
-    inject_stream,
     no_sampling,
-    resonance_reference_for,
 )
 
 
@@ -314,180 +308,93 @@ class DelayTheoryTests(unittest.TestCase):
 
 
 class DelayIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.run = saved(self.root)
+        self.settings = dict(separations=[-0.4, 0, 0.4])
+
+    def prediction(self, run):
+        return api.predict(
+            run,
+            model=dict(
+                law="delay_references", opening=0, inner_order=16, **self.settings
+            ),
+            reference=None,
+        )
+
     def test_aggregation_reuses_optional_theory_and_required_normalization(self):
-        poles = [
-            np.array([-0.2 + 0.03 * i - 0.08j, 0.3 + 0.02 * i - 0.2j]) for i in range(5)
-        ]
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            reference = None
-            for rank, (start, stop) in enumerate(((0, 2), (2, 5))):
-                sim = build_resonance_simulation(
-                    compound=build_compound(seed=rank + 1),
-                    realizs=stop - start,
-                    compute_theory=(rank == 0),
-                )
-                if reference is None:
-                    reference = resonance_reference_for(sim.compound)
-                sim.use_weisskopf_reference(reference)
-                with inject_stream(
-                    CompoundEnsemble,
-                    "resonances_stream",
-                    return_value=iter(poles[start:stop]),
-                ):
-                    sim.execute()
-                sim.save(root / f"job_{rank}_outputs")
-            with (
-                no_sampling(),
-                patch.object(
-                    ResonanceStatisticsSimulation,
-                    "_compute_theory",
-                    side_effect=AssertionError("Repeated theory"),
-                ),
+        a = saved(self.root, indices=(1,))
+        b = saved(self.root, indices=(2, 3, 4))
+        with no_sampling():
+            pooled = api.save(api.pool([b, a]), store=self.root)
+            full = estimate(self.run, "delay_correlation", **self.settings)
+            combined = estimate(pooled, "delay_correlation", **self.settings)
+            for name, value in full.values.items():
+                np.testing.assert_equal(combined.values[name], value)
+            key = api.attach(pooled, self.prediction(pooled))
+            with patch.object(
+                VWZ, "wigner_delay_correlations", side_effect=AssertionError
             ):
-                merged = ResonanceStatisticsSimulation.aggregate(
-                    root, compute_theory=False
+                restored = api.load(key, store=self.root)
+                self.assertEqual(restored.parent_id, pooled.id)
+                self.assertIn(
+                    "diverges", restored.details["messages"]["universal_1"][1][0]
                 )
-            self.assertEqual(merged.realizs, 5)
-            assert reference is not None
-            self.assertTrue(merged.raw_transmission_theory.theory_computed)
-            self.assertTrue(
-                merged.raw_buffers.wigner_time_delay_correlations.theory_computed
-            )
-            direct = build_resonance_simulation(compound=build_compound(), realizs=5)
-            direct.use_weisskopf_reference(reference)
-            with inject_stream(
-                CompoundEnsemble, "resonances_stream", return_value=iter(poles)
-            ):
-                direct.execute()
-            for name in (
-                "mean_first",
-                "mean_second",
-                "mean_delay_at_center",
-                "connected_correlation",
-                "standard_error",
-            ):
-                np.testing.assert_allclose(
-                    getattr(merged.raw_buffers.wigner_time_delay_correlations, name),
-                    getattr(direct.raw_buffers.wigner_time_delay_correlations, name),
-                    atol=1e-14,
-                )
-            with tempfile.TemporaryDirectory() as destination:
-                restored = ResonanceStatisticsSimulation.load(merged.save(destination))
-                self.assertEqual(restored.manifest.execution["theory_status"], "complete")
 
     def test_failed_deferred_theory_leaves_saved_measurements_unchanged(self):
-        sim = build_resonance_simulation(compound=build_compound(), realizs=3)
-        sim.use_weisskopf_reference(resonance_reference_for(sim.compound))
-        sim.execute()
-        with tempfile.TemporaryDirectory() as root:
-            directory = sim.save(root)
-            before = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
-
-            def fail(run):
-                run.raw_buffers.wigner_time_delay_correlations.theory_correlation[:] = 42
-                raise RuntimeError("Failed quadrature")
-
-            with (
-                patch.object(
-                    ResonanceStatisticsSimulation,
-                    "_compute_theory",
-                    autospec=True,
-                    side_effect=fail,
-                ),
-                self.assertRaisesRegex(RuntimeError, "Failed quadrature"),
-            ):
-                compute_simulation_theory(directory / "manifest.json", replot=False)
-            for path, contents in before.items():
-                self.assertEqual(path.read_bytes(), contents)
-            self.assertEqual(
-                ResonanceStatisticsSimulation.load(directory).manifest.execution[
-                    "theory_status"
-                ],
-                "pending",
-            )
+        data = estimate(self.run, "delay_correlation", **self.settings)
+        key = api.attach(self.run, data)
+        with (
+            no_sampling(),
+            patch.object(
+                VWZ, "wigner_delay_correlations", side_effect=RuntimeError("trial")
+            ),
+            self.assertRaisesRegex(RuntimeError, "trial"),
+        ):
+            self.prediction(self.run)
+        compare_payload(self, data, api.load(key, store=self.root))
 
     def test_poles_are_shared_and_unfolded_delay_is_removed(self):
-        sim = build_resonance_simulation(compound=build_compound(max_degree=1), realizs=1)
-        sim.use_weisskopf_reference(resonance_reference_for(sim.compound))
-        poles = np.array([-0.15 - 0.4j, 0.3 - 0.07j])
-        with inject_stream(
-            CompoundEnsemble, "resonances_stream", return_value=iter((poles,))
-        ) as stream:
-            sim.execute()
-        stream.assert_called_once()
-        self.assertEqual(tuple(stream.call_args.kwargs["indices"]), (1,))
-        self.assertFalse(hasattr(sim.wgt_unfolded_buffers, "resonance_spectrum"))
-        self.assertTrue(
-            all(
-                not hasattr(buffers, "wigner_time_delay")
-                for buffers in sim.var_unfolded_buffers
+        with no_sampling():
+            data = estimate(self.run, "delay_correlation", **self.settings)
+            delay = estimate(self.run, "visible_delay", energies=data.values["probes"])
+            np.testing.assert_equal(delay.values["trace"], data.values["trace"])
+            np.testing.assert_allclose(
+                delay.values["delay"] * 2, delay.values["trace_mean"]
             )
-        )
-        data = sim.raw_buffers.wigner_time_delay
-        np.testing.assert_allclose(
-            data.mean_delay,
-            pointwise_wigner_time_delay(
-                data.energies,
-                np.real(poles),
-                -2 * np.imag(poles),
-                num_open_channels=sim.compound.num_open_channels,
-            ),
-        )
-        self.assertTrue(np.isnan(data.standard_error).all())
-        self.assertEqual(sim.manifest.execution["theory_status"], "pending")
-        self.assertTrue(sim.raw_transmission_theory.theory_computed)
+            self.assertEqual(delay.time_unit, "E")
+            self.assertEqual(delay.unit, "1/E")
+            first, second, mid = np.split(data.values["trace"] / 2, [3, 6], axis=1)
+            expected = direct_correlation(first, second, mid[:, 0])
+            np.testing.assert_allclose(data.values["correlation"], expected)
+            deleted = np.stack(
+                [
+                    direct_correlation(
+                        *(np.delete(x, i, 0) for x in (first, second, mid[:, 0]))
+                    )
+                    for i in range(4)
+                ]
+            )
+            np.testing.assert_allclose(
+                data.values["correlation_se"], np.sqrt(3 * deleted.var(0))
+            )
+            np.testing.assert_allclose(expected, expected[::-1])
+            self.assertAlmostEqual(expected[1], mid.var(ddof=1) / mid.mean() ** 2)
+            with self.assertRaises((ValueError, TypeError)):
+                estimate(self.run, "visible_delay", energies=[0], coordinate="ensemble")
 
     def test_deferred_inline_forced_and_archive_compatibility(self):
-        inline = build_resonance_simulation(
-            compound=build_compound(), realizs=4, compute_theory=True
-        )
-        deferred = attrs.evolve(
-            inline, compound=deepcopy(inline.compound), compute_theory=False
-        )
-        for sim in (inline, deferred):
-            sim.use_weisskopf_reference(resonance_reference_for(sim.compound))
-            sim.execute()
-        self.assertEqual(inline.manifest.rng, deferred.manifest.rng)
-        with tempfile.TemporaryDirectory() as root:
-            directory = deferred.save(root)
-            normalizer = (
-                directory / deferred.raw_transmission_theory.to_path
-            ).read_bytes()
-            data = deferred.raw_buffers.wigner_time_delay_correlations
-            measured = {
-                f.name: deepcopy(getattr(data, f.name))
-                for f in attrs.fields(type(data))
-                if f.name not in set(theory_fields(data)) | {"theory_computed"}
-            }
-            with no_sampling():
-                completed = compute_simulation_theory(
-                    directory / "manifest.json", replot=False
-                )
-                forced = compute_simulation_theory(
-                    directory / "manifest.json", force=True, replot=False
-                )
-            for sim in (completed, forced):
-                assert isinstance(sim, ResonanceStatisticsSimulation)
-                for expected, actual in zip(inline, sim, strict=True):
-                    assert_data_equal(self, expected, actual)
-                for name, value in measured.items():
-                    np.testing.assert_equal(
-                        getattr(sim.raw_buffers.wigner_time_delay_correlations, name),
-                        value,
-                    )
-            self.assertEqual(
-                normalizer,
-                (directory / deferred.raw_transmission_theory.to_path).read_bytes(),
-            )
-            restored = ResonanceStatisticsSimulation.load(directory)
-            self.assertEqual(restored.manifest.execution["theory_status"], "complete")
-            manifest = directory / "manifest.json"
-            saved = json.loads(manifest.read_text())
-            saved["configuration"]["parameters"].pop("epsilon_over_d")
-            manifest.write_text(json.dumps(saved))
-            with self.assertRaisesRegex(ValueError, "rerun"):
-                ResonanceStatisticsSimulation.load(directory)
+        inline = self.prediction(self.run)
+        key = api.attach(self.run, inline)
+        with no_sampling():
+            for _ in range(2):
+                repeat = self.prediction(api.load(self.run.id, store=self.root))
+                compare_payload(self, inline, repeat)
+                self.assertEqual(api.attach(self.run, repeat), key)
+        path = Path(self.root) / "objects" / key / "manifest.json"
+        path.write_bytes(path.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            api.load(key, store=self.root)
 
     def test_center_grids_validation_and_defaults(self):
         compound = CompoundEnsemble(
@@ -495,27 +402,27 @@ class DelayIntegrationTests(unittest.TestCase):
             num_open_channels=2,
             couplings=np.array([0.75, 1.25]),
         )
-        sim = ResonanceStatisticsSimulation(compound=compound, realizs=1)
-        np.testing.assert_array_equal(sim.epsilon_over_d, np.linspace(-10, 10, 41))
-        assert sim.theory_epsilon_over_d is not None
-        self.assertEqual(len(sim.theory_epsilon_over_d), 401)
-        self.assertEqual(sim.center_energy, sum(compound.ensemble.spectral_support) / 2)
-        invalid_settings: tuple[ResonanceSettings, ...] = (
-            ResonanceSettings(center_energy=100.0),
-            ResonanceSettings(epsilon_over_d=np.array([-0.1, 0.0, 1000.0])),
-            ResonanceSettings(theory_epsilon_over_d=np.array([-0.1, 0.1])),
+        run = saved(self.root, compound=compound, indices=(1,))
+        grid = np.linspace(-10.0, 10.0, 41)
+        data = estimate(run, "delay_correlation", separations=grid)
+        np.testing.assert_equal(data.times, grid)
+        self.assertEqual(
+            data.details["center"], sum(compound.ensemble.spectral_support) / 2
         )
-        for options in invalid_settings:
+        self.assertTrue(np.isnan(data.values["correlation"]).all())
+        for options in (
+            dict(center=100.0, separations=[0.0]),
+            dict(separations=[-0.1, 0, 1000]),
+            dict(separations=[np.nan]),
+        ):
             with self.assertRaises(ValueError):
-                build_resonance_simulation(
-                    compound=build_compound(), realizs=1, **options
-                )
+                estimate(run, "delay_correlation", **options)
 
 
 class DelayPlotTests(PlotTestCase):
     def test_zero_baseline_preserves_errors_signed_values_and_custom_limits(self):
-        sim = build_resonance_simulation(compound=build_compound(), realizs=3)
-        data = sim.raw_buffers.wigner_time_delay
+        sim = plot_data(compound=build_compound(), realizs=3)
+        data = sim.delay
         for negative in ("none", "measurement", "theory", "outside"):
             for show in (False, True):
                 with self.subTest(negative=negative, uncertainty=show):
@@ -566,8 +473,8 @@ class DelayPlotTests(PlotTestCase):
             np.testing.assert_array_equal(plot.ax.get_ylim(), limits)
 
     def test_physical_units_reference_layering_and_uncertainty(self):
-        sim = build_resonance_simulation(compound=build_compound(), realizs=3)
-        data = sim.raw_buffers.wigner_time_delay
+        sim = plot_data(compound=build_compound(), realizs=3)
+        data = sim.delay
         for shift in (-0.1, 0.0, 0.1):
             data.add_resonance_contribution(
                 np.array([-0.2, 0.4]) + shift, np.array([0.1, 0.7])
@@ -607,8 +514,8 @@ class DelayPlotTests(PlotTestCase):
         np.testing.assert_array_equal(custom.ylim, (0.0, 2.0))
 
     def test_two_correlations_preserve_negative_values(self):
-        sim = build_resonance_simulation(compound=build_compound(), realizs=3)
-        data = sim.raw_buffers.wigner_time_delay_correlations
+        sim = plot_data(compound=build_compound(), realizs=3)
+        data = sim.correlation
         data.connected_correlation[:] = [-0.3, 0.6, -0.3]
         data.standard_error[:] = 0.02
         data.theory_correlation[:] = [-0.2, 0.5, -0.2]

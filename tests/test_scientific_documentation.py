@@ -12,9 +12,11 @@ import numpy as np
 from scipy.integrate import quad
 from scipy.optimize import linear_sum_assignment
 
+from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble
 from rmtpy.conversion import RMT_CONVERTER
 from rmtpy.ensembles import GOE, GSE, Poisson
+from rmtpy.families import resonances
 from rmtpy.simulations import (
     ScatteringCorrelationsSimulation,
     TimeDelayStatisticsSimulation,
@@ -85,7 +87,24 @@ class FixedBasisGSEContactsTests(unittest.TestCase):
                         effective, j @ effective.T @ j.conj().T, atol=tolerance
                     )
                     expected_poles = np.linalg.eigvals(effective)
-                    actual_poles = next(copy.deepcopy(c).resonances_stream((1,)))
+                    plan = api.plan(
+                        c.ensemble,
+                        "resonances",
+                        sequence=state,
+                        measurements=dict(
+                            fields=("poles",),
+                            coordinate="raw",
+                            contacts=c,
+                            multipliers=(1.0,),
+                        ),
+                    )
+                    row = resonances.measure(
+                        api.draw(state, index=1, frame=poisson), plan=plan
+                    )
+                    self.assertTrue(row.valid)
+                    actual = resonances.opening(row, 0)
+                    self.assertEqual(actual.multiplicity, 2)
+                    actual_poles = actual.poles
                     rows, columns = linear_sum_assignment(
                         abs(actual_poles[:, None] - expected_poles[None, :])
                     )

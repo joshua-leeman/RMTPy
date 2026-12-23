@@ -1,5 +1,4 @@
 from collections.abc import Iterator
-from contextvars import ContextVar
 from copy import deepcopy
 from datetime import UTC, datetime
 from time import perf_counter
@@ -9,8 +8,6 @@ import attrs
 import numpy as np
 
 from .base_data import Data
-
-_FORCE_THEORY: ContextVar[bool] = ContextVar("rmtpy_force_theory", default=False)
 
 TRANSMISSION_FIELDS: frozenset[str] = frozenset(
     {
@@ -50,10 +47,6 @@ class _ComputingTheoryRun(TheoryRun, Protocol):
 
 class _ComputingTransmissionRun(TheoryRun, Protocol):
     def _compute_transmission_theory(self) -> None: ...
-
-
-def reuse_theory_allowed() -> bool:
-    return not _FORCE_THEORY.get()
 
 
 def _copy_theory_fields(target: Data, source: Data, fields: tuple[str, ...]) -> None:
@@ -211,11 +204,7 @@ def compute_theory_now(simulation: TheoryRun, *, force: bool = False) -> None:
     execution = _execution(simulation)
     execution.pop("theory_source_seconds", None)
     start = perf_counter()
-    token = _FORCE_THEORY.set(force)
-    try:
-        cast(_ComputingTheoryRun, simulation)._compute_theory()
-    finally:
-        _FORCE_THEORY.reset(token)
+    cast(_ComputingTheoryRun, simulation)._compute_theory()
     for data in simulation._theory_data():
         object.__setattr__(data, "theory_computed", True)
     execution.update(

@@ -18,10 +18,6 @@ from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.coupling_sweep import CouplingSweepSimulation
 from rmtpy.simulations.coupling_sweep_plot import CouplingPlot
-from rmtpy.simulations.resonance_statistics._form_factors import (
-    FormFactorsData,
-    FormFactorsPlot,
-)
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
     ResonanceHistogramPlot,
 )
@@ -40,6 +36,7 @@ from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
     WeisskopfEstimateData,
     WeisskopfEstimatePlot,
 )
+from tests.resonance_support import plot_data
 from tests.scattering_support import mock_references
 from tests.support import (
     FAMILIES,
@@ -53,7 +50,6 @@ from tests.support import (
 from tests.test_time_delay_weisskopf import saved_overlay
 
 PLOTTERS: dict[SimulationFamily, Callable[..., None]] = {
-    "resonance": simulations.plot_resonance_statistics_simulation,
     "delays": simulations.plot_time_delay_statistics_simulation,
     "transmission": simulations.plot_transmission_coefficients_simulation,
     "correlations": simulations.plot_scattering_correlations_simulation,
@@ -83,11 +79,9 @@ class PlotTests(PlotTestCase):
     def test_rendered_legend_uses_instance_styles_and_finalized_density_label(
         self,
     ) -> None:
-        simulation = build_simulation("resonance", max_degree=0)
-        assert isinstance(simulation, simulations.ResonanceStatisticsSimulation)
-        simulation.execute()
+        simulation = plot_data(fill=True)
         plot = ResonanceHistogramPlot(
-            data=simulation.raw_buffers.resonance_centers,
+            data=simulation.centers,
             context=simulation.manifest,
             histogram_color="Magenta",
             pdf_color="ForestGreen",
@@ -181,24 +175,7 @@ class PlotTests(PlotTestCase):
                         1,
                     )
                     self.assertNotIn("MC:", "\n".join(plot.legend.labels))
-                    if isinstance(plot.data, FormFactorsData):
-                        np.testing.assert_array_equal(
-                            np.asarray(plot.ax.lines[0].get_xdata(), dtype=float),
-                            plot.data.times,
-                        )
-                        np.testing.assert_allclose(
-                            np.asarray(plot.ax.lines[0].get_ydata(), dtype=float),
-                            plot.data.form_factor,
-                        )
-                        np.testing.assert_allclose(
-                            np.asarray(plot.ax.lines[1].get_ydata(), dtype=float),
-                            plot.data.connected_form_factor,
-                        )
-                        np.testing.assert_allclose(
-                            np.asarray(plot.ax.lines[-1].get_ydata(), dtype=float),
-                            plot.data.single_realiz_form_factor,
-                        )
-                    elif isinstance(plot.data, TransmissionCoefficientsData):
+                    if isinstance(plot.data, TransmissionCoefficientsData):
                         np.testing.assert_array_equal(
                             np.asarray(plot.ax.lines[0].get_xdata(), dtype=float),
                             plot.data.energies,
@@ -244,7 +221,9 @@ class PlotTests(PlotTestCase):
         for family in ("spectral", "resonance"):
             for max_degree in (0, 2):
                 with self.subTest(family=family, degree=max_degree):
-                    simulation = build_simulation("resonance", max_degree=max_degree)
+                    simulation = plot_data(
+                        max_degree=max_degree, fill=family == "resonance"
+                    )
                     if family == "spectral":
                         ensemble = simulation.compound.ensemble
                         plan = api.plan(
@@ -283,15 +262,11 @@ class PlotTests(PlotTestCase):
                             )
                             plt.close(figure)
                         continue
-                    simulation.execute()
-                    assert isinstance(
-                        simulation, simulations.ResonanceStatisticsSimulation
-                    )
-                    data = simulation.raw_buffers.resonance_centers
+                    data = simulation.centers
                     plot = ResonanceHistogramPlot(
                         data=data,
                         context=simulation.manifest,
-                        coefficient_histograms=simulation.coefficient_buffers,
+                        coefficient_histograms=simulation.coefficients,
                     )
                     density = simulation.compound.resonance_density
                     with no_sampling(), patch.object(Plot, "finish_plot"):
@@ -302,7 +277,7 @@ class PlotTests(PlotTestCase):
                             1.0,
                             *(
                                 histogram.average_coefficient
-                                for histogram in simulation.coefficient_buffers
+                                for histogram in simulation.coefficients
                             ),
                         ]
                     )
@@ -317,10 +292,9 @@ class PlotTests(PlotTestCase):
                     plt.close(plot.fig)
 
     def test_uncertainty_bands_preserve_logarithmic_gaps_and_toggle(self) -> None:
-        simulation = build_simulation("resonance")
-        assert isinstance(simulation, simulations.ResonanceStatisticsSimulation)
-        plot = FormFactorsPlot(
-            data=simulation.raw_buffers.form_factors, context=simulation.manifest
+        simulation = plot_data()
+        plot = ResonanceHistogramPlot(
+            data=simulation.centers, context=simulation.manifest
         )
         plot.build_figure()
         set_yscale = cast(Callable[..., object], plot.ax.set_yscale)
@@ -450,7 +424,7 @@ class PlotTests(PlotTestCase):
             )
 
     def test_png_output_is_complete_and_never_overwritten(self) -> None:
-        simulation = build_simulation("resonance", max_degree=0)
+        simulation = plot_data()
         plot = OutputPlot(data=Data(file_name="example"), context=simulation.manifest)
         with tempfile.TemporaryDirectory() as root:
             plot.plot(root)
@@ -463,7 +437,7 @@ class PlotTests(PlotTestCase):
             self.assertEqual(destination.read_bytes(), image)
 
     def test_failed_output_removes_partial_files_and_closes_figure(self) -> None:
-        simulation = build_simulation("resonance", max_degree=0)
+        simulation = plot_data()
         plot = OutputPlot(data=Data(file_name="example"), context=simulation.manifest)
         plot.build_figure()
 

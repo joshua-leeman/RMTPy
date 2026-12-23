@@ -5,7 +5,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .records import Estimate, Prediction, StateResult, WidthResult, validate_result
+from .records import (
+    Estimate,
+    Prediction,
+    ResonanceResult,
+    StateResult,
+    WidthResult,
+    validate_result,
+)
 
 QUANTITIES = ("ordinary", "connected")
 
@@ -30,12 +37,16 @@ def _mark_unavailable(axes, times, missing):
 
 
 def plot(
-    estimate: Estimate | StateResult | WidthResult,
+    estimate: Estimate | StateResult | WidthResult | ResonanceResult,
     *,
-    predictions: Iterable[Prediction | StateResult | WidthResult],
+    predictions: Iterable[Prediction | StateResult | WidthResult | ResonanceResult],
     axes,
     quantity=None,
 ) -> tuple:
+    if isinstance(estimate, ResonanceResult):
+        from . import pole_plots
+
+        return pole_plots.plot(estimate, tuple(predictions), axes, quantity)
     if isinstance(estimate, WidthResult):
         return _plot_widths(estimate, tuple(predictions), axes, quantity)
     if isinstance(estimate, StateResult):
@@ -138,11 +149,15 @@ def plot(
 
 
 def export(
-    result: Estimate | Prediction | StateResult | WidthResult,
+    result: Estimate | Prediction | StateResult | WidthResult | ResonanceResult,
     *,
     selection: str,
     destination: str | Path,
 ) -> None:
+    if isinstance(result, ResonanceResult):
+        from . import pole_plots
+
+        return pole_plots.export(result, selection, destination)
     if isinstance(result, WidthResult):
         return _export_widths(result, selection, destination)
     if type(result) not in (Estimate, Prediction, StateResult):

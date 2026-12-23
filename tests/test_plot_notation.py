@@ -13,7 +13,6 @@ from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, Poisson
 from rmtpy.naming import format_fixed_decimal
-from rmtpy.simulations import ResonanceStatisticsSimulation
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
@@ -151,8 +150,8 @@ class PlotNotationTests(PlotTestCase):
         self.assertEqual(format_fixed_decimal(1.2), "1.20")
 
     def test_density_defaults_labels_and_expansion_across_ensembles(self):
-        baseline = build_simulation("resonance", max_degree=0)
-        assert isinstance(baseline, ResonanceStatisticsSimulation)
+        from tests.resonance_support import plot_data
+
         for ensemble, label in (
             (GOE(seed=123, num_majoranas=8, max_spectral_polynomial_degree=0), "SC"),
             (GUE(seed=123, num_majoranas=8, max_spectral_polynomial_degree=0), "SC"),
@@ -187,7 +186,7 @@ class PlotNotationTests(PlotTestCase):
                 compound = SYKCompoundEnsemble(ensemble=ensemble, num_open_channels=2)
             else:
                 compound = CompoundEnsemble(ensemble=ensemble, num_open_channels=2)
-            resonance = attrs.evolve(baseline, compound=compound)
+            resonance = plot_data(compound=compound)
             for resonant in (False, True):
                 for peak, custom in ((0.0, False), (8.0, False), (8.0, True)):
                     with self.subTest(
@@ -200,7 +199,7 @@ class PlotNotationTests(PlotTestCase):
                         limits = (0.0, 2.5) if custom else (0.0, 3.25)
                         plot: ResonanceHistogramPlot
                         if resonant:
-                            data = resonance.raw_buffers.resonance_centers
+                            data = resonance.centers
                             data.histogram[:] = peak / scale
                             plot = ResonanceHistogramPlot(
                                 data=data, context=resonance.manifest, ylim=limits
@@ -307,11 +306,10 @@ class PlotNotationTests(PlotTestCase):
             self.assertEqual(plot.monte_carlo_label("custom samples"), "custom samples")
 
     def test_wigner_reference_has_a_distinct_color(self):
-        simulation = build_simulation("resonance", max_degree=0)
-        assert isinstance(simulation, ResonanceStatisticsSimulation)
-        plot = WignerTimeDelayPlot(
-            data=simulation.raw_buffers.wigner_time_delay, context=simulation.manifest
-        )
+        from tests.resonance_support import plot_data
+
+        simulation = plot_data()
+        plot = WignerTimeDelayPlot(data=simulation.delay, context=simulation.manifest)
         with patch.object(Plot, "finish_plot"):
             plot.plot("unused")
         self.assertEqual(plot.ax.lines[0].get_color(), "#0072B2")

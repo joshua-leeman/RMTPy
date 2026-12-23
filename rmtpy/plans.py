@@ -10,7 +10,7 @@ import numpy as np
 import psutil
 
 from .draws import Generation, Sequence, SYKGeneration, unsigned
-from .records import Plan, WidthPlan
+from .records import ContactPlan, Plan, ResonancePlan, WidthPlan
 
 
 def normal_scale(law: str, radius: float, dimension: int) -> float:
@@ -191,7 +191,7 @@ def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
         if t
         else 128 * 128 * (count + d) + 128 * count * d
     )
-    if isinstance(plan, WidthPlan):
+    if isinstance(plan, ContactPlan):
         record_bytes = len(plan.contact_record.encode())
         work += 8 * matrix + 96 * d * plan.contacts.channels + 4 * record_bytes
         receipts += (workers + 1) * record_bytes
@@ -230,18 +230,32 @@ def validate_plan(plan: Plan) -> None:
         or plan.evolution not in ("native", "mixed")
     ):
         raise ValueError("Require raw energies and a positive tile size")
-    if isinstance(plan, WidthPlan):
+    if isinstance(plan, ContactPlan):
         from .contacts import validate_multipliers
 
         if (
-            plan.experiment != "widths"
-            or plan.fields != ("energies", "intensity")
-            or plan.initial is not None
+            plan.initial is not None
             or plan.times
             or plan.evolution != "native"
             or plan.tile != 128
-            or type(plan.totals) is not bool
             or plan.contact_record != _contact_record(plan.contacts)
+        ):
+            raise ValueError("Invalid physical contact request")
+        if (
+            type(plan.multipliers) is not tuple
+            or not plan.multipliers
+            or any(type(m) is not float or not math.isfinite(m) for m in plan.multipliers)
+        ):
+            raise ValueError("Specify finite real amplitude multipliers")
+        validate_multipliers(plan.contacts, plan.multipliers)
+    if isinstance(plan, ResonancePlan):
+        if plan.experiment != "resonances" or plan.fields != ("poles",):
+            raise ValueError("Request every algebraic pole for each opening")
+    elif isinstance(plan, WidthPlan):
+        if (
+            plan.experiment != "widths"
+            or plan.fields != ("energies", "intensity")
+            or type(plan.totals) is not bool
         ):
             raise ValueError("Invalid closed-state width request")
         for selection, size in (
@@ -257,13 +271,6 @@ def validate_plan(plan: Plan) -> None:
                 raise ValueError("Specify distinct physical indices in range")
         if plan.totals and len(plan.channels) != plan.contacts.channels:
             raise ValueError("Total widths require every channel")
-        if (
-            type(plan.multipliers) is not tuple
-            or not plan.multipliers
-            or any(type(m) is not float or not math.isfinite(m) for m in plan.multipliers)
-        ):
-            raise ValueError("Specify finite real amplitude multipliers")
-        validate_multipliers(plan.contacts, plan.multipliers)
     elif plan.experiment == "spectra":
         if plan != Plan(plan.sequence):
             raise ValueError("Request only complete raw energies for spectra")
@@ -279,7 +286,7 @@ def validate_plan(plan: Plan) -> None:
                 "Specify energies, populations, basis label and finite physical times"
             )
     else:
-        raise ValueError("Expected spectra or states")
+        raise ValueError("Unknown measurement plan")
 
 
 def _contact_record(contacts):
@@ -308,8 +315,10 @@ def plan(
     required = {"fields", "coordinate"}
     optional = set()
     settings = {}
+    if experiment in ("widths", "resonances"):
+        required.update(("contacts", "multipliers"))
     if experiment == "widths":
-        required.update(("states", "channels", "totals", "contacts", "multipliers"))
+        required.update(("states", "channels", "totals"))
     if experiment == "states":
         required.update(("initial", "times"))
         optional.update(("tile", "evolution"))
@@ -325,7 +334,7 @@ def plan(
             tile=measurements.get("tile", 128),
             evolution=measurements.get("evolution", "native"),
         )
-    if experiment == "widths":
+    if experiment in ("widths", "resonances"):
         from .contacts import prepare
 
         contacts = prepare(measurements["contacts"], ensemble=generation)
@@ -341,12 +350,15 @@ def plan(
             )
         settings = dict(
             contact_record=_contact_record(contacts),
-            states=tuple(measurements["states"]),
-            channels=tuple(measurements["channels"]),
             multipliers=tuple(map(float, multipliers)),
-            totals=measurements["totals"],
         )
-    plan_type = WidthPlan if experiment == "widths" else Plan
+        if experiment == "widths":
+            settings.update(
+                states=tuple(measurements["states"]),
+                channels=tuple(measurements["channels"]),
+                totals=measurements["totals"],
+            )
+    plan_type = {"widths": WidthPlan, "resonances": ResonancePlan}.get(experiment, Plan)
     spec = plan_type(
         sequence=replace(sequence, generation=generation),
         experiment=experiment,

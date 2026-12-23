@@ -17,7 +17,6 @@ from rmtpy._plotting import _pad_ylim, _set_tick_aligned_ylim
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, Poisson
 from rmtpy.grids import compute_bin_centers
 from rmtpy.simulations import (
-    ResonanceStatisticsSimulation,
     TimeDelayStatisticsSimulation,
 )
 from rmtpy.simulations.base_plot import Plot
@@ -152,9 +151,10 @@ class PlottingEditTests(PlotTestCase):
         self.assertLess(plot.ax.get_ylim()[0], 0)
 
     def test_coefficient_pdf_with_negative_abscissae_starts_at_zero(self):
-        simulation = build_simulation("resonance", max_degree=1)
-        assert isinstance(simulation, ResonanceStatisticsSimulation)
-        data = simulation.coefficient_buffers[0]
+        from tests.resonance_support import plot_data
+
+        simulation = plot_data(max_degree=1)
+        data = simulation.coefficients[0]
         data.add_histogram_contribution(np.array([-0.4, -0.1, 0.2]))
         data.compute_statistics()
         plot = ResonanceCoefficientsHistogramPlot(data=data, context=simulation.manifest)
@@ -211,10 +211,10 @@ class PlottingEditTests(PlotTestCase):
         np.testing.assert_array_equal(enhancement.data.enhancement_standard_error, 0.4)
 
     def test_pole_width_heights_are_pdf_values_without_changing_saved_data(self):
-        simulation = build_simulation("resonance", max_degree=0)
-        assert isinstance(simulation, ResonanceStatisticsSimulation)
-        for buffers in (simulation.raw_buffers,):
-            data = buffers.resonance_widths
+        from tests.resonance_support import plot_data
+
+        simulation = plot_data()
+        for data in (simulation.widths,):
             data.add_histogram_contribution(np.geomspace(1e-3, 1e2, 31))
             data.compute_statistics()
             density, bins = data.histogram.copy(), data.bins.copy()

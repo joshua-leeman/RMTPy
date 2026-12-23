@@ -14,17 +14,10 @@ from rmtpy import api, universal
 from rmtpy._plotting import _pad_ylim, _set_tick_aligned_ylim
 from rmtpy.ensembles import GOE, SYK, Poisson
 from rmtpy.simulations import (
-    ResonanceStatisticsSimulation,
     TimeDelayStatisticsSimulation,
-    TransmissionCoefficientsSimulation,
 )
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.plot_axes import ConfigurableAxes, PlotAxes
-from rmtpy.simulations.resonance_statistics._form_factors import (
-    FormFactorsData,
-    FormFactorsPlot,
-    UnfoldedFormFactorsPlot,
-)
 from rmtpy.simulations.resonance_statistics.resonance_spacing_histogram import (
     ResonanceSpacingHistogramPlot,
 )
@@ -44,6 +37,8 @@ from rmtpy.simulations.transmission_coefficients.transmission_coefficients impor
 from rmtpy.simulations.transmission_coefficients.weisskopf_estimate import (
     WeisskopfEstimatePlot,
 )
+from tests.resonance_support import estimate as pole_estimate
+from tests.resonance_support import figure_examples, saved
 from tests.scattering_support import build_scattering_simulation, mock_references
 from tests.support import (
     FAMILIES,
@@ -131,11 +126,6 @@ class PlotLimitTests(PlotTestCase):
                     for line in plot.ax.lines:
                         values = np.asarray(line.get_ydata(), dtype=float)
                         self.assertGreaterEqual(plot.ax.get_ylim()[1], values.max())
-                if isinstance(plot, FormFactorsPlot):
-                    np.testing.assert_allclose(
-                        np.log(plot.ax.get_ylim()) / np.log(plot.ensemble.dimension),
-                        (-2.2, 0.2),
-                    )
                 seen.add(type(plot))
                 _ = Path(destination).write_bytes(b"axis inspection")
 
@@ -159,17 +149,6 @@ class PlotLimitTests(PlotTestCase):
                         patch.object(Plot, "finish_plot", new=inspect_output),
                     ):
                         simulation.plot(directory)
-                        if isinstance(simulation, ResonanceStatisticsSimulation):
-                            for cls, data in (
-                                (FormFactorsPlot, simulation.raw_buffers.form_factors),
-                                (
-                                    UnfoldedFormFactorsPlot,
-                                    simulation.wgt_unfolded_buffers.form_factors,
-                                ),
-                            ):
-                                cls(data=data, context=simulation.manifest).plot(
-                                    Path(root) / "base-form-factors"
-                                )
 
         with tempfile.TemporaryDirectory() as root:
             enhancement = build_enhancement_simulation(degree=1)
@@ -181,24 +160,12 @@ class PlotLimitTests(PlotTestCase):
             ):
                 enhancement.plot(directory)
 
-        from rmtpy.simulations.transmission_coefficients.resonance_weisskopf_plot import (
-            ResonanceWeisskopfPlot,
-        )
-
-        with tempfile.TemporaryDirectory() as root:
-            resonance = build_simulation("resonance", max_degree=0)
-            transmission = build_simulation("transmission", max_degree=0)
-            assert isinstance(resonance, ResonanceStatisticsSimulation)
-            assert isinstance(transmission, TransmissionCoefficientsSimulation)
-            resonance.execute()
-            transmission.execute()
-            with patch.object(Plot, "finish_plot", new=inspect_output):
-                ResonanceWeisskopfPlot(
-                    data=resonance.raw_buffers.complex_energies,
-                    context=resonance.manifest,
-                    raw_theory=resonance.raw_transmission_theory,
-                    weisskopf_data=transmission.results[1.0].weisskopf_data,
-                ).plot(root)
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(Plot, "finish_plot", new=inspect_output),
+        ):
+            for plot in figure_examples():
+                plot.plot(root)
 
         def descendants(cls: type) -> set[type]:
             children = set(cls.__subclasses__())
@@ -435,46 +402,32 @@ class PlotLimitTests(PlotTestCase):
                         )
 
     def test_form_factor_window_is_independent_of_extrema_and_errors(self) -> None:
-        simulation = build_simulation("resonance", max_degree=0)
-        assert isinstance(simulation, ResonanceStatisticsSimulation)
-        dimension = simulation.compound.ensemble.dimension
-        for unfolding, width in (("raw", None), ("weight", None), ("variate", 0.4)):
-            data = FormFactorsData(
-                dimension=dimension,
-                num_times=5,
-                unfolding=unfolding,
-                polynomial_degree=1 if unfolding == "variate" else None,
-                gaussian_window_width=width,
-                file_name="form_factors",
-            )
-            data.form_factor[:] = [1e-30, 1e6, 0.1, 0, np.nan]
-            data.connected_form_factor[:] = [1e-30, 1e6, 0.2, 0, np.nan]
-            data.form_factor_standard_error[:] = 1e5
-            data.connected_form_factor_standard_error[:] = 1e5
-            cls = FormFactorsPlot if unfolding == "raw" else UnfoldedFormFactorsPlot
-            for uncertainty in (False, True):
-                with self.subTest(unfolding=unfolding, uncertainty=uncertainty):
-                    plot = cls(
-                        data=data,
-                        context=simulation.manifest,
-                        show_uncertainty=uncertainty,
-                    )
-
-                    def save(
-                        figure: Figure, path: str | Path, **_options: object
-                    ) -> None:
-                        self.draw(figure)
-                        np.testing.assert_allclose(
-                            np.log(figure.axes[0].get_ylim()) / np.log(dimension),
-                            (-2.2, 0.2),
-                        )
-                        _ = Path(path).write_bytes(b"fixed range inspection")
-
-                    with (
-                        tempfile.TemporaryDirectory() as root,
-                        patch.object(Figure, "savefig", new=save),
-                    ):
-                        plot.plot(root)
+        with tempfile.TemporaryDirectory() as root:
+            run = saved(root)
+            dimension = run.plan.dimension
+            for coord, window in (
+                ("raw", None),
+                ("ensemble", None),
+                ("fit", dict(kind="gaussian", center=0.0, width=0.4)),
+            ):
+                curve = pole_estimate(
+                    run,
+                    "open_powers",
+                    times=[0.0, 1.0, 2.0, 3.0, 4.0],
+                    coordinate=coord,
+                    degree=1 if coord == "fit" else None,
+                    window=window,
+                )
+                figure, axis = plt.subplots()
+                axis.set_yscale("log", base=dimension)
+                axis.set_ylim(dimension**-2.2, dimension**0.2)
+                api.plot(curve, predictions=(), axes=axis)
+                axis.errorbar([1, 2, 3, 4, 5], [1e-30, 1e6, 0.2, 0, np.nan], yerr=1e5)
+                self.draw(figure)
+                np.testing.assert_allclose(
+                    np.log(axis.get_ylim()) / np.log(dimension), (-2.2, 0.2)
+                )
+                plt.close(figure)
 
     def test_cdo_ratio_encloses_extents_and_survival_has_fixed_log_window(self) -> None:
         for values in (

@@ -10,7 +10,6 @@ from typing import cast
 
 import attrs
 import numpy as np
-import scipy.linalg
 from scipy.special import jn_zeros
 
 from .. import contacts, solves
@@ -22,7 +21,7 @@ from ..conversion import (
     to_key_of_registry,
 )
 from ..density import DensityModel
-from ..draws import Draw, draw_index
+from ..draws import Draw
 from ..ensembles import SachdevYeKitaevEnsemble
 from ..ensembles.many_body_ensemble import (
     ComplexHermitianMatrix,
@@ -31,10 +30,8 @@ from ..ensembles.many_body_ensemble import (
 )
 from ..ensembles.poisson_ensemble import PoissonEnsemble
 from ..naming import build_hashed_id, format_fixed_decimal, number_token, to_path
-from ..solves import SolveError
 from ..universal import time_delay_pdf
 
-type ComplexEigenvalues = np.ndarray[tuple[int], np.dtype[np.complexfloating]]
 type ComplexHamiltonian = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
 type TimeDelays = np.ndarray[tuple[int, int], np.dtype[np.floating]]
 type MatrixFloatFunction = np.ndarray[tuple[int, int, int], np.dtype[np.complexfloating]]
@@ -434,38 +431,6 @@ class CompoundEnsemble:
             self._add_width_matrix(cast(ComplexHermitianMatrix, hamiltonian))
             yield cast(ComplexHamiltonian, hamiltonian)
 
-    def resonances_stream(
-        self, indices: Sequence[int], *, observe: Callable[[Draw], None] | None = None
-    ) -> Iterator[ComplexEigenvalues]:
-        lapack_geev = self._pick_lapack_geev(use_complex_dtype=True)
-
-        indices = tuple(draw_index(index) for index in indices)
-        matrices = self.effective_hamiltonian_stream(indices, observe=observe)
-        for index, effective_hamiltonian in zip(indices, matrices, strict=True):
-            resonances, _, _, status = cast(
-                tuple[ComplexEigenvalues, object, object, int],
-                lapack_geev(
-                    effective_hamiltonian, compute_vl=0, compute_vr=0, overwrite_a=True
-                ),
-            )
-            if type(status) is not int:
-                raise SolveError(index, "missing geev status", None)
-            if status != 0:
-                raise SolveError(index, "geev", status)
-            if resonances.shape != (self.ensemble.dimension,):
-                raise SolveError(index, "geev shape", status)
-            if resonances.dtype != self.ensemble.complex_dtype:
-                raise SolveError(index, "geev precision", status)
-            if not np.isfinite(resonances).all():
-                raise SolveError(index, "nonfinite resonances", status)
-            yield resonances
-
-    def resonance_real_parts_stream(
-        self, indices: Sequence[int], *, observe: Callable[[Draw], None] | None = None
-    ) -> Iterator[RealEigenvalues]:
-        for resonances in self.resonances_stream(indices=indices, observe=observe):
-            yield np.real(resonances)
-
     def partial_widths_stream(
         self,
         indices: Sequence[int],
@@ -612,7 +577,3 @@ class CompoundEnsemble:
             return self.ensemble.complex_dtype
         else:
             return self.ensemble.real_dtype
-
-    def _pick_lapack_geev(self, *, use_complex_dtype: bool = False):
-        matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
-        return scipy.linalg.get_lapack_funcs("geev", dtype=matrix_dtype)

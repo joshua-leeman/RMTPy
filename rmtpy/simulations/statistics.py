@@ -130,21 +130,6 @@ def _cross_product_indices(width: int) -> tuple[np.ndarray, np.ndarray]:
     return np.triu_indices(width) if indices is None else indices
 
 
-def nearest_neighbor_spacings(
-    values: np.ndarray[tuple[int], np.dtype[np.floating]],
-    /,
-    *,
-    degeneracy: int = 1,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    spacings = np.diff(np.sort(values))
-
-    if degeneracy > 1:
-        spacings = np.repeat(spacings[1::degeneracy], degeneracy)
-        spacings /= degeneracy
-
-    return spacings
-
-
 def update_realization_cross_products(
     feature_values: RealizationFeatureArray,
     feature_mean: RealizationFeatureArray,

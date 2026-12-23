@@ -1,4 +1,5 @@
 import multiprocessing
+import re
 from collections.abc import Sized
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -103,6 +104,7 @@ def _checksum(receipt: Receipt) -> str:
                             row.norm_error,
                             row.leakage,
                             *((row.intensity,) if row.intensity is not None else ()),
+                            *((row.poles, row.evidence) if row.poles is not None else ()),
                         )
                     ],
                 )
@@ -115,6 +117,8 @@ def _checksum(receipt: Receipt) -> str:
 def _worker(plan: Plan, assignment: Assignment) -> Receipt:
     if plan.experiment == "states":
         from .families.states import measure
+    elif plan.experiment == "resonances":
+        from .families.resonances import measure
     elif plan.experiment == "widths":
         from .families.widths import measure
     else:
@@ -147,47 +151,69 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
     if energies.shape != (plan.dimension,) or energies.dtype != np.float64:
         raise ValueError("Expected one complete binary64 energy row")
     if (
-        len(bytes.fromhex(row.fingerprint)) != 32
+        not re.fullmatch("[0-9a-f]{64}", row.fingerprint)
         or not np.isfinite(row.scale)
         or row.scale < 0
     ):
         raise ValueError("Invalid input fingerprint or scale")
     law = plan.generation.law
     state = plan.experiment == "states"
-    vectors = state or plan.experiment == "widths"
+    vectors = plan.experiment != "spectra"
     component = {"Poisson": 3, "SYK": 2}.get(law, 1)
     for value, needed in (
         (row.frame_fingerprint, vectors and law == "Poisson"),
         (row.coefficient_fingerprint, law == "SYK"),
     ):
-        if (value is not None) != needed or (needed and len(bytes.fromhex(value)) != 32):
+        if (value is not None) != needed or (
+            needed and not re.fullmatch("[0-9a-f]{64}", value)
+        ):
             raise ValueError("Wrong frame or coefficient evidence")
     if row.key_digest != component_digest(plan.sequence.key(row.index, component)):
         raise ValueError("Observation does not belong to this draw key")
+    if law == "Poisson":
+        if row.frame_digest != component_digest(plan.sequence.key(row.index, 4)):
+            raise ValueError("Wrong frame key")
+    elif row.frame_digest is not None:
+        raise ValueError("Unexpected frame")
+    if plan.experiment == "resonances":
+        from .families.resonances import validate
+
+        if (
+            type(row.status) is not int
+            or not -(2**31) <= row.status < 2**31
+            or any(
+                value is not None
+                for value in (
+                    row.populations,
+                    row.intensity,
+                    row.leakage,
+                    row.norm_error,
+                    row.residual,
+                )
+            )
+        ):
+            raise ValueError("Invalid opening payload or diagnostics")
+        validate(row, plan)
+        return
+    if row.poles is not None or row.evidence is not None:
+        raise ValueError("Unexpected opening payload")
     if row.valid:
         if not np.all(np.isfinite(energies)) or np.any(energies[1:] < energies[:-1]):
             raise ValueError("Levels must be finite and ordered")
     elif not np.isnan(energies).all():
         raise ValueError("Failed observations cannot contribute energies")
-    if law == "Poisson":
-        if row.frame_digest != component_digest(plan.sequence.key(row.index, 4)):
-            raise ValueError("Wrong frame key")
-        if row.valid:
-            native = energies.astype(plan.generation.precision)
-            if (
-                not np.array_equal(native, energies)
-                or row.fingerprint != level_fingerprint(native)
-                or np.any(np.abs(native) > plan.generation.radius)
-                or (
-                    plan.generation.multiplicity == 2
-                    and not np.array_equal(energies[::2], energies[1::2])
-                )
-            ):
-                raise ValueError(
-                    "Wrong Poisson levels, fingerprint, support or multiplicity"
-                )
-    elif row.frame_digest is not None:
-        raise ValueError("Unexpected frame")
+    if law == "Poisson" and row.valid:
+        native = energies.astype(plan.generation.precision)
+        if (
+            not np.array_equal(native, energies)
+            or row.fingerprint != level_fingerprint(native)
+            or np.any(np.abs(native) > plan.generation.radius)
+            or (
+                plan.generation.multiplicity == 2
+                and not np.array_equal(energies[::2], energies[1::2])
+            )
+        ):
+            raise ValueError("Wrong Poisson levels, fingerprint, support or multiplicity")
     if law == "Poisson" and not vectors:
         if not row.valid or row.status is not None:
             raise ValueError("Direct levels must have no solver")

@@ -40,6 +40,10 @@ def _layout(plan: Plan, count: int) -> dict:
             leakage=("draw", "time"),
         )
     sizes = dict(draw=count, level=d, basis=d, time=t)
+    if plan.experiment == "resonances":
+        axes["poles"] = ("draw", "opening", "pole")
+        axes["evidence"] = ("draw", "opening", "pole", "diagnostic")
+        sizes.update(zip(axes["evidence"][1:], plan.evidence_shape, strict=True))
     if plan.experiment == "widths":
         axes["intensity"] = ("draw", "strength", "state", "channel")
         sizes.update(zip(axes["intensity"][1:], plan.intensity_shape, strict=True))
@@ -47,7 +51,7 @@ def _layout(plan: Plan, count: int) -> dict:
         name: dict(
             axes=labels,
             shape=tuple(sizes[label] for label in labels),
-            dtype=np.dtype(np.float64).str,
+            dtype=np.dtype(np.complex128 if name == "poles" else np.float64).str,
             order="C",
         )
         for name, labels in axes.items()
@@ -161,7 +165,10 @@ def read_receipt(directory, job, rank, assigned, payloads, record, plan):
 def _plot(run, identifier, quantity):
     from matplotlib import pyplot as plt
 
-    figure, axis = plt.subplots()
+    if run.plan.experiment == "resonances":
+        figure, axis = plt.subplots(figsize=(10, 6), layout="constrained")
+    else:
+        figure, axis = plt.subplots()
     try:
         estimate = api.load(identifier, store=run.store)
         api.plot(estimate, axes=axis, predictions=(), quantity=quantity)
@@ -195,7 +202,7 @@ def _save_estimate(run, spec: ScientificSpec) -> None:
         if not spec.plot_arguments:
             return
         statistic = {
-            "kind": "power",
+            "kind": "open_powers" if run.plan.experiment == "resonances" else "power",
             "coordinate": "raw",
             "window": None,
             **spec.plot_arguments,
@@ -243,7 +250,7 @@ def merge(
     private = Path(tempfile.mkdtemp(prefix=f".{workspace.name}.", dir=workspace.parent))
     offline = workspace.rename(private / "offline")
     try:
-        if plan.experiment in ("states", "widths"):
+        if plan.experiment in ("states", "widths", "resonances"):
             _verify_publication(run, sample)
         reopened = api.load(run.id, store=spec.directory)
         if _contributions(reopened) != _contributions(sample):

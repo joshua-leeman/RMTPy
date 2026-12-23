@@ -1,27 +1,15 @@
+import tempfile
 import unittest
-from typing import override
-from unittest.mock import patch
 
 import numpy as np
 
-from rmtpy.compounds import CompoundEnsemble
-from rmtpy.simulations.enums import ExecutionState
+from rmtpy import api
 from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
     ComplexEnergyHistogram,
 )
-from rmtpy.simulations.resonance_statistics.resonance_histogram import ResonanceHistogram
-from rmtpy.simulations.resonance_statistics.width_histogram import WidthHistogram
-from rmtpy.simulations.unfolding import (
-    unfold_values,
-)
+from tests.resonance_support import estimate, saved, scale
 from tests.support import (
-    assert_coefficient_histograms,
-    assert_observed_draws,
-    bounded_test_matrix,
     build_compound,
-    build_resonance_simulation,
-    histogram_counts,
-    inject_stream,
 )
 
 
@@ -45,183 +33,121 @@ def histogram2d_counts(
 
 
 class ResonanceSamplingTests(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
-        matrix_patch = patch(
-            "rmtpy.ensembles.goe.build_goe_matrix", new=bounded_test_matrix
-        )
-        _ = matrix_patch.start()
-        self.addCleanup(matrix_patch.stop)
+    def test_poles_are_accumulated_and_finalized_in_raw_and_weight_buffers(self):
+        from scipy.interpolate import PchipInterpolator
 
-    def test_poles_are_accumulated_and_finalized_in_raw_and_weight_buffers(self) -> None:
-        simulation = build_resonance_simulation(compound=build_compound(), realizs=1)
-        poles = np.array([-0.5 - 0.1j, 0.25 - 0.4j], dtype=np.complex128)
-        resonance_centers = poles.real
-        resonance_widths = -2 * poles.imag
-        ensemble = simulation.compound.ensemble
-        with inject_stream(
-            CompoundEnsemble, "resonances_stream", return_value=iter((poles,))
-        ):
-            returned = simulation.execute()
-        self.assertIsNone(returned)
-        self.assertEqual(simulation.execution_state, ExecutionState.COMPLETE)
-        raw = simulation.raw_buffers
-        np.testing.assert_array_equal(
-            raw.resonance_centers.counts,
-            histogram_counts((resonance_centers,), bins=raw.resonance_centers.bins),
-        )
-        np.testing.assert_array_equal(
-            raw.resonance_widths.counts,
-            histogram_counts(
-                (
-                    resonance_widths
-                    * ensemble.dimension
-                    * ensemble.spectral_density.weight_pdf(resonance_centers)
-                    / simulation.raw_transmission_theory.evaluate(
-                        resonance_centers, compound=simulation.compound
-                    ),
-                ),
-                bins=raw.resonance_widths.bins,
-            ),
-        )
-        np.testing.assert_array_equal(
-            raw.nn_spacings.counts,
-            histogram_counts((np.array([0.75]),), bins=raw.nn_spacings.bins),
-        )
-        np.testing.assert_array_equal(
-            raw.complex_energies.counts,
-            histogram2d_counts(
-                resonance_centers / ensemble.spectral_radius,
-                resonance_widths
-                * ensemble.dimension
-                * ensemble.spectral_density.weight_pdf(resonance_centers),
-                histogram=raw.complex_energies,
-            ),
-        )
-        self.assertAlmostEqual(float(np.sum(raw.complex_energies.histogram)), 1.0)
-        data = raw.form_factors
-        expected = np.mean(np.exp(-1j * resonance_centers[:, None] * data.times), axis=0)
-        np.testing.assert_allclose(data.form_factor, abs(expected) ** 2)
-        np.testing.assert_array_equal(data.connected_form_factor, 0)
-        self.assertTrue(hasattr(simulation.wgt_unfolded_buffers, "form_factors"))
-        weight_cdf = simulation.compound.resonance_density.weight_cdf
-        unfolded_centers = unfold_values(
-            resonance_centers, cdf=weight_cdf, dimension=ensemble.dimension
-        )
-        weight = simulation.wgt_unfolded_buffers
-        np.testing.assert_array_equal(
-            weight.resonance_centers.counts,
-            histogram_counts((unfolded_centers,), bins=weight.resonance_centers.bins),
-        )
-        self.assertFalse(hasattr(weight, "resonance_widths"))
-        self.assertFalse(hasattr(weight, "complex_energies"))
-        self.assertFalse(hasattr(weight.resonance_centers, "open_spectrum"))
-        self.assertFalse(hasattr(weight, "resonance_spectrum"))
-        for data in simulation:
-            if isinstance(data, (ResonanceHistogram, WidthHistogram)) and np.sum(
-                data.counts
+        with tempfile.TemporaryDirectory() as root:
+            run = saved(root, indices=(1,))
+            poles = run.rows[0].poles[0]
+            axis = np.array([0.0, 1.0])
+            powers = estimate(run, "open_powers", times=axis, window=None)
+            for i, values in enumerate((poles.real, poles)):
+                expected = abs(np.exp(-1j * values[:, None] * axis).mean(0)) ** 2
+                np.testing.assert_allclose(powers.values["ordinary"][0, i], expected)
+                self.assertTrue(np.isnan(powers.values["connected"][0, i]).all())
+                np.testing.assert_array_equal(powers.values["plugin"][0, i], 0.0)
+            ref = scale(run)
+            key = api.attach(run, ref)
+            local = PchipInterpolator(
+                ref.times, ref.values["weisskopf"], extrapolate=False
+            )
+            x = poles.real
+            w = -2 * poles.imag
+            e = build_compound().ensemble
+            y = w * e.dimension * e.spectral_density.weight_pdf(x)
+            for name, expected, options in (
+                ("centers", x, {}),
+                ("gaps", np.diff(x), {}),
+                ("widths", w, {}),
+                ("widths", y / local(x), dict(normalization=key)),
             ):
+                data = api.histogram(
+                    run,
+                    observable=name,
+                    opening=0,
+                    edges=np.linspace(-10.0, 10.0, 201),
+                    **options,
+                )
+                v = data.values
+                np.testing.assert_equal(
+                    v["counts"], np.histogram(expected, v["edges"])[0]
+                )
                 np.testing.assert_allclose(
-                    data.histogram,
-                    data.counts
-                    / (
-                        (
-                            data.eligible_count
-                            if isinstance(data, WidthHistogram)
-                            else np.sum(data.counts)
+                    v["density"] * np.diff(v["edges"]), v["counts"] / len(expected)
+                )
+            z = estimate(
+                run,
+                "complex_histogram",
+                edges=np.linspace(-1.2, 1.2, 41),
+                width_edges=np.geomspace(1e-8, 1e8, 41),
+            )
+            a = z.values
+            np.testing.assert_equal(
+                a["counts"],
+                np.histogram2d(
+                    x / e.spectral_radius, y, bins=[a["edges"], a["width_edges"]]
+                )[0],
+            )
+            self.assertAlmostEqual(a["conditional_mass"].sum(), 1.0)
+
+    def test_seeded_sampling_and_unfolding_match_control(self):
+        c = build_compound(max_degree=2, seed=314159)
+        with tempfile.TemporaryDirectory() as root:
+            run = saved(root, compound=c, indices=(1, 2))
+            expected = []
+            for i, row in enumerate(run.rows, 1):
+                h = c.generate_effective_hamiltonian(index=i)
+                p = np.linalg.eigvals(h)
+                np.testing.assert_allclose(row.poles[0], np.sort_complex(p))
+                expected.append(
+                    c.resonance_density.compute_variate_coeffs(np.sort(p.real))
+                )
+            for k in (1, 2):
+                coeff = api.coefficient_statistics(
+                    run, opening=0, degree=k, edges=np.linspace(-3, 3, 51)
+                )
+                self.assertAlmostEqual(
+                    coeff.values["mean"][0], np.mean(expected, axis=0)[k]
+                )
+            for coordinate, degree in (("ensemble", None), ("fit", 1), ("fit", 2)):
+                for window in (None, dict(kind="gaussian", center=0.0, width=0.4)):
+                    times = np.array([0.0, 0.25, 1.0])
+                    curve = estimate(
+                        run,
+                        "open_powers",
+                        times=times,
+                        coordinate=coordinate,
+                        degree=degree,
+                        window=window,
+                    )
+                    info = curve.details["openings"][0]
+                    xs = [
+                        np.array(m["coordinates"])
+                        for m, reason in zip(info["maps"], info["excluded"], strict=True)
+                        if reason is None
+                    ]
+                    if not xs:
+                        self.assertTrue(np.isnan(curve.values["ordinary"]).all())
+                        continue
+                    x = np.stack(xs)
+                    weights = (
+                        np.ones_like(x)
+                        if window is None
+                        else np.exp(-0.5 * (x / 0.4) ** 2)
+                    )
+                    z = (weights[:, :, None] * np.exp(-1j * x[:, :, None] * times)).sum(1)
+                    denominator = (
+                        4 if window is None else 2 * np.sum(weights**2, axis=1).mean()
+                    )
+                    np.testing.assert_allclose(
+                        curve.values["ordinary"][0, 0],
+                        np.mean(abs(z) ** 2, axis=0) / denominator,
+                        atol=1e-14,
+                    )
+                    if len(xs) > 1:
+                        np.testing.assert_allclose(
+                            curve.values["connected"][0, 0],
+                            z.var(0, ddof=1) / denominator,
+                            atol=1e-14,
                         )
-                        * np.diff(data.bins)
-                    ),
-                )
-
-    def test_seeded_sampling_and_unfolding_match_control(self) -> None:
-        simulation = build_resonance_simulation(
-            compound=build_compound(max_degree=2, seed=314159), realizs=2
-        )
-        control = build_compound(max_degree=2, seed=314159)
-        observed = []
-        poles_samples = tuple(
-            control.resonances_stream(indices=(1, 2), observe=observed.append)
-        )
-        resonance_center_samples = tuple(poles.real for poles in poles_samples)
-        simulation.execute()
-        self.assertEqual(simulation.compound.ensemble.sequence, control.ensemble.sequence)
-        assert_observed_draws(self, simulation, observed)
-        coefficient_samples = tuple(
-            control.resonance_density.compute_variate_coeffs(resonance_centers)
-            for resonance_centers in resonance_center_samples
-        )
-        self.check_form_factors(
-            simulation.raw_buffers.form_factors, resonance_center_samples
-        )
-        weight_samples = tuple(
-            unfold_values(
-                centers,
-                cdf=control.resonance_density.weight_cdf,
-                dimension=control.ensemble.dimension,
-            )
-            for centers in resonance_center_samples
-        )
-        weight = simulation.wgt_unfolded_buffers
-        self.check_form_factors(weight.form_factors, weight_samples)
-        self.check_form_factors(weight.gaussian_windowed_form_factors, weight_samples)
-        for index, buffers in enumerate(simulation.var_unfolded_buffers):
-            samples = tuple(
-                unfold_values(
-                    centers,
-                    cdf=simulation._cdf_factory.build_interpolators_from_coeffs(coeffs)[
-                        index
-                    ],
-                    dimension=control.ensemble.dimension,
-                )
-                for centers, coeffs in zip(
-                    resonance_center_samples, coefficient_samples, strict=True
-                )
-            )
-            self.check_form_factors(buffers.form_factors, samples)
-            self.check_form_factors(buffers.gaussian_windowed_form_factors, samples)
-        assert_coefficient_histograms(
-            self, simulation.coefficient_buffers, coefficient_samples
-        )
-        for buffers in simulation.var_unfolded_buffers:
-            self.assertFalse(hasattr(buffers, "resonance_widths"))
-            self.assertFalse(hasattr(buffers, "complex_energies"))
-            self.assertFalse(hasattr(buffers.resonance_centers, "open_spectrum"))
-            self.assertFalse(hasattr(buffers, "resonance_spectrum"))
-
-    def check_form_factors(self, data, samples):
-        weights = [
-            np.ones(len(s))
-            if data.gaussian_window_width is None
-            else np.exp(-0.5 * (s / data.gaussian_window_width) ** 2)
-            for s in samples
-        ]
-        amplitudes = np.asarray(
-            [
-                np.sum(
-                    w[:, None] * np.exp(-1j * s[:, None] * data.times / data.degeneracy),
-                    axis=0,
-                )
-                / (
-                    (len(s) if data.gaussian_window_width is None else data.dimension)
-                    * np.sqrt(data.degeneracy)
-                )
-                for s, w in zip(samples, weights, strict=True)
-            ]
-        )
-        normalization = (
-            1
-            if data.gaussian_window_width is None
-            else np.mean([np.sum(w * w) / data.dimension for w in weights])
-        )
-        np.testing.assert_allclose(data.first_moment, amplitudes.sum(0), atol=1e-14)
-        np.testing.assert_allclose(
-            data.form_factor,
-            np.mean(abs(amplitudes) ** 2, axis=0) / normalization,
-            atol=1e-14,
-        )
-        np.testing.assert_allclose(
-            data.connected_form_factor,
-            np.var(amplitudes, axis=0, ddof=1) / normalization,
-            atol=1e-14,
-        )
+                    self.assertTrue(np.isnan(curve.values["ordinary"][0, 1]).all())

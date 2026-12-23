@@ -8,12 +8,13 @@ import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib.collections import PolyCollection, QuadMesh
 
+from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble
 from rmtpy.ensembles import GSE
+from rmtpy.families.pole_statistics import local_widths
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.raw_transmission_theory import RawTransmissionTheory
-from rmtpy.simulations.resonance_statistics import ResonanceStatisticsSimulation
 from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
     ComplexEnergyHistogram,
     ComplexEnergyHistogramPlot,
@@ -21,12 +22,12 @@ from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
 from rmtpy.simulations.transmission_coefficients.self_consistent_transmission import (
     TransmissionPrediction,
 )
+from tests.resonance_support import compare_payload, estimate, plot_data, saved
 from tests.support import (
     PlotTestCase,
     archive_fields,
     assert_data_equal,
     build_compound,
-    build_resonance_simulation,
     histogram_counts,
     no_sampling,
 )
@@ -42,7 +43,7 @@ class RawComplexEnergyHistogramTests(unittest.TestCase):
             max_spectral_polynomial_degree=0,
         )
         self.assertEqual(ensemble.eigval_degeneracy, 2)
-        simulation = build_resonance_simulation(
+        simulation = plot_data(
             compound=CompoundEnsemble(
                 num_free_complex_fermions=1,
                 ensemble=ensemble,
@@ -54,9 +55,13 @@ class RawComplexEnergyHistogramTests(unittest.TestCase):
         radius = ensemble.spectral_radius
         centers = radius * np.array([-0.8, 0.0, 0.8, 1.0, 1.1])
         widths = np.full(centers.size, 0.4)
-        raw = simulation.raw_buffers
-        raw.accumulate_raw_resonances(
-            centers, widths, ensemble=ensemble, weisskopf=lambda e: np.full_like(e, 0.5)
+        raw = simulation
+        normalized, valid = local_widths(ensemble, centers, widths)
+        raw.complex.add_histogram_contribution(
+            x_data=centers[valid] / radius, y_data=normalized
+        )
+        raw.widths.add_histogram_contribution(
+            normalized / 0.5, excluded_count=int((~valid).sum())
         )
         # Independent semicircle density, including zero density at/outside the edge.
         density = (
@@ -64,26 +69,26 @@ class RawComplexEnergyHistogramTests(unittest.TestCase):
         )
         normalized_widths = widths * ensemble.dimension * density
         np.testing.assert_array_equal(
-            raw.complex_energies.counts,
+            raw.complex.counts,
             histogram2d_counts(
-                centers / radius, normalized_widths, histogram=raw.complex_energies
+                centers / radius, normalized_widths, histogram=raw.complex
             ),
         )
-        self.assertEqual(int(raw.complex_energies.counts.sum()), 3)
-        self.assertEqual(raw.complex_energies.realizs, 1)
+        self.assertEqual(int(raw.complex.counts.sum()), 3)
+        self.assertEqual(raw.complex.realizs, 1)
         np.testing.assert_array_equal(
-            raw.resonance_widths.counts,
+            raw.widths.counts,
             histogram_counts(
-                (normalized_widths[density > 0] / 0.5,), bins=raw.resonance_widths.bins
+                (normalized_widths[density > 0] / 0.5,), bins=raw.widths.bins
             ),
         )
-        raw.complex_energies.compute_statistics()
-        self.assertAlmostEqual(float(raw.complex_energies.histogram.sum()), 1.0)
+        raw.complex.compute_statistics()
+        self.assertAlmostEqual(float(raw.complex.histogram.sum()), 1.0)
 
     def test_normalized_conditional_mean_and_realization_standard_error(self) -> None:
-        simulation = build_resonance_simulation(compound=build_compound(), realizs=4)
+        simulation = plot_data(compound=build_compound(), realizs=4)
         ensemble = simulation.compound.ensemble
-        histogram = simulation.raw_buffers.complex_energies
+        histogram = simulation.complex
         width_samples = ([0.2], [0.4, 0.8], [], [0.3, 0.5])
         representative_sums: list[float] = []
         for widths in width_samples:
@@ -93,11 +98,11 @@ class RawComplexEnergyHistogramTests(unittest.TestCase):
             centers = np.concatenate(
                 (np.zeros(values.size), np.full(excluded_count, ensemble.spectral_radius))
             )
-            simulation.raw_buffers.accumulate_raw_resonances(
-                centers,
-                np.concatenate((values, np.full(excluded_count, 0.7))),
-                ensemble=ensemble,
-                weisskopf=lambda e: np.full_like(e, 0.5),
+            y, valid = local_widths(
+                ensemble, centers, np.concatenate((values, np.full(excluded_count, 0.7)))
+            )
+            histogram.add_histogram_contribution(
+                x_data=centers[valid] / ensemble.spectral_radius, y_data=y
             )
             normalized = (
                 values * 2 * ensemble.dimension / (np.pi * ensemble.spectral_radius)
@@ -126,21 +131,38 @@ class ComplexEnergyHistogramPersistenceTests(unittest.TestCase):
     def test_simulation_round_trip_preserves_normalization_and_all_statistics(
         self,
     ) -> None:
-        simulation = build_resonance_simulation(
-            compound=build_compound(max_degree=2), realizs=3
-        )
-        simulation.execute()
         with tempfile.TemporaryDirectory() as root:
-            directory = simulation.save(root)
+            run = saved(root, compound=build_compound(max_degree=2))
+            data = estimate(
+                run,
+                "complex_histogram",
+                edges=np.linspace(-1.2, 1.2, 13),
+                width_edges=np.geomspace(1e-8, 1e8, 21),
+            )
+            key = api.attach(run, data)
             with no_sampling():
-                restored = ResonanceStatisticsSimulation.load(directory)
-            for original, loaded in zip(simulation, restored, strict=True):
-                assert_data_equal(self, original, loaded)
-                if isinstance(loaded, ComplexEnergyHistogram):
-                    expected = (
-                        "local_mean_spacing" if loaded.unfolding == "raw" else "unfolded"
-                    )
-                    self.assertEqual(loaded.width_normalization, expected)
+                restored = api.load(key, store=root)
+            compare_payload(self, data, restored)
+            self.assertEqual(
+                restored.details["width_normalization"], "local_mean_spacing"
+            )
+            a = restored.values
+            np.testing.assert_allclose(
+                np.sum(
+                    a["density"]
+                    * np.diff(a["edges"])[:, None]
+                    * np.diff(a["width_edges"])
+                ),
+                1.0,
+            )
+            np.testing.assert_allclose(
+                np.sum(
+                    a["log_density"]
+                    * np.diff(a["edges"])[:, None]
+                    * np.diff(np.log10(a["width_edges"]))
+                ),
+                1.0,
+            )
 
     def test_legacy_and_incompatible_archives_are_rejected(self) -> None:
         for unfolding, _degree in (("raw", None),):
@@ -176,8 +198,8 @@ class ComplexEnergyHistogramPersistenceTests(unittest.TestCase):
 
 class ComplexEnergyHistogramPlotTests(PlotTestCase):
     def make_theory_plot(self, transmissions: np.ndarray) -> ComplexEnergyHistogramPlot:
-        simulation = build_resonance_simulation(compound=build_compound(), realizs=1)
-        histogram = simulation.raw_buffers.complex_energies
+        simulation = plot_data(compound=build_compound(), realizs=1)
+        histogram = simulation.complex
         histogram.add_histogram_contribution(
             x_data=np.array([0.001, 0.007]), y_data=np.array([0.2, 0.21])
         )
@@ -408,11 +430,9 @@ class ComplexEnergyHistogramPlotTests(PlotTestCase):
             self.assertEqual(plot.ax.lines[-1].get_label(), "mean width theory")
 
     def test_raw_labels_curves_and_bands_without_unfolded_histograms(self) -> None:
-        simulation = build_resonance_simulation(
-            compound=build_compound(max_degree=2), realizs=3
-        )
-        for buffers in (simulation.raw_buffers,):
-            histogram = buffers.complex_energies
+        simulation = plot_data(compound=build_compound(max_degree=2), realizs=3)
+        for buffers in (simulation,):
+            histogram = buffers.complex
             for factor in (0.9, 1.0, 1.1):
                 histogram.add_histogram_contribution(
                     x_data=np.array([0.001, 0.007]),

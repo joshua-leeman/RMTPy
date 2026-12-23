@@ -15,23 +15,20 @@ import attrs
 from rmtpy.plans import capacity, validate_capacity
 from rmtpy.records import Receipt, canonical, digest, environment
 from rmtpy.simulations import (
-    ResonanceStatisticsSimulation,
     Simulation,
 )
 from rmtpy.simulations.base_simulation import MANIFEST_FILE_NAME, SimulationManifest
 from rmtpy.simulations.enums import ExecutionState
 from rmtpy.simulations.realizations import payload_hash, sample_digest, verify_payloads
-from rmtpy.simulations.resonance_statistics.weisskopf_reference import WeisskopfReference
 
 from . import spectra
-from .configuration import ScientificSpec, SpectralRequest, StateRequest, WidthRequest
+from .configuration import ContactRequest, ScientificSpec, SpectralRequest, StateRequest
 
 SPEC_FILE_NAME = "spec.json"
 WORKSPACE_MARKER = ".rmtpy-slurm-workspace"
 PRODUCTION_DIRECTORY_NAME = "production"
 EMPTY_DIRECTORY_NAME = "empty"
 COMPLETE_MARKER = "receipt.json"
-REFERENCE_FILE = "weisskopf_reference.npz"
 
 
 def _write(path: Path, record: dict) -> None:
@@ -72,7 +69,7 @@ def prepare_workspace(
     if isinstance(spec.manifest, SpectralRequest):
         plan = spec.manifest.plan()
         plan_id = plan.id
-        if isinstance(spec.manifest, (StateRequest, WidthRequest)):
+        if isinstance(spec.manifest, (StateRequest, ContactRequest)):
             spec.manifest.validate_prefix(spec.directory)
         if scheduler == "local":
             validate_capacity(plan, workers=spec.tasks, count=spec.total_realizs)
@@ -99,11 +96,6 @@ def prepare_workspace(
         plan_id = digest(plan)
     workspace.mkdir(parents=True)
     _write(workspace / SPEC_FILE_NAME, spec.to_dict())
-    reference = None
-    if isinstance(simulation, ResonanceStatisticsSimulation):
-        normalization = WeisskopfReference.compute(simulation.compound)
-        normalization._save_archive(workspace / REFERENCE_FILE)
-        reference = payload_hash(workspace / REFERENCE_FILE)
     (workspace / PRODUCTION_DIRECTORY_NAME).mkdir()
     (workspace / EMPTY_DIRECTORY_NAME).mkdir()
     _write(
@@ -117,9 +109,8 @@ def prepare_workspace(
             "plan": plan_id,
             "sequence": None if simulation is None else digest(_sequence(spec.manifest)),
             "environment": dict(environment()),
-            "reference": reference,
             "prefix": spec.manifest.prefix
-            if isinstance(spec.manifest, (StateRequest, WidthRequest))
+            if isinstance(spec.manifest, (StateRequest, ContactRequest))
             else None,
         },
     )
@@ -133,7 +124,20 @@ def _load_job(workspace: Path) -> tuple[ScientificSpec, dict]:
     job = json.loads(marker.read_text(encoding="utf-8"))
     path = workspace / SPEC_FILE_NAME
     if (
-        job["workspace"] != str(workspace.resolve())
+        not isinstance(job, dict)
+        or set(job)
+        != {
+            "attempt",
+            "scheduler",
+            "job_id",
+            "workspace",
+            "allocation",
+            "plan",
+            "sequence",
+            "environment",
+            "prefix",
+        }
+        or job["workspace"] != str(workspace.resolve())
         or job["scheduler"] not in ("local", "slurm")
         or job["job_id"]
         != (os.environ.get("SLURM_JOB_ID") if job["scheduler"] == "slurm" else None)
@@ -143,17 +147,13 @@ def _load_job(workspace: Path) -> tuple[ScientificSpec, dict]:
     spec = ScientificSpec.from_json(path.read_text(encoding="utf-8"))
     prefix = (
         spec.manifest.prefix
-        if isinstance(spec.manifest, (StateRequest, WidthRequest))
+        if isinstance(spec.manifest, (StateRequest, ContactRequest))
         else None
     )
     if job["prefix"] != prefix:
         raise ValueError("Named prefix changed after preparation.")
     if isinstance(spec.manifest, SpectralRequest):
-        if (
-            job["plan"] != spec.manifest.plan().id
-            or job["sequence"] is not None
-            or job["reference"] is not None
-        ):
+        if job["plan"] != spec.manifest.plan().id or job["sequence"] is not None:
             raise ValueError("Indexed plan changed after preparation.")
     elif job["plan"] != digest(_plan(spec.manifest)) or job["sequence"] != digest(
         _sequence(spec.manifest)
@@ -163,13 +163,6 @@ def _load_job(workspace: Path) -> tuple[ScientificSpec, dict]:
         raise ValueError("The result must be outside the disposable workspace.")
     directories = {PRODUCTION_DIRECTORY_NAME, EMPTY_DIRECTORY_NAME}
     allowed = {SPEC_FILE_NAME, WORKSPACE_MARKER, "merge-errors.log"} | directories
-    if (
-        isinstance(spec.manifest, SimulationManifest)
-        and spec.manifest.simulation_class is ResonanceStatisticsSimulation
-    ):
-        if job["reference"] != payload_hash(workspace / REFERENCE_FILE):
-            raise ValueError("Shared Weisskopf reference changed after preparation.")
-        allowed.add(REFERENCE_FILE)
     for entry in workspace.iterdir():
         if (
             entry.is_symlink()
@@ -227,7 +220,6 @@ def _receipt(
         "allocation": job["allocation"],
         "plan": job["plan"],
         "sequence": job["sequence"],
-        "reference": job["reference"],
         "rank": rank,
         "assigned": list(assigned),
         "observed": observed,
@@ -284,10 +276,6 @@ def _run_rank(workspace: Path, rank: int, tasks: int, *, scheduler: str) -> Path
             simulation = spec.create_simulation(rank=rank)
             if digest(_plan(simulation.manifest)) != job["plan"]:
                 raise ValueError("Worker measurement differs from the prepared job.")
-            if isinstance(simulation, ResonanceStatisticsSimulation):
-                simulation.use_weisskopf_reference(
-                    WeisskopfReference.load(workspace / REFERENCE_FILE)
-                )
             simulation.execute()
             destination = simulation._save(directory)
         receipt = _receipt(
@@ -383,7 +371,6 @@ def _publish(aggregate: Simulation, root: Path) -> Path:
             raise ValueError("Saved aggregate metadata changed during publication.")
         destination.parent.mkdir(parents=True, exist_ok=True)
         staged.rename(destination)
-    aggregate._after_persist(destination)
     return destination
 
 
@@ -391,7 +378,7 @@ def merge_production(work_directory: str | Path, /) -> Path:
     workspace = Path(work_directory)
     spec, job = _load_job(workspace)
     try:
-        if isinstance(spec.manifest, (StateRequest, WidthRequest)):
+        if isinstance(spec.manifest, (StateRequest, ContactRequest)):
             spec.manifest.validate_prefix(spec.directory)
         receipts = _validate_production_ranks(workspace, spec, job)
         if isinstance(spec.manifest, SpectralRequest):

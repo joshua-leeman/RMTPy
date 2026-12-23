@@ -23,7 +23,6 @@ from rmtpy.sampling import ordered_indices, partition
 from rmtpy.serialization import json_value, unwrap_json_value
 from rmtpy.simulations import (
     ElasticEnhancementFactorSimulation,
-    ResonanceStatisticsSimulation,
     ScatteringCorrelationsSimulation,
     Simulation,
     TimeDelayStatisticsSimulation,
@@ -63,7 +62,6 @@ COMPOUND_TYPES: dict[str, type[CompoundEnsemble]] = {
 
 SIMULATION_TYPES: dict[str, type[Simulation]] = {
     "elasticenhancementfactor": ElasticEnhancementFactorSimulation,
-    "resonancestatistics": ResonanceStatisticsSimulation,
     "timedelaystatistics": TimeDelayStatisticsSimulation,
     "transmissioncoefficients": TransmissionCoefficientsSimulation,
     "scatteringcorrelations": ScatteringCorrelationsSimulation,
@@ -95,24 +93,9 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
         {"fields", "coordinate", "initial", "times", "tile", "evolution"},
         {"fields", "coordinate", "initial", "times"},
     ),
-    "resonancestatistics": (
-        {
-            "gaussian_window_width_fraction",
-            "width_histogram_support",
-            "width_histogram_num_bins",
-            "center_energy",
-            "epsilon_over_d",
-            "theory_epsilon_over_d",
-            "jackknife_blocks",
-            "compute_theory",
-            "theory_inner_order",
-            "theory_inner_mode",
-            "theory_max_inner_order",
-            "theory_on_nonconvergence",
-            "theory_atol",
-            "theory_rtol",
-        },
-        set(),
+    "resonances": (
+        {"fields", "coordinate", "contacts", "multipliers", "power"},
+        {"fields", "coordinate", "contacts", "multipliers"},
     ),
     "widths": (
         {
@@ -158,7 +141,6 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
             "theory_rtol",
             "coupling_multipliers",
             "compute_theory",
-            "resonance_statistics_manifest",
         },
         {"channel_indices", "correlation_indices"},
     ),
@@ -418,17 +400,23 @@ def _tail(store, prefix: str, plan: Plan, count: int) -> range:
 
 
 @attrs.frozen(kw_only=True, weakref_slot=False)
-class WidthRequest(SpectralRequest):
+class ContactRequest(SpectralRequest):
+    experiment: str
     measurements: dict
     prefix: str | None
 
     def plan(self):
+        if self.experiment not in ("resonances", "widths"):
+            raise ValueError("Expected a physical contact measurement")
         ensemble = _build_ensemble(self.ensemble)
         plan = api.plan(
-            ensemble, "widths", sequence=ensemble.sequence, measurements=self.measurements
+            ensemble,
+            self.experiment,
+            sequence=ensemble.sequence,
+            measurements=self.measurements,
         )
         if plan.id != self.plan_id:
-            raise ValueError("Width preparation or selection changed")
+            raise ValueError("Physical preparation or selection changed")
         return plan
 
     def validate_prefix(self, store):
@@ -496,7 +484,10 @@ class ScientificSpec:
                     "Assignment requires sorted distinct indices and matching count."
                 )
             validate_capacity(self.manifest.plan(), workers=1, count=self.total_realizs)
-            if isinstance(self.manifest, WidthRequest):
+            if (
+                isinstance(self.manifest, ContactRequest)
+                and self.manifest.experiment == "widths"
+            ):
                 histogram = validate_mapping(self.plot_arguments, label="Histogram")
                 if self.plot or histogram:
                     _check_histogram(self.manifest.plan(), histogram)
@@ -524,6 +515,8 @@ class ScientificSpec:
                     )
                 if coordinate == "fit":
                     validate_positive_integer(degree, label="degree")
+                if isinstance(self.manifest, ContactRequest) and coordinate != "raw":
+                    raise ValueError("Scheduled pole powers require physical times")
                 window_spec(arguments.get("window"))
                 times = np.asarray(arguments["times"])
                 if (
@@ -531,6 +524,8 @@ class ScientificSpec:
                     or not times.size
                     or times.dtype.kind not in "iuf"
                     or not np.all(np.isfinite(times))
+                    or isinstance(self.manifest, ContactRequest)
+                    and np.any(times < 0)
                 ):
                     raise ValueError("Expected finite power times.")
             return
@@ -663,10 +658,11 @@ class ScientificSpec:
         if (realizs is None) == (indices is None):
             raise ValueError("Specify either the total realizs or explicit indices.")
         if prefix is not None and (
-            simulation_name not in ("states", "widths") or indices is not None
+            simulation_name not in ("states", "widths", "resonances")
+            or indices is not None
         ):
             raise ValueError(
-                "Use a saved prefix with states or widths and an additional count."
+                "Use a saved prefix with states, widths or resonances and an additional count."
             )
         if indices is None:
             validate_positive_integer(realizs, label="realizs")
@@ -682,41 +678,48 @@ class ScientificSpec:
         if "spectral_overlay" in arguments:
             plot_arguments["spectral_overlay"] = arguments.pop("spectral_overlay")
         ensemble_instance = _build_ensemble(ensemble)
-        if simulation_name == "widths":
+        if simulation_name in ("widths", "resonances"):
             if compound is not None:
-                raise ValueError("Supply realized contacts in the width measurement")
-            histogram = arguments.pop("histogram", {})
+                raise ValueError("Supply realized contacts in the measurement")
+            plot_arguments = arguments.pop(
+                "histogram" if simulation_name == "widths" else "power", {}
+            )
             plan = api.plan(
                 ensemble_instance,
-                "widths",
+                simulation_name,
                 sequence=ensemble_instance.sequence,
                 measurements=arguments,
             )
             validate_capacity(plan, workers=1, count=realizs)
             if prefix is not None:
                 indices = _tail(directory, prefix, plan, realizs)
-            request = WidthRequest(
+            measurements = dict(
+                fields=list(plan.fields),
+                coordinate=plan.coordinate,
+                contacts=plan.contacts.record,
+                multipliers=list(plan.multipliers),
+            )
+            if simulation_name == "widths":
+                measurements.update(
+                    states=list(plan.states),
+                    channels=list(plan.channels),
+                    totals=plan.totals,
+                )
+            request = ContactRequest(
+                experiment=simulation_name,
                 ensemble=dict(ensemble),
                 indices=indices if indices is not None else range(1, realizs + 1),
                 realizs=realizs,
                 plan_id=plan.id,
                 prefix=prefix,
-                measurements=dict(
-                    fields=list(plan.fields),
-                    coordinate=plan.coordinate,
-                    contacts=plan.contacts.record,
-                    states=list(plan.states),
-                    channels=list(plan.channels),
-                    multipliers=list(plan.multipliers),
-                    totals=plan.totals,
-                ),
+                measurements=measurements,
             )
             return cls(
                 manifest=request,
                 tasks=tasks,
                 directory=str(directory),
                 plot=plot,
-                plot_arguments=histogram,
+                plot_arguments=plot_arguments,
             )
         if simulation_name == "states":
             if compound is not None:
@@ -796,7 +799,7 @@ class ScientificSpec:
             raise ValueError("The scientific specification is missing fields.")
         arguments = dict(value)
         manifest = validate_mapping(arguments["manifest"], label="Simulation manifest")
-        for request in (SpectralRequest, StateRequest, WidthRequest):
+        for request in (SpectralRequest, StateRequest, ContactRequest):
             if set(manifest) == set(attrs.fields_dict(request)):
                 arguments["manifest"] = request(**manifest)
                 return cls(**arguments)

@@ -4,7 +4,7 @@ import unittest
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Literal, TypedDict, Unpack, cast
+from typing import Literal, cast
 from unittest.mock import patch
 
 import attrs
@@ -18,7 +18,6 @@ from rmtpy.compounds import CompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE, SYK, ManyBodyEnsemble
 from rmtpy.simulations import (
-    ResonanceStatisticsSimulation,
     ScatteringCorrelationsSimulation,
     TimeDelayStatisticsSimulation,
     TransmissionCoefficientsSimulation,
@@ -40,27 +39,17 @@ type NumericArray = np.ndarray[
 
 
 type StatisticsSimulation = (
-    ResonanceStatisticsSimulation
-    | TimeDelayStatisticsSimulation
+    TimeDelayStatisticsSimulation
     | TransmissionCoefficientsSimulation
     | ScatteringCorrelationsSimulation
 )
-type SimulationFamily = Literal["resonance", "delays", "transmission", "correlations"]
+type SimulationFamily = Literal["delays", "transmission", "correlations"]
 
 FAMILIES: tuple[SimulationFamily, ...] = (
-    "resonance",
     "delays",
     "transmission",
     "correlations",
 )
-
-
-class ResonanceSettings(TypedDict, total=False):
-    compute_theory: bool
-    center_energy: float | None
-    epsilon_over_d: FloatVector
-    theory_epsilon_over_d: FloatVector | None
-    theory_inner_order: int
 
 
 def assert_errorbar(value: object) -> ErrorbarContainer:
@@ -88,23 +77,6 @@ def build_compound(*, max_degree: int = 0, seed: int = 123) -> CompoundEnsemble:
         num_free_complex_fermions=1,
         ensemble=build_ensemble(max_degree=max_degree, seed=seed),
         couplings=np.array([0.75, 1.25]),
-    )
-
-
-def build_resonance_simulation(
-    *, compound: CompoundEnsemble, realizs: int, **options: Unpack[ResonanceSettings]
-) -> ResonanceStatisticsSimulation:
-    settings: ResonanceSettings = {
-        "compute_theory": False,
-        "epsilon_over_d": np.array([-0.4, 0.0, 0.4]),
-        "theory_epsilon_over_d": np.array([-0.4, 0.0, 0.4]),
-        "theory_inner_order": 16,
-    }
-    settings.update(options)
-    return ResonanceStatisticsSimulation(
-        compound=compound,
-        realizs=realizs,
-        **settings,
     )
 
 
@@ -145,10 +117,6 @@ def build_simulation(
         if isinstance(ensemble, SYK)
         else CompoundEnsemble(num_free_complex_fermions=1, ensemble=ensemble)
     )
-    if family == "resonance":
-        simulation = build_resonance_simulation(compound=compound, realizs=realizs)
-        simulation.use_weisskopf_reference(resonance_reference_for(compound))
-        return simulation
     if family == "delays":
         return TimeDelayStatisticsSimulation(
             coupling_multipliers=coupling_multipliers,
@@ -393,34 +361,3 @@ def assert_coefficient_histograms(test, histograms, coefficients) -> None:
             np.sum(histogram.histogram * np.diff(histogram.bins)),
             float(bool(histogram.counts.sum())),
         )
-
-
-def resonance_reference_for(compound):
-    """Cheap deterministic prerequisite for tests of sampling and persistence.
-
-    Dedicated Weisskopf tests exercise the real solver and adaptive refinement.
-    """
-    from rmtpy.simulations.raw_transmission_theory import RawTransmissionTheory
-    from rmtpy.simulations.resonance_statistics.weisskopf_reference import (
-        WeisskopfReference,
-    )
-    from rmtpy.simulations.transmission_coefficients.self_consistent_transmission import (
-        DIAGNOSTIC_COLUMNS,
-        TransmissionPrediction,
-    )
-
-    def predict(*, compound, energies):
-        channels, points = compound.num_open_channels, len(energies)
-        values = np.full((channels, points), 0.6)
-        return TransmissionPrediction(
-            transmission_coefficients=values,
-            mean_scattering_amplitudes=np.sqrt(1 - values).astype(complex),
-            diagnostics=np.zeros((points, len(DIAGNOSTIC_COLUMNS))),
-            backend="test-fixture",
-        )
-
-    return WeisskopfReference.compute(
-        compound,
-        initial_energies=RawTransmissionTheory.create(compound).theory_energies,
-        solver=predict,
-    )

@@ -3,12 +3,12 @@ import unittest
 import numpy as np
 from scipy.integrate import cumulative_trapezoid
 
+from rmtpy.coordinates import distinct_gaps
 from rmtpy.density import (
     build_cdf_interpolator_from_pdf,
 )
 from rmtpy.ensembles import GOE, PoissonEnsemble
 from rmtpy.grids import scale_support
-from rmtpy.simulations.statistics import nearest_neighbor_spacings
 from rmtpy.simulations.unfolding import (
     TruncatedPolynomialCDFFactory,
     truncated_polynomial_degree_range,
@@ -58,12 +58,12 @@ class UnfoldingBoundaryTests(unittest.TestCase):
     def test_spacings_supports_and_polynomial_degree_ranges(self) -> None:
         levels = np.array([3.0, 0.0, 1.0])
         np.testing.assert_array_equal(
-            nearest_neighbor_spacings(levels), np.array([1.0, 2.0])
+            distinct_gaps(np.sort(levels), multiplicity=1), np.array([1.0, 2.0])
         )
         degenerate_levels = np.array([0.0, 0.0, 1.0, 1.0, 3.0, 3.0])
         np.testing.assert_array_equal(
-            nearest_neighbor_spacings(degenerate_levels, degeneracy=2),
-            np.array([0.5, 0.5, 1.0, 1.0]),
+            distinct_gaps(degenerate_levels, multiplicity=2),
+            np.array([1.0, 2.0]),
         )
         self.assertEqual(scale_support((-2.0, 3.0), scale=0.5), (-1.0, 1.5))
         self.assertEqual(tuple(truncated_polynomial_degree_range(max_degree=0)), ())

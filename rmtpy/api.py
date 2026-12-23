@@ -17,6 +17,8 @@ __all__ = [
     "save",
     "load",
     "pool",
+    "transmission_id",
+    "compare_transmission",
     "estimate",
     "predict",
     "attach",
@@ -34,6 +36,25 @@ def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSamp
 
 def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
     _verify_run(run)
+    if run.plan.experiment == "resonances":
+        from .families import open_powers, pole_statistics
+
+        if uncertainty != "delete_draw":
+            raise ValueError("Require whole-draw deletion")
+        options = dict(statistic)
+        kind = options.pop("kind", None)
+        if kind == "open_powers":
+            return open_powers.estimate(run, statistic=statistic, uncertainty=uncertainty)
+        if kind == "resonance_histogram":
+            return pole_statistics.histogram(run, **options)
+        if kind == "complex_histogram":
+            return pole_statistics.complex_histogram(run, **options)
+        if (
+            kind in ("visible_delay", "delay_correlation")
+            and ("energies" if kind == "visible_delay" else "separations") in options
+        ):
+            return pole_statistics.delays(run, **options)
+        raise ValueError("Specify an open-system observable and its grid")
     if statistic.get("kind") == "widths":
         from .families import width_statistics
 
@@ -53,6 +74,18 @@ def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
 
 def predict(run: Run, *, model, reference: Run | None) -> Result:
     _verify_run(run)
+    if run.plan.experiment == "resonances":
+        from .theory import resonances
+
+        if reference is not None or model.get("law") not in (
+            "weisskopf",
+            "delay_references",
+            "pole_width_benchmarks",
+        ):
+            raise ValueError(
+                "Specify a resonance prediction from the saved physical preparation"
+            )
+        return resonances.predict(run, **model)
     if model.get("law") in ("finite_frame", "porter_thomas"):
         from .families import width_statistics
 
@@ -78,9 +111,37 @@ def predict(run: Run, *, model, reference: Run | None) -> Result:
 
 def histogram(run: Run, **settings):
     _verify_run(run)
+    if run.plan.experiment == "resonances":
+        from .families.pole_statistics import histogram
+
+        return histogram(run, **settings)
     return spectra.histogram(run, **settings)
 
 
 def coefficient_statistics(run: Run, **settings):
     _verify_run(run)
+    if run.plan.experiment == "resonances":
+        from .families.pole_statistics import histogram
+
+        return histogram(run, observable="coefficient", **settings)
     return spectra.coefficient_statistics(run, **settings)
+
+
+def transmission_id(directory):
+    from .theory.resonances import transmission_id
+
+    return transmission_id(directory)
+
+
+def compare_transmission(
+    *, store, resonance_id, opening, transmission_directory, source_id
+):
+    from .theory.resonances import compare_transmission
+
+    return compare_transmission(
+        store=store,
+        resonance_id=resonance_id,
+        opening=opening,
+        transmission_directory=transmission_directory,
+        source_id=source_id,
+    )

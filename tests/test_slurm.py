@@ -13,6 +13,7 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
+from rmtpy import api
 from rmtpy.conversion import AttrsFields
 from rmtpy.simulations import (
     Simulation,
@@ -49,12 +50,12 @@ from tests.support import json_mapping, manifest_section, no_sampling
 from tests.test_indexed_scheduler import generated_job
 
 SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
-    "resonance-statistics": {
-        "gaussian_window_width_fraction": 0.15,
-        "epsilon_over_d": [-0.4, 0.0, 0.4],
-        "theory_epsilon_over_d": [-0.4, 0.0, 0.4],
-        "theory_inner_order": 16,
-    },
+    "resonances": dict(
+        fields=["poles"],
+        coordinate="raw",
+        contacts=np.eye(8, 2).tolist(),
+        multipliers=[1.0],
+    ),
     "time-delay-statistics": {"energies": [-0.25, 0.0, 0.25]},
     "transmission-coefficients": {
         "channel_indices": [1, 0],
@@ -83,7 +84,9 @@ def create_spec(
     return ScientificSpec.create(
         simulation=family,
         ensemble=source,
-        compound={
+        compound=None
+        if family == "resonances"
+        else {
             "Nf": 1 if family == "transmission-coefficients" and ensemble == "SYK" else 2,
             "v": 0.5,
         },
@@ -252,20 +255,22 @@ class ScientificSpecificationTests(unittest.TestCase):
                 }
                 if name == "SYK":
                     ensemble.update(q=4, parity=True)
-                for family in ("spectra", "resonance-statistics"):
+                for family in ("spectra", "resonances", "time-delay-statistics"):
                     spec = ScientificSpec.create(
                         simulation=family,
                         ensemble=ensemble,
-                        compound=None if family == "spectra" else {"Nf": 2},
+                        compound=None
+                        if family in ("spectra", "resonances")
+                        else {"Nf": 2},
                         simulation_arguments={}
                         if family == "spectra"
-                        else SIMULATION_ARGUMENTS["resonance-statistics"],
+                        else SIMULATION_ARGUMENTS[family],
                         realizs=4,
                         tasks=2,
                         plot=False,
                     )
                     restored = ScientificSpec.from_json(spec.to_json())
-                    if family == "spectra":
+                    if family in ("spectra", "resonances"):
                         self.assertEqual(restored.manifest.plan(), spec.manifest.plan())
                         self.assertEqual(
                             restored.manifest.plan().generation.precision, "float32"
@@ -319,6 +324,22 @@ class ScientificSpecificationTests(unittest.TestCase):
                 restored = ScientificSpec.from_json(spec.to_json())
                 self.assertEqual(restored, spec)
                 self.assertEqual(restored.total_realizs, 4)
+                if family == "resonances":
+                    plan = restored.manifest.plan()
+                    self.assertEqual(plan.generation.precision, "float64")
+                    self.assertEqual(plan.generation.law, "SYK")
+                    self.assertEqual(plan.sequence, spec.manifest.plan().sequence)
+                    for rank in (0, 1):
+                        self.assertEqual(
+                            restored.assigned_indices(rank), (1 + 2 * rank, 2 + 2 * rank)
+                        )
+                    for rank in (-1, 2, True):
+                        with (
+                            self.subTest(rank=rank),
+                            self.assertRaises((TypeError, ValueError)),
+                        ):
+                            spec.assigned_indices(rank)
+                    continue
                 self.assertEqual(
                     restored.manifest.dtype, {"real": "float64", "complex": "complex128"}
                 )
@@ -382,6 +403,13 @@ class ScientificSpecificationTests(unittest.TestCase):
                 ),
                 ("transmission-coefficients", {"Nf": 2}, {"channel_indices": [0, 0]}),
                 ("resonance-statistics", {"Nf": 1}, {}),
+                ("resonances", None, {}),
+                (
+                    "resonances",
+                    None,
+                    SIMULATION_ARGUMENTS["resonances"]
+                    | {"power": {"times": [0.0, -1.0]}},
+                ),
             )
             for family, compound, arguments in cases:
                 with (
@@ -589,6 +617,33 @@ class DistributedRuntimeTests(unittest.TestCase):
                 workspace = prepare_workspace(directory / "workspace", spec)
                 self.assertEqual(load_spec(workspace), spec)
                 _ = run_ranks(workspace)
+                if family == "resonances":
+                    from tests.test_state_workers import compare_rows
+
+                    serial = api.sample(
+                        spec.manifest.plan(), indices=spec.indices, workers=1
+                    )
+                    with (
+                        no_sampling(),
+                        patch("rmtpy.sampling.draw", side_effect=AssertionError),
+                        patch(
+                            "rmtpy.families.resonances.solve", side_effect=AssertionError
+                        ),
+                    ):
+                        destination = merge_production(workspace)
+                        saved = api.load(destination.name, store=spec.directory)
+                    self.assertFalse(workspace.exists())
+                    self.assertEqual(saved.plan, spec.manifest.plan())
+                    self.assertEqual(
+                        saved.membership, tuple((123, 456, i) for i in range(1, 5))
+                    )
+                    self.assertTrue(saved.valid.all())
+                    for receipt in saved.receipts:
+                        self.assertEqual(
+                            json.loads(receipt.attempt)["job_id"], "offline-test"
+                        )
+                    compare_rows(saved, serial)
+                    continue
                 policy = cast(
                     dict[str, object], spec.manifest.configuration["parameters"]
                 ).get("compute_theory")

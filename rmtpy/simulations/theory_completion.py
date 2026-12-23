@@ -59,9 +59,6 @@ def compute_simulation_theory(
             if force or not theory_is_complete(simulation):
                 compute_theory_now(simulation, force=force)
                 _persist_theory(simulation, directory)
-            simulation._after_persist(
-                directory, replot=replot, show_uncertainty=show_uncertainty
-            )
             if replot:
                 try:
                     plot = cast(Callable[..., None], simulation.plot)

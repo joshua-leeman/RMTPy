@@ -52,6 +52,7 @@ def observe_process():
     rank = os.environ.get("SLURM_PROCID", "")
     events = []
     from rmtpy import solves
+    from rmtpy.families import resonances
 
     draw, solve = sampling.draw, states.eigensystem
 
@@ -63,6 +64,13 @@ def observe_process():
         events.append(["solve", kwargs["vectors"]])
         return solve(*args, **kwargs)
 
+    pole_solve = resonances.solve
+
+    def observe_poles(*args, **kwargs):
+        events.append(["opening", kwargs["multiplier"]])
+        return pole_solve(*args, **kwargs)
+
+    resonances.solve = observe_poles
     sampling.draw = observe_draw
     states.eigensystem = solves.eigensystem = observe_solve
     if os.environ["SLURM_JOB_ID"] == "generated39":
@@ -155,6 +163,10 @@ def generated(root, label, spec):
     environment = local_launcher(folder, workspace, spec.tasks)
     manifest = spec.manifest
     script = folder / "job.slurm"
+    measurements = dict(manifest.measurements)
+    if spec.plot_arguments:
+        key = "power" if manifest.plan().experiment == "resonances" else "histogram"
+        measurements[key] = spec.plot_arguments
     command = [
         sys.executable,
         "-B",
@@ -165,10 +177,10 @@ def generated(root, label, spec):
         "--ensemble",
         json.dumps(manifest.ensemble),
         "--simulation-args",
-        json.dumps(manifest.measurements),
+        json.dumps(measurements),
         "--directory",
         str(store),
-        "--no-plot",
+        *([] if spec.plot else ["--no-plot"]),
         "--output",
         str(script),
         "--tasks-per-node",
@@ -235,7 +247,13 @@ def generated(root, label, spec):
             assert json.loads(receipt.attempt)["job_id"] == label
             assert json.loads(receipt.attempt).get("prefix") == manifest.prefix
             for index in receipt.indices:
-                expected.extend([["draw", index], ["solve", True]])
+                expected.append(["draw", index])
+                if run.plan.experiment == "resonances":
+                    if run.plan.generation.law == "Poisson":
+                        expected.append(["solve", True])
+                    expected.extend(["opening", m] for m in run.plan.multipliers)
+                else:
+                    expected.append(["solve", True])
                 if label == "generated39":
                     expected.extend([["tile", 6, 7], ["tile", 3, 6], ["tile", 0, 3]])
         assert record["events"] == expected

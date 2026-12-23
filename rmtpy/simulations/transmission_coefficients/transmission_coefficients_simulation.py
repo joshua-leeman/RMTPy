@@ -1,5 +1,4 @@
 from collections.abc import Callable, Iterable, Iterator
-from copy import deepcopy
 from dataclasses import replace
 from numbers import Integral
 from pathlib import Path
@@ -15,7 +14,7 @@ from ...scattering import ChannelIndices
 from ...validators import is_finite_number
 from ..base_data import Data
 from ..base_plot import Plot
-from ..base_simulation import DEFAULT_OUTPUT_ROOT, Simulation
+from ..base_simulation import DEFAULT_OUTPUT_ROOT
 from ..correlation_statistics import to_correlation_indices, validate_correlation_compound
 from ..coupling_sweep import (
     DEFAULT_COUPLING_MULTIPLIERS,
@@ -29,8 +28,7 @@ from ..scattering_diagnostics import (
     copy_accuracy,
     validate_accuracy_options,
 )
-from ..theory_lifecycle import finalize_theory, reuse_theory_allowed
-from .resonance_reference import ResonanceReference, TransmissionReferenceRun
+from ..theory_lifecycle import finalize_theory
 from .transmission_coefficients import (
     TransmissionCoefficientsData,
     TransmissionCoefficientsPlot,
@@ -80,14 +78,12 @@ def run_transmission_coefficients_simulation(
     theory_on_nonconvergence: str = "warn",
     theory_atol: float = 1e-7,
     theory_rtol: float = 1e-6,
-    resonance_statistics_manifest: str | Path | None = None,
     directory: str | Path = DEFAULT_OUTPUT_ROOT,
     plot: bool = False,
     show_uncertainty: bool = True,
 ) -> TransmissionCoefficientsSimulation:
     simulation = TransmissionCoefficientsSimulation(
         compute_theory=compute_theory,
-        resonance_statistics_manifest=resonance_statistics_manifest,
         compound=compound,
         channel_indices=channel_indices,
         correlation_indices=correlation_indices,
@@ -105,9 +101,6 @@ def run_transmission_coefficients_simulation(
     destination_directory = simulation.save(directory)
     if plot:
         simulation.plot(destination_directory, show_uncertainty=show_uncertainty)
-        simulation._after_persist(
-            destination_directory, replot=True, show_uncertainty=show_uncertainty
-        )
 
     return simulation
 
@@ -185,15 +178,6 @@ class TransmissionCoefficientsSimulation(
     compute_theory: bool = attrs.field(
         default=True,
         validator=attrs.validators.instance_of(bool),
-    )
-    resonance_statistics_manifest: Path | None = attrs.field(
-        default=None,
-        converter=lambda value: None if value is None else Path(value).absolute(),
-    )
-    resonance_reference: ResonanceReference | None = attrs.field(
-        default=None,
-        init=False,
-        repr=False,
     )
     channel_indices: tuple[int, ...] = attrs.field(
         converter=to_channel_selection,
@@ -286,10 +270,6 @@ class TransmissionCoefficientsSimulation(
         object.__setattr__(self, "_results", tuple(results))
         super().__attrs_post_init__()
 
-    @property
-    def _reference_run(self) -> TransmissionReferenceRun:
-        return cast(TransmissionReferenceRun, cast(object, self))
-
     @override
     def __iter__(self) -> Iterator[Data]:
         for result in self._results:
@@ -347,68 +327,8 @@ class TransmissionCoefficientsSimulation(
             )
             plot.plot(directory / data.to_path.parent)
 
-        if self.resonance_reference is not None:
-            from .resonance_weisskopf_plot import ResonanceWeisskopfPlot
-
-            reference = self.resonance_reference
-            ResonanceWeisskopfPlot(
-                data=reference.histogram,
-                context=reference.manifest,
-                raw_theory=reference.theory,
-                weisskopf_data=self.results[reference.coupling_multiplier].weisskopf_data,
-                show_uncertainty=show_uncertainty,
-                overwrite=overwrite,
-            ).plot(directory / reference.directory(self._reference_run))
-
-    @override
-    def _save_auxiliary(self, directory: Path) -> tuple[Path, ...]:
-        reference = self.resonance_reference
-        if self.resonance_statistics_manifest is not None and reference is None:
-            raise ValueError("Transmission result is missing its resonance reference.")
-        return () if reference is None else reference.save(directory, self._reference_run)
-
-    @override
-    def _load_auxiliary(self, directory: Path) -> None:
-        if self.resonance_statistics_manifest is not None:
-            object.__setattr__(
-                self,
-                "resonance_reference",
-                ResonanceReference.load(directory, self._reference_run),
-            )
-
-    @override
-    def _merge_auxiliary(self, source: Simulation) -> None:
-        source = cast(TransmissionCoefficientsSimulation, source)
-        reference = source.resonance_reference
-        if reference is not None:
-            if self.resonance_reference is None:
-                object.__setattr__(self, "resonance_reference", deepcopy(reference))
-            else:
-                self.resonance_reference.merge(reference)
-
-    @override
-    def _after_persist(
-        self,
-        directory: Path,
-        *,
-        replot: bool = False,
-        show_uncertainty: bool = True,
-    ) -> None:
-        if self.resonance_reference is not None:
-            self.resonance_reference.backfill(
-                directory, replot=replot, show_uncertainty=show_uncertainty
-            )
-
     @override
     def _execute(self) -> None:
-        if self.resonance_statistics_manifest is not None:
-            object.__setattr__(
-                self,
-                "resonance_reference",
-                ResonanceReference.from_manifest(
-                    self.resonance_statistics_manifest, self._reference_run
-                ),
-            )
         start = perf_counter()
         workspace = self.compound.channel_workspace(self.energies)
         accumulation_seconds = 0.0
@@ -458,37 +378,13 @@ class TransmissionCoefficientsSimulation(
         return tuple(self)
 
     def _compute_transmission_theory(self) -> None:
-        reuse_reference = reuse_theory_allowed()
         timings = {}
-        reference = self.resonance_reference
-        if reference is not None and reuse_reference:
-            reference.refresh_theory(self._reference_run)
         for result in self._results:
             start = perf_counter()
-            matched = (
-                reference is not None
-                and result.coupling_multiplier == reference.coupling_multiplier
+            theory = predict_transmission(
+                energies=result.weisskopf_data.theory_energies,
+                compound=self.effective_compound(result.coupling_multiplier),
             )
-            if (
-                matched
-                and reference is not None
-                and reuse_reference
-                and reference.theory.theory_computed
-                and np.all(
-                    np.isin(
-                        result.weisskopf_data.theory_energies,
-                        reference.theory.theory_energies,
-                    )
-                )
-            ):
-                theory = reference.theory.prediction(
-                    energies=result.weisskopf_data.theory_energies
-                )
-            else:
-                theory = predict_transmission(
-                    energies=result.weisskopf_data.theory_energies,
-                    compound=self.effective_compound(result.coupling_multiplier),
-                )
 
             for data in result.transmission_data:
                 data.theory_transmission_coefficients[:] = (

@@ -10,12 +10,14 @@ from matplotlib.patches import Rectangle
 from scipy.integrate import quad
 from scipy.special import shichi
 
-from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble
+from rmtpy import api
+from rmtpy.compounds import PoissonCompoundEnsemble
 from rmtpy.ensembles import Poisson
-from rmtpy.simulations import ResonanceStatisticsSimulation
+from rmtpy.families.pole_statistics import local_widths
 from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
+    ResonanceHistogram,
     ResonanceHistogramPlot,
     UnfoldedResonanceHistogramPlot,
 )
@@ -33,12 +35,11 @@ from rmtpy.simulations.transmission_coefficients.self_consistent_transmission im
     DIAGNOSTIC_COLUMNS,
     TransmissionPrediction,
 )
+from tests.resonance_support import plot_data, saved, scale
 from tests.support import (
     PlotTestCase,
     assert_data_equal,
     build_compound,
-    build_resonance_simulation,
-    resonance_reference_for,
 )
 
 
@@ -106,7 +107,7 @@ class WeisskopfInterpolationTests(unittest.TestCase):
         self.assertEqual(len(calls), 9)
 
     def test_raw_widths_use_local_scale_and_track_undefined_poles(self):
-        simulation = build_resonance_simulation(compound=build_compound(), realizs=1)
+        simulation = plot_data(compound=build_compound(), realizs=1)
         ensemble = simulation.compound.ensemble
         centers = np.array(
             [0.0, ensemble.spectral_radius * 0.3, ensemble.spectral_radius * 1.1]
@@ -116,10 +117,9 @@ class WeisskopfInterpolationTests(unittest.TestCase):
         def scale(e):
             return 0.2 + 0.01 * e
 
-        simulation.raw_buffers.accumulate_raw_resonances(
-            centers, widths, ensemble=ensemble, weisskopf=scale
-        )
-        data = simulation.raw_buffers.resonance_widths
+        y, valid = local_widths(ensemble, centers, widths, scale=scale)
+        data = simulation.widths
+        data.add_histogram_contribution(y, excluded_count=int((~valid).sum()))
         expected = (
             widths[:2]
             * ensemble.dimension
@@ -133,39 +133,48 @@ class WeisskopfInterpolationTests(unittest.TestCase):
         self.assertEqual((data.eligible_count, data.excluded_count), (2, 1))
 
     def test_required_reference_precedes_sampling_and_cannot_be_replaced(self):
-        simulation = build_resonance_simulation(compound=build_compound(), realizs=1)
-        reference = resonance_reference_for(simulation.compound)
-        self.assertFalse(simulation.compute_theory)
-
-        source = simulation.compound.resonances_stream
-
-        def poles(*, indices, observe):
-            self.assertTrue(simulation.raw_transmission_theory.theory_computed)
-            for _ in source(indices, observe=observe):
-                yield np.array([-0.1 - 0.05j, 0.2 - 0.1j])
-
-        with (
-            patch.object(
-                WeisskopfReference, "compute", return_value=reference
-            ) as compute,
-            patch.object(CompoundEnsemble, "resonances_stream", side_effect=poles),
-        ):
-            simulation.execute()
-        self.assertEqual(compute.call_count, 1)
-        with self.assertRaisesRegex(ValueError, "after sampling"):
-            simulation.use_weisskopf_reference(reference)
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(
+                WeisskopfReference,
+                "compute",
+                side_effect=AssertionError("early normalization"),
+            ):
+                run = saved(root)
+            before = run.id
+            with patch.object(
+                WeisskopfReference, "compute", wraps=WeisskopfReference.compute
+            ) as compute:
+                key = api.attach(run, scale(run))
+            self.assertEqual(compute.call_count, 1)
+            self.assertNotEqual(before, key)
+            self.assertEqual(api.load(before, store=root).id, before)
+            self.assertEqual(api.load(key, store=root).parent_id, before)
 
     def test_saved_histogram_rejects_replaced_normalization(self):
-        simulation = build_resonance_simulation(compound=build_compound(), realizs=2)
-        simulation.use_weisskopf_reference(resonance_reference_for(simulation.compound))
-        simulation.execute()
         with tempfile.TemporaryDirectory() as root:
-            destination = simulation.save(root)
-            reference = simulation.raw_transmission_theory
-            reference.theory_weisskopf_estimate[:] *= 2
-            reference.save(directory=destination)
-            with self.assertRaisesRegex(ValueError, "normalization.*rerun"):
-                ResonanceStatisticsSimulation.load(destination)
+            run = saved(root)
+            other = saved(root, compound=build_compound(seed=100))
+            wrong = api.attach(other, scale(other))
+            with self.assertRaisesRegex(ValueError, "Wrong saved"):
+                api.histogram(
+                    run, observable="widths", edges=[0, 1], opening=0, normalization=wrong
+                )
+            key = api.attach(run, scale(run))
+            hist = api.histogram(
+                run, observable="widths", edges=[0, 1], opening=0, normalization=key
+            )
+            child = api.attach(run, hist)
+            self.assertEqual(api.load(child, store=root).details["reference_id"], key)
+            payload = Path(root) / "objects" / key / "weisskopf.npy"
+            self.assertTrue(payload.exists())
+            payload.write_bytes(payload.read_bytes()[:-1])
+            with self.assertRaises(ValueError):
+                api.load(child, store=root)
+            self.assertEqual(api.load(run.id, store=root).id, run.id)
+            with self.assertRaises(ValueError):
+                api.histogram(
+                    run, observable="widths", edges=[0, 1], opening=0, normalization=key
+                )
 
 
 class WidthPDFStatisticsTests(unittest.TestCase):
@@ -312,8 +321,8 @@ class WidthReferenceTests(unittest.TestCase):
 
 class ResonancePDFPlotTests(PlotTestCase):
     def test_width_display_limits_decimal_labels_and_origin_leave_data_intact(self):
-        simulation = build_resonance_simulation(compound=build_compound(), realizs=1)
-        data = simulation.raw_buffers.resonance_widths
+        simulation = plot_data(compound=build_compound(), realizs=1)
+        data = simulation.widths
         data.add_histogram_contribution(np.array([0.2, 1.0, 6.0, 12.0]))
         data.compute_statistics()
         histogram, bins = data.histogram.copy(), data.bins.copy()
@@ -345,8 +354,8 @@ class ResonancePDFPlotTests(PlotTestCase):
             np.testing.assert_array_equal(data.bins, bins)
 
     def test_width_vertical_limits_ignore_peaks_outside_the_display(self):
-        simulation = build_resonance_simulation(compound=build_compound(), realizs=2)
-        data = simulation.raw_buffers.resonance_widths
+        simulation = plot_data(compound=build_compound(), realizs=2)
+        data = simulation.widths
         for _ in range(2):
             data.add_histogram_contribution(
                 np.concatenate((np.array([1.0]), np.full(100, 8.0)))
@@ -364,8 +373,8 @@ class ResonancePDFPlotTests(PlotTestCase):
             couplings=0.5,
             symmetry_preserving_contacts=False,
         )
-        simulation = build_resonance_simulation(compound=compound, realizs=1)
-        data = simulation.raw_buffers.resonance_widths
+        simulation = plot_data(compound=compound, realizs=1)
+        data = simulation.widths
         data.add_histogram_contribution(np.array([0.2, 1.0]))
         data.compute_statistics()
         plot = WidthHistogramPlot(data=data, context=simulation.manifest)
@@ -375,14 +384,12 @@ class ResonancePDFPlotTests(PlotTestCase):
         self.assertTrue(any("unavailable" in text.get_text() for text in plot.ax.texts))
 
     def test_linear_width_pdf_and_center_only_histograms(self):
-        simulation = build_resonance_simulation(
-            compound=build_compound(max_degree=1), realizs=3
-        )
-        simulation.use_weisskopf_reference(resonance_reference_for(simulation.compound))
-        simulation.execute()
+        simulation = plot_data(compound=build_compound(max_degree=1), realizs=3)
+        simulation.widths.add_histogram_contribution(np.array([0.2, 0.9, 2.0]))
+        simulation.widths.compute_statistics()
         for show in (True, False):
             plot = WidthHistogramPlot(
-                data=simulation.raw_buffers.resonance_widths,
+                data=simulation.widths,
                 context=simulation.manifest,
                 show_uncertainty=show,
             )
@@ -396,13 +403,26 @@ class ResonancePDFPlotTests(PlotTestCase):
                 assert isinstance(bar, Rectangle)
                 heights.append(bar.get_height())
             np.testing.assert_allclose(heights, plot.data.histogram)
-            for buffers, cls in (
-                (simulation.raw_buffers, ResonanceHistogramPlot),
-                (simulation.wgt_unfolded_buffers, UnfoldedResonanceHistogramPlot),
-                (simulation.var_unfolded_buffers[0], UnfoldedResonanceHistogramPlot),
-            ):
+            for unfolding in ("raw", "weight", "variate"):
+                cls = (
+                    ResonanceHistogramPlot
+                    if unfolding == "raw"
+                    else UnfoldedResonanceHistogramPlot
+                )
+                data = (
+                    simulation.centers
+                    if unfolding == "raw"
+                    else ResonanceHistogram.create_unfolded(
+                        file_name="centers",
+                        dimension=2,
+                        unfolding=unfolding,
+                        polynomial_degree=1 if unfolding == "variate" else None,
+                    )
+                )
+                data.add_histogram_contribution(np.array([-0.2, 0.4]))
+                data.compute_statistics()
                 plot = cls(
-                    data=buffers.resonance_centers,
+                    data=data,
                     context=simulation.manifest,
                     show_uncertainty=show,
                 )

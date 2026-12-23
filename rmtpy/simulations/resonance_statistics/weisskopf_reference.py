@@ -24,6 +24,7 @@ from ..transmission_coefficients.transmission_prediction import (
 WEISSKOPF_RTOL: float = 1e-3
 WEISSKOPF_FLOOR: float = 1e-12
 WEISSKOPF_MAX_POINTS: int = 12801
+_REFINEMENT_MARGIN = 0.25
 
 
 def reference_signature(
@@ -149,38 +150,33 @@ class WeisskopfReference(RawTransmissionTheory):
                 raise RuntimeError(
                     "Weisskopf refinement reached floating-point energy resolution."
                 )
-            interpolated = interpolator(midpoints)
             solve(midpoints)
-            direct = np.asarray(
-                [cache[float(x)][0].sum() / (2 * np.pi) for x in midpoints]
+            refined = np.asarray(sorted(cache))
+            updated = np.asarray(
+                [cache[float(x)][0].sum() / (2 * np.pi) for x in refined]
             )
-            floor = WEISSKOPF_FLOOR * max(
-                float(values.max(initial=0)), float(direct.max(initial=0))
+            candidate = PchipInterpolator(refined, updated, extrapolate=False)
+            probes = nodes[:-1, None] + np.diff(nodes)[:, None] * np.array(
+                [0.25, 0.5, 0.75]
             )
-            tolerance = rtol * np.abs(direct) + floor
-            difference = np.abs(interpolated - direct)
-            failed = difference > tolerance
+            probes[np.searchsorted(nodes, intervals[:, 0]), 1] = midpoints
+            estimate = candidate(probes)
+            tolerance = rtol * np.abs(estimate) + WEISSKOPF_FLOOR * updated.max(initial=0)
+            difference = np.abs(estimate - interpolator(probes))
+            ratio = np.divide(
+                difference,
+                tolerance,
+                out=np.zeros_like(difference),
+                where=tolerance > 0,
+            )
+            error = float(ratio.max())
             checked += len(midpoints)
             rounds += 1
-            if not np.any(failed):
-                error = float(
-                    np.max(
-                        np.divide(
-                            difference,
-                            tolerance,
-                            out=np.zeros_like(difference),
-                            where=tolerance > 0,
-                        )
-                    )
-                )
+            if error <= _REFINEMENT_MARGIN:
                 break
-            bad, middle = intervals[failed], midpoints[failed]
-            intervals = np.concatenate(
-                (
-                    np.column_stack((bad[:, 0], middle)),
-                    np.column_stack((middle, bad[:, 1])),
-                )
-            )
+            changed = ratio.max(axis=1) > _REFINEMENT_MARGIN
+            parent = np.searchsorted(nodes, refined[:-1], side="right") - 1
+            intervals = np.column_stack((refined[:-1], refined[1:]))[changed[parent]]
         nodes = np.asarray(sorted(cache))
         result = cls(
             theory_energies=nodes,
@@ -228,7 +224,7 @@ class WeisskopfReference(RawTransmissionTheory):
             np.isfinite(self.theory_weisskopf_estimate)
         ):
             raise ValueError(
-                "A completed Weisskopf reference is required before sampling."
+                "A completed Weisskopf reference is required for width normalization."
             )
         if (
             not np.isfinite(self.theory_interpolation_error)
@@ -242,7 +238,7 @@ class WeisskopfReference(RawTransmissionTheory):
                 "Analytic Gaussian normalization requires evaluate(energies, compound=...)."
             )
         if not self.theory_computed:
-            raise ValueError("Weisskopf theory is required before sampling.")
+            raise ValueError("Weisskopf theory is required for width normalization.")
         return PchipInterpolator(
             self.theory_energies, self.theory_weisskopf_estimate, extrapolate=False
         )

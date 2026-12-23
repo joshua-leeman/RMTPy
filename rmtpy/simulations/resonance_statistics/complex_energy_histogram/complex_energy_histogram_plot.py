@@ -11,7 +11,7 @@ from matplotlib.patches import Patch
 
 from ....grids import compute_bin_centers
 from ...base_plot import ENSEMBLE_AVERAGED_CURVE_WIDTH, Plot
-from ...plot_axes import ConfigurableAxes, PlotAxes, power_of_ten_labels
+from ...plot_axes import ConfigurableAxes, PlotAxes
 from ...plot_legend import PlotLegend
 from ...raw_transmission_theory import RawTransmissionTheory
 from .complex_energy_histogram_data import ComplexEnergyHistogram
@@ -27,7 +27,9 @@ class ComplexEnergyHistogramAxes(PlotAxes):
     yticks: tuple[float, ...] = (-2.0, 0.0, 2.0, 4.0)
     yticks_minor: tuple[float, ...] = tuple()
     ylabel: str = r"$\Gamma / \overline{s}$"
-    ytick_labels: tuple[str, ...] = power_of_ten_labels(yticks)
+    ytick_labels: tuple[str, ...] = tuple(
+        rf"$10^{{{int(n):+d}}}$" if n else "$10^{0}$" for n in yticks
+    )
 
     @override
     def configure(self, axes: ConfigurableAxes) -> None:

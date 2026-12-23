@@ -151,18 +151,60 @@ class Plan:
 
 
 @dataclass(frozen=True, kw_only=True)
-class WidthPlan(Plan):
+class ContactPlan(Plan):
     contact_record: str
-    states: tuple[int, ...]
-    channels: tuple[int, ...]
     multipliers: tuple[float, ...]
-    totals: bool
 
     @cached_property
     def contacts(self):
         from .contacts import prepare
 
         return prepare(json.loads(self.contact_record), ensemble=self.generation)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ResonancePlan(ContactPlan):
+    solver = "zgeev-binary64-left-right-v1"
+
+    @property
+    def pole_shape(self):
+        return len(self.multipliers), self.dimension
+
+    @property
+    def evidence_shape(self):
+        from .families.resonances import EVIDENCE
+
+        return *self.pole_shape, len(EVIDENCE)
+
+    @property
+    def row_bytes(self):
+        return (
+            super().row_bytes
+            + 16 * math.prod(self.pole_shape)
+            + 8 * math.prod(self.evidence_shape)
+        )
+
+    @property
+    def measurement_id(self):
+        return digest(
+            dict(
+                method=self.solver,
+                generation=asdict(self.generation),
+                experiment=self.experiment,
+                coordinate=self.coordinate,
+                fields=self.fields,
+                contacts=self.contact_record,
+                multipliers=self.multipliers,
+                opening="H-i(mW)(mW)^dagger/2",
+            )
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class WidthPlan(ContactPlan):
+    states: tuple[int, ...]
+    channels: tuple[int, ...]
+    totals: bool
 
     @property
     def intensity_shape(self):
@@ -207,13 +249,23 @@ class Observation:
     norm_error: np.ndarray | None = None
     leakage: np.ndarray | None = None
     intensity: np.ndarray | None = None
+    poles: np.ndarray | None = None
+    evidence: np.ndarray | None = None
 
     @property
     def valid(self) -> bool:
         return self.reason == "ok"
 
     def __post_init__(self):
-        for name in ("energies", "populations", "norm_error", "leakage", "intensity"):
+        for name in (
+            "energies",
+            "populations",
+            "norm_error",
+            "leakage",
+            "intensity",
+            "poles",
+            "evidence",
+        ):
             values = getattr(self, name)
             if values is not None:
                 object.__setattr__(self, name, readonly(values))
@@ -277,6 +329,12 @@ class StagedSample:
         if self.plan.experiment != "states":
             raise ValueError("A spectrum does not contain a state evolution")
         return readonly(np.stack([row.populations for row in self.rows]))
+
+    @property
+    def poles(self) -> np.ndarray:
+        if self.plan.experiment != "resonances":
+            raise ValueError("No open spectrum")
+        return readonly(np.stack([row.poles for row in self.rows]))
 
     @property
     def intensity(self) -> np.ndarray:
@@ -438,7 +496,7 @@ class WidthResult(Result):
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
-class StateResult(Result):
+class SeriesResult(Result):
     kind: str
     method: str
     values: dict[str, np.ndarray]
@@ -453,6 +511,25 @@ class StateResult(Result):
     @property
     def payload(self):
         return {"times": self.times, **self.values}
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class StateResult(SeriesResult):
+    pass
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class ResonanceResult(SeriesResult):
+    def point_status(self, name):
+        if self.method == "open_powers":
+            from .families.open_powers import point_status
+
+            return point_status(self, name)
+        values = self.payload[name]
+        reason = self.details.get("reasons", {}).get(name, "unavailable")
+        return np.where(
+            np.isnan(values), reason, np.where(np.isinf(values), "divergent", "ok")
+        )
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -532,8 +609,34 @@ def _validate_state_values(name, values):
         raise ValueError(f"Negative physical value in {name}")
 
 
+def _validate_resonance(result: ResonanceResult):
+    if (
+        result.kind not in ("resonances", "resonance_prediction")
+        or not result.method
+        or not 0 <= result.retained <= result.attempted
+        or not 0 <= result.excluded <= result.attempted - result.retained
+        or not result.values
+        or "times" in result.values
+        or result.times.ndim != 1
+        or result.times.dtype != np.float64
+        or not np.isfinite(result.times).all()
+    ):
+        raise ValueError("Invalid resonance result")
+    for name, array in result.values.items():
+        if (
+            not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]*", name)
+            or array.dtype.kind not in "biufc"
+        ):
+            raise ValueError(f"Invalid resonance field {name}")
+    for name, reason in result.details.get("reasons", {}).items():
+        if name not in result.values or not isinstance(reason, str) or not reason:
+            raise ValueError(f"Invalid resonance reason for {name}")
+
+
 def validate_result(result: Result) -> None:
-    if not isinstance(result, Estimate | Prediction | StateResult | WidthResult):
+    if not isinstance(
+        result, Estimate | Prediction | StateResult | ResonanceResult | WidthResult
+    ):
         raise TypeError("Expected an estimate or prediction")
     ids = (result.parent_id, *result.reference_ids)
     if result.id is not None:
@@ -542,6 +645,8 @@ def validate_result(result: Result) -> None:
         raise ValueError("Invalid record identifier")
     if result._digest() != result.calculation_digest:
         raise ValueError("Result differs from the bound calculation")
+    if isinstance(result, ResonanceResult):
+        return _validate_resonance(result)
     if isinstance(result, WidthResult):
         from .families.width_statistics import validate
 

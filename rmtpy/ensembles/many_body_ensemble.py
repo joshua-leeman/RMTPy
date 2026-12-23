@@ -268,7 +268,3 @@ class ManyBodyEnsemble(RandomMatrixEnsemble, ABC):
         matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
         routine = "her" if np.issubdtype(matrix_dtype, np.complexfloating) else "syr"
         return scipy.linalg.get_blas_funcs(routine, dtype=matrix_dtype)
-
-    def _pick_lapack_geev(self, *, use_complex_dtype: bool = False):
-        matrix_dtype = self._pick_linalg_dtype(use_complex_dtype=use_complex_dtype)
-        return scipy.linalg.get_lapack_funcs("geev", dtype=matrix_dtype)

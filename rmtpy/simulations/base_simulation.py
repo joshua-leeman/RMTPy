@@ -472,14 +472,6 @@ class Simulation:
             if not isinstance(completion_time, str) or completion_time == "":
                 raise ValueError(f"`{record.directory}` has a malformed completion time.")
             parameters = cast(dict[str, object], manifest.configuration["parameters"])
-            if record.simulation_class.__name__ == "ResonanceStatisticsSimulation" and (
-                "epsilon_over_d" not in parameters
-                or any(name.startswith("dsff_") for name in parameters)
-            ):
-                raise ValueError(
-                    "Incompatible resonance archive layout; rerun the simulation for "
-                    "physical Wigner delay and its correlations."
-                )
             realizs = parameters.get("realizs")
             if not isinstance(realizs, int) or isinstance(realizs, bool) or realizs < 1:
                 raise ValueError(f"`{record.directory}` has invalid realization count.")
@@ -581,29 +573,11 @@ class Simulation:
             raise ValueError(f"Simulation directory `{directory}` is malformed.")
 
         manifest = SimulationManifest.create_manifest_from_path(manifest_path)
-        if manifest.simulation_class.__name__ == "ResonanceStatisticsSimulation" and (
-            "epsilon_over_d" not in manifest.configuration["parameters"]
-            or any(
-                name.startswith("dsff_") for name in manifest.configuration["parameters"]
-            )
-        ):
-            raise ValueError(
-                "Legacy resonance archives use an incompatible form-factor layout or width units; "
-                "rerun the simulation for physical Wigner delay and its correlations. "
-                "Historical standalone form-factor data remain readable."
-            )
         simulation = manifest.create_simulation()
         if cls is not Simulation and (not isinstance(simulation, cls)):
             raise TypeError(f"Saved simulation is not a {cls.__name__}.")
 
         expected_data = {data.to_path: data for data in simulation}
-        if manifest.simulation_class.__name__ == "ResonanceStatisticsSimulation":
-            for name in ("wigner_time_delay", "wigner_time_delay_correlations"):
-                if not (directory / name / f"{name}_data.npz").is_file():
-                    raise ValueError(
-                        "Saved resonance layout lacks physical Wigner delay or its correlations; "
-                        "rerun the simulation. Previous spectrum averages cannot recover delay correlations."
-                    )
         if len(expected_data) != len(tuple(simulation)):
             raise ValueError("Simulation contains duplicate data paths.")
         parameters = cast(dict[str, object], manifest.configuration["parameters"])
@@ -748,7 +722,6 @@ class Simulation:
 
     def save(self, directory: str | Path = DEFAULT_OUTPUT_ROOT, /) -> Path:
         destination = self._save(directory)
-        self._after_persist(destination)
         return destination
 
     def _save(self, directory: str | Path, /) -> Path:
@@ -824,15 +797,6 @@ class Simulation:
             item.restore(Data.load(directory / item.to_path))
 
     def _merge_auxiliary(self, source: Simulation) -> None:
-        pass
-
-    def _after_persist(
-        self,
-        directory: Path,
-        *,
-        replot: bool = False,
-        show_uncertainty: bool = True,
-    ) -> None:
         pass
 
     def _execute(self) -> None:
