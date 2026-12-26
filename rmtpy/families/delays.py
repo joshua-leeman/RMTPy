@@ -1,4 +1,3 @@
-from fractions import Fraction
 from math import isqrt
 
 import numpy as np
@@ -25,7 +24,6 @@ REASONS = (
 )
 EQUATIONS = ("left", "right", "internal", "bordered", "exact_internal")
 _SENSITIVITY = 32 * np.sqrt(np.finfo(float).eps)
-_EXACT_SIZE = 16
 ATTEMPT = ("equation", "dimension", "status", "reciprocal_condition", "residual")
 EVIDENCE = (
     "reason",
@@ -161,56 +159,12 @@ def _evidence(probe, skew, energy, coordinate_fallback):
     return record
 
 
-def _real_block(matrix):
-    rational = np.vectorize(Fraction, otypes=[object])
-    real = rational(matrix.real.astype(float, copy=False))
-    imag = rational(matrix.imag.astype(float, copy=False))
-    return np.block([[real, -imag], [imag, real]])
-
-
-def _times_i(matrix):
-    real, imag = np.split(matrix, 2)
-    return np.vstack((-imag, real))
-
-
 def _exact_open(H, W, energy, strength, probe):
-    d, c = W.shape
-    B = _real_block(W) * Fraction(strength)
-    gap = Fraction(float(energy)) * np.eye(2 * d, dtype=int) - _real_block(H)
-    L = gap + _times_i(B @ B.T) / 2
-    augmented = np.hstack((L, B))
-    bound = np.full(2 * d, Fraction(1), dtype=object)
-    probe.reason = ""
-    probe.optical_residual = None
-    for k in range(2 * d):
-        pivot = k + abs(augmented[k:, k]).argmax()
-        if not augmented[pivot, k]:
-            probe.equations.append(
-                solves.Equation("exact_internal", d, k + 1, None, None, "rational")
-            )
-            probe.reason = "Singular exact internal equation"
-            return None
-        augmented[[k, pivot]] = augmented[[pivot, k]]
-        bound[[k, pivot]] = bound[[pivot, k]]
-        bound[k] /= abs(augmented[k, k])
-        augmented[k] /= augmented[k, k]
-        factors = augmented[:, k].copy()
-        factors[k] = 0
-        augmented -= factors[:, None] * augmented[k]
-        bound += abs(factors) * bound[k]
-    X = augmented[:, 2 * d :]
-    rcond = float(1 / (abs(L).sum(axis=1).max() * bound.max()))
-    residual = float(not np.array_equal(L @ X, B))
-    probe.equations.append(
-        solves.Equation("exact_internal", d, 0, rcond, residual, "rational")
-    )
-    probe.open_residual = residual
-    identity = np.eye(2 * c, dtype=int)
-    S = identity - _times_i(B.T @ X)
-    probe.optical_residual = float(not np.array_equal(S.T @ S, identity))
-    if residual or probe.optical_residual:
-        probe.reason = "Failed exact open residual"
+    result = solves.exact_response(H, W, energy, strength, probe)
+    if result is None:
         return None
+    _, X = result
+    c = W.shape[1]
     gram = X.T @ X[:, :c]
     try:
         return gram[:c].astype(float) + 1j * gram[c:].astype(float)
@@ -239,7 +193,7 @@ def _direct(H, W, energy, strength, *, sensitive):
             and first.reciprocal_condition <= _SENSITIVITY
         ):
             return None, probe
-    if max(len(H), W.channels) > _EXACT_SIZE:
+    if max(len(H), W.channels) > solves.EXACT_SIZE:
         probe.reason = probe.reason or "Unresolved internal conditioning"
         return None, probe
     return _exact_open(H, W.matrix, energy, strength, probe), probe
@@ -437,7 +391,7 @@ def _validate_exact(point, attempts, plan, coordinate_fallback):
     if (
         route != 3
         or name != 2
-        or max(d, plan.contacts.channels) > _EXACT_SIZE
+        or max(d, plan.contacts.channels) > solves.EXACT_SIZE
         or plan.generation.law == "Poisson"
         or (
             plan.route == "auto"

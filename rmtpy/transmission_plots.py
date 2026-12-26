@@ -54,6 +54,8 @@ def plot(
     ylim=None,
     scale=1.0,
 ):
+    from .families.transmission import probe_note
+
     validate_result(estimate)
     quantity = quantity or "T"
     if (
@@ -179,9 +181,10 @@ def plot(
         ax.set_ylabel(f"{title} [{unit}]")
         ax.legend(handles=artists[first:])
     panels[-1].set_xlabel(f"Energy [{estimate.generation.energy_unit}]")
-    panels[0].set_title(
+    title = (
         f"Transmission · m = {estimate.details['multipliers'][opening]:g}"
         if not quantity.startswith("delta_")
         else "Transmission contrast"
     )
+    panels[0].set_title(title + probe_note(estimate.details))
     return tuple(artists)

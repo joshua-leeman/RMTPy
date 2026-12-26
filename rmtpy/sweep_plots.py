@@ -157,6 +157,7 @@ def export_display(result, destination, **settings):
                 "retained",
                 "support",
                 "settings",
+                "parent_probe_counts",
             )
         )
         for field in data["fields"]:
@@ -187,6 +188,7 @@ def export_display(result, destination, **settings):
                         data["retained"][i],
                         json.dumps(support),
                         json.dumps(settings, allow_nan=False),
+                        json.dumps(result.details["probe_counts"], sort_keys=True),
                     )
                 )
 
@@ -325,6 +327,8 @@ def plot(
     xlim=None,
     ylim=None,
 ):
+    from .families.transmission import probe_note
+
     panels = np.atleast_1d(axes).ravel()
     quantity = quantity or ("normal" if estimate.kind == "correlations" else "F")
     if len(panels) != 1 and (
@@ -387,6 +391,7 @@ def plot(
         title = f"Ordered correlation · m = {details['multipliers'][opening]:g}"
     panels[0].set_title(
         f"{title} · E = {details['center']:g} {estimate.generation.energy_unit}"
+        + probe_note(details)
     )
     panels[-1].set_xlabel(data["xlabel"])
     return tuple(artists)

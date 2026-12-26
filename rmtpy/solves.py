@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from fractions import Fraction
 from math import ulp
 from time import perf_counter
 
@@ -470,6 +471,70 @@ def open_response(
             probe.reason = str(error)
             raise ResponseError(diagnostics) from error
     return OpenResponse(S, gram, tuple(diagnostics))
+
+
+EXACT_SIZE = 16
+
+
+def _real_block(matrix):
+    rational = np.vectorize(Fraction, otypes=[object])
+    real = rational(matrix.real.astype(float, copy=False))
+    imag = rational(matrix.imag.astype(float, copy=False))
+    return np.block([[real, -imag], [imag, real]])
+
+
+def _times_i(matrix):
+    real, imag = np.split(matrix, 2)
+    return np.vstack((-imag, real))
+
+
+def exact_response(H, W, energy, strength, probe, *, frame=None):
+    d, c = W.shape
+    if max(d, c) > EXACT_SIZE:
+        raise ValueError("Exact response exceeds the state or channel limit")
+    B = _real_block(W) * Fraction(strength)
+    if frame is not None:
+        B = _real_block(frame).T @ B
+        H = np.diag(H)
+    identity = np.eye(2 * d, dtype=int)
+    gap = Fraction(float(energy.real)) * identity - _real_block(H)
+    loss = Fraction(float(energy.imag))
+    L = gap + _times_i(B @ B.T / 2 + loss * identity)
+    augmented = np.hstack((L, B))
+    bound = np.full(2 * d, Fraction(1), dtype=object)
+    probe.reason = ""
+    probe.optical_residual = None
+    for k in range(2 * d):
+        pivot = k + abs(augmented[k:, k]).argmax()
+        if not augmented[pivot, k]:
+            probe.equations.append(
+                Equation("exact_internal", d, k + 1, None, None, "rational")
+            )
+            probe.reason = "Singular exact internal equation"
+            return None
+        augmented[[k, pivot]] = augmented[[pivot, k]]
+        bound[[k, pivot]] = bound[[pivot, k]]
+        bound[k] /= abs(augmented[k, k])
+        augmented[k] /= augmented[k, k]
+        factors = augmented[:, k].copy()
+        factors[k] = 0
+        augmented -= factors[:, None] * augmented[k]
+        bound += abs(factors) * bound[k]
+    X = augmented[:, 2 * d :]
+    rcond = float(1 / (abs(L).sum(axis=1).max() * bound.max()))
+    residual = float(not np.array_equal(L @ X, B))
+    probe.equations.append(Equation("exact_internal", d, 0, rcond, residual, "rational"))
+    probe.open_residual = residual
+    identity = np.eye(2 * c, dtype=int)
+    S = identity - _times_i(B.T @ X)
+    flux = S.T @ S
+    if loss:
+        flux += 2 * loss * (X.T @ X)
+    probe.optical_residual = float(not np.array_equal(flux, identity))
+    if residual or probe.optical_residual:
+        probe.reason = "Failed exact open residual"
+        return None
+    return S, X
 
 
 def _recover(levels, B, z, probe):

@@ -239,7 +239,7 @@ def _run_record(data: StagedSample):
             basis=data.plan.contacts.labels,
         )
     if isinstance(data.plan, AmplitudePlan):
-        from .families.transmission import EVIDENCE, REASONS, ROUTES
+        from .families.transmission import EVIDENCE, REASONS, RECOVERY, ROUTES
 
         manifest.update(
             slots=data.plan.slots,
@@ -250,6 +250,7 @@ def _run_record(data: StagedSample):
             reasons=REASONS,
             routes=ROUTES,
             contact_digest=sha256(data.plan.contact_record.encode()).hexdigest(),
+            recovery=RECOVERY,
             amplitude_axes="outgoing,incoming",
             background="identity",
             absorption=0.0,
@@ -332,6 +333,7 @@ def check_reference(run, reference):
 
 
 def _check_sweep(run, result):
+    from .families.transmission import validate_support
     from .inference.ordered import _independent
     from .plans import require_slots
 
@@ -377,6 +379,7 @@ def _check_sweep(run, result):
         "independent" if independent else "matched"
     ) or details.get("reference_attempted") != len(source.rows):
         raise ValueError("Incompatible reference cohort")
+    validate_support(run, result, source)
 
 
 def _check_parent(run: Run, result: Result) -> None:
@@ -427,13 +430,34 @@ def _check_parent(run: Run, result: Result) -> None:
         available = int(run.valid.sum())
     if result.retained + result.excluded != available:
         raise ValueError("Incompatible retained draw count for numerical parent")
+    if isinstance(result, SweepResult | TransmissionResult) and not result.kind.endswith(
+        "_prediction"
+    ):
+        from .families.transmission import probe_counts
+
+        if canonical(result.details.get("probe_counts")) != canonical(probe_counts(run)):
+            raise ValueError("Inconsistent scattering probe counts")
     if isinstance(result, SweepResult):
         _check_sweep(run, result)
     if isinstance(result, TransmissionResult):
-        if result.kind == "transmission" and not np.array_equal(
-            result.times, run.plan.energies
-        ):
-            raise ValueError("Incompatible probe energies")
+        if result.kind == "transmission":
+            from .families.transmission import validate_support
+            from .inference.transmission import _independent
+
+            if (
+                not np.array_equal(result.times, run.plan.energies)
+                or len(result.reference_ids) > 1
+            ):
+                raise ValueError("Incompatible probe energies or reference")
+            source = run
+            if result.reference_ids:
+                source = load(result.reference_ids[0], store=run.store)
+                if not isinstance(source, Run):
+                    raise ValueError("Expected a transmission reference")
+            independent = source is not run and _independent(run, source)
+            if result.details["pairing"] != ("independent" if independent else "matched"):
+                raise ValueError("Inconsistent transmission pairing")
+            validate_support(run, result, source)
         if result.kind == "transmission_prediction":
             i = result.details["opening"]
             if (

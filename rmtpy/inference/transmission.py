@@ -221,7 +221,7 @@ def _independent(run, reference):
 def estimate(
     run, *, contrast=None, columns=None, pairs=None, reference=None, conditional=False
 ):
-    from ..families.transmission import EVIDENCE, REASONS, ROUTES, slots
+    from ..families.transmission import EVIDENCE, REASONS, ROUTES, probe_counts, slots
     from ..records import TransmissionResult, digest
 
     plan = run.plan
@@ -295,6 +295,7 @@ def estimate(
         level_count=plan.dimension,
         multiplicity=plan.generation.multiplicity,
         evidence=EVIDENCE,
+        probe_counts=probe_counts(run),
         reasons_by_index=REASONS,
         routes_by_index=ROUTES,
         support="successful channel solves per setting, joint intersection for matched differences",

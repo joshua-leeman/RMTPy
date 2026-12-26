@@ -193,7 +193,8 @@ def _center(plan, amplitudes, groups, values, axes, units, ratios):
 def estimate(
     run, *, kind, statistics, selection, groups, reverse, contrast, reference, conditional
 ):
-    from ..records import SweepResult
+    from ..families.transmission import probe_counts
+    from ..records import Run, SweepResult
 
     plan = run.plan
     enhancement = kind == "enhancement"
@@ -287,6 +288,7 @@ def estimate(
     units["groups"] = "1"
     details = dict(
         measurement_id=plan.measurement_id,
+        probe_counts=probe_counts(run) if isinstance(run, Run) else {},
         axes=axes,
         units=units,
         channels=channels,
