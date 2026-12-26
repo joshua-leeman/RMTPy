@@ -1,10 +1,11 @@
-from math import hypot, sqrt
+from functools import cache
+from math import frexp, hypot, ldexp, sqrt
 
 import numpy as np
 
 from .. import contacts, solves
 from ..draws import Draw, check_input, component_digest
-from ..records import AmplitudePlan, Observation, SweepPlan
+from ..records import AmplitudePlan, Observation, SweepPlan, canonical
 
 EVIDENCE = (
     "reason",
@@ -19,6 +20,13 @@ EVIDENCE = (
     "open_residual",
     "refined_entries",
     "contraction_scale",
+    "closed_distance_lower",
+    "physical_residual_bound",
+    "solution_norm",
+    "contact_norm_bound",
+    "contraction_error",
+    "amplitude_error",
+    "pole_coupling_lower",
     "sensitivity",
     "recovery",
     "response_scale",
@@ -36,7 +44,14 @@ REASONS = (
     "sensitive",
     "size_limit",
 )
-RECOVERY = ("reduced", "physical", "exact", "unresolved")
+RECOVERY = (
+    "reduced",
+    "physical",
+    "exact",
+    "residual_checked",
+    "pole_checked",
+    "unresolved",
+)
 _SCREEN = sqrt(np.finfo(float).eps) / 32
 ROUTES = ("unavailable", "channel", "bordered", "open")
 
@@ -85,11 +100,18 @@ def _reason(message):
     return REASONS.index("solver")
 
 
-def _evidence(probe, sensitivity, recovery, response_scale=None):
+def _evidence(
+    probe, sensitivity, recovery, response_scale=None, bounds=(None,) * 6, pole=None
+):
     equation = probe.equations[-1] if probe.equations else None
     contraction = probe.contractions[0] if probe.contractions else None
     reason = _reason(probe.reason)
-    if equation and equation.status and equation.status > 0:
+    if (
+        equation
+        and equation.status
+        and equation.status > 0
+        and probe.reason != "size_limit"
+    ):
         reason = REASONS.index("singular")
     return (
         reason,
@@ -104,6 +126,8 @@ def _evidence(probe, sensitivity, recovery, response_scale=None):
         probe.open_residual,
         contraction.refined_entries if contraction else None,
         contraction.scale if contraction else None,
+        *bounds,
+        pole,
         sensitivity,
         recovery,
         response_scale,
@@ -166,37 +190,174 @@ def _direct_error(d, c, magnitude):
     return 8 * max(d, c) * np.finfo(float).eps * (1 + magnitude) * (1 + magnitude)
 
 
-def _physical(H, frame, contacts, energy, m, sensitivity):
+def _closed_enclosure(H, levels, vectors, frame):
+    if frame is not None:
+        return levels, 0.0
+    d = len(H)
+    if H.real.dtype != np.float64:
+        H = H.astype(np.result_type(H, np.float64))
+        levels, vectors = np.linalg.eigh(H)
+    rounding = 8 * d * np.finfo(float).eps
+    norm = np.linalg.norm
+    defect = norm(vectors.conj().T @ vectors - np.eye(d)) + rounding * d
+    if defect >= 1:
+        raise FloatingPointError
+    residual = norm(H @ vectors - vectors * levels)
+    allowance = rounding * (norm(H) * sqrt(d) + norm(levels))
+    return levels, (residual + allowance) / sqrt(1 - defect)
+
+
+def _split(matrix, bits):
+    scale = float(abs(matrix).max())
+    if scale and not 2.0**-450 < scale < 2.0**450:
+        raise FloatingPointError
+    step = ldexp(1.0, frexp(scale)[1] - bits)
+    high = np.rint(matrix.real / step) * step
+    if np.iscomplexobj(matrix):
+        high = high + 1j * (np.rint(matrix.imag / step) * step)
+    return high, matrix - high
+
+
+def _product(left, right):
+    n = len(right)
+    bits = (52 - (2 * n - 1).bit_length()) // 2
+    A, a = _split(left, bits)
+    B, b = _split(right, bits)
+    product = (A @ B) + (A @ b + a @ right)
+    norm = np.linalg.norm
+    remainder = norm(A) * norm(b) + norm(a) * norm(right)
+    error = np.finfo(float).eps * (2 * norm(product) + 8 * (n + 1) * remainder)
+    return product, error
+
+
+def _channel_error(distance, residual, solution, contact, contraction, pole=np.inf):
+    offset = (1 + contact / pole) * (residual / distance)
+    margin = 1 - residual / pole - contact * offset / 2
+    if np.any(margin <= 0):
+        return np.inf
+    return contraction + residual * (solution + offset) / margin
+
+
+def _response_bounds(H, B, z, X, S, distance, projection_error, pole=np.inf):
+    eps = np.finfo(float).eps
+    norm = np.linalg.norm
+    x, b = norm(X), norm(B)
+    if not (min(x, b) > 2.0**-400 and max(x, b, norm(H), abs(z)) < 2.0**400):
+        raise FloatingPointError
+    delta = projection_error + 2 * eps * b
+    P, error = _product(B.conj().T, X)
+    error += delta * x
+    contraction = norm(S - (np.eye(len(S)) - 1j * P)) + error + 4 * eps * (1 + norm(P))
+    if H.ndim == 1:
+        action = (H - z)[:, None] * X
+        action_error = 8 * eps * norm(action)
+    else:
+        HX, action_error = _product(H, X)
+        action = HX - z * X
+        action_error += 8 * eps * (norm(HX) + abs(z) * x)
+    opening, opening_error = _product(B, P)
+    residual = norm(action + (B - 0.5j * opening))
+    residual += action_error + delta * (1 + norm(P) / 2)
+    residual += (opening_error + (b + delta) * error) / 2
+    residual += 8 * eps * (b + norm(opening))
+    bounds = distance, residual, x, b + delta, contraction
+    return *bounds, _channel_error(*bounds, pole)
+
+
+def _projection_error(frame, contacts, W, m):
+    projected, error = _product(
+        frame.conj().T.astype(complex, copy=False),
+        contacts.matrix.astype(complex, copy=False),
+    )
+    return m * (np.linalg.norm(projected - W) + error)
+
+
+def _paired_pole(levels, frame, contacts, energy, m, sensitivity, previous):
+    eps = np.finfo(float).eps
+    gaps = abs(energy - levels)
+    k = gaps.argmin()
+    if gaps[k] or np.count_nonzero(gaps == 0) != 1:
+        return None
+    W = frame.conj().T @ contacts.matrix.astype(complex, copy=False)
+    B = W * m
+    error = _projection_error(frame, contacts, W, m)
+    pole = (
+        np.linalg.norm(B[k]) * (1 - 8 * len(B[k]) * eps)
+        - error
+        - 2 * eps * np.linalg.norm(B)
+    )
+    if not pole > 2.0**-400:
+        return None
+    distance = np.min(gaps[gaps > 0]) * (1 - 4 * eps)
+    probe = solves.Probe(0, energy, "bordered", previous.equations.copy())
+    S, _, X = solves.pole_response(levels, B, energy, probe)
+    if probe.route == "bordered":
+        bounds = _response_bounds(levels, B, energy, X, S, distance, error, pole)
+        if bounds[-1] <= _SCREEN:
+            return S, _evidence(probe, sensitivity, 4, bounds=bounds, pole=pole)
+    return None
+
+
+def _physical(H, frame, contacts, energy, m, sensitivity, enclosure):
     d, c = len(H), contacts.channels
     bounded = max(d, c) <= solves.EXACT_SIZE
-    if sensitivity < 1 or not bounded:
-        W = contacts.matrix
-        if frame is None:
-            matrix = H.astype(np.result_type(H, np.float64), copy=False)
-        else:
-            matrix = np.diag(H)
-            W = frame.conj().T @ W.astype(complex, copy=False)
-        try:
-            direct = solves.open_response(matrix, W, energies=[energy], multiplier=m)
-        except solves.ResponseError:
-            pass
-        else:
-            probe = direct.diagnostics[0]
-            equation = probe.equations[0]
-            magnitude = (
-                float(contacts.norms.max())
-                * m
-                * sqrt(float(direct.gram[0].diagonal().real.max()))
-            )
-            with np.errstate(over="ignore"):
-                error = _direct_error(d, c, magnitude)
-            if error <= _SCREEN * equation.reciprocal_condition:
-                return direct.amplitudes[0], _evidence(probe, sensitivity, 1, magnitude)
-
     probe = solves.Probe(0, energy, "open", [])
+    if sensitivity < 1 or not bounded:
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                W = contacts.matrix.astype(complex, copy=False)
+                matrix = H.astype(np.result_type(H, np.float64), copy=False)
+                projection_error = 0.0
+                if frame is not None:
+                    matrix = np.diag(H)
+                    W = frame.conj().T @ W
+                B = W * m
+                S, gram, X = solves.internal_response(matrix, B, energy, probe)
+                equation = probe.equations[0]
+                magnitude = (
+                    float(contacts.norms.max())
+                    * m
+                    * sqrt(float(gram.diagonal().real.max()))
+                )
+                error = _direct_error(d, c, magnitude)
+                if error <= _SCREEN * equation.reciprocal_condition:
+                    return S, _evidence(probe, sensitivity, 1, magnitude)
+                if not bounded and np.isfinite(magnitude):
+                    levels, radius = enclosure()
+                    distance = (
+                        float(abs(energy - levels).min()) * (1 - 4 * np.finfo(float).eps)
+                        - radius
+                    )
+                    if distance > 0:
+                        if frame is not None:
+                            projection_error = _projection_error(frame, contacts, W, m)
+                        bounds = _response_bounds(
+                            H if frame is not None else matrix,
+                            B,
+                            energy,
+                            X,
+                            S,
+                            distance,
+                            projection_error,
+                        )
+                        if bounds[-1] <= _SCREEN:
+                            return S, _evidence(probe, sensitivity, 3, magnitude, bounds)
+        except np.linalg.LinAlgError, FloatingPointError, OverflowError:
+            pass
     if not bounded:
+        if frame is not None and d > 2 * c and m and len(probe.equations) == 1:
+            try:
+                with np.errstate(over="raise", invalid="raise", divide="raise"):
+                    response = _paired_pole(
+                        H, frame, contacts, energy, m, sensitivity, probe
+                    )
+                    if response is not None:
+                        return response
+            except np.linalg.LinAlgError, FloatingPointError, OverflowError:
+                pass
         probe.reason = "size_limit"
-        return None, _evidence(probe, sensitivity, 3)
+        return None, _evidence(probe, sensitivity, 5)
+    probe = solves.Probe(0, energy, "open", [])
     response = solves.exact_response(H, contacts.matrix, energy, m, probe, frame=frame)
     S = None
     if response is not None:
@@ -205,7 +366,11 @@ def _physical(H, frame, contacts, energy, m, sensitivity):
     return S, _evidence(probe, sensitivity, 2)
 
 
-def _measure(H, frame, levels, projected, plan, work, amplitudes, evidence):
+def _measure(H, frame, levels, vectors, projected, plan, work, amplitudes, evidence):
+    @cache
+    def enclosure():
+        return _closed_enclosure(H, levels, vectors, frame)
+
     if work is None:
         work = workspace(plan)
     if (
@@ -237,7 +402,9 @@ def _measure(H, frame, levels, projected, plan, work, amplitudes, evidence):
                 destination = destinations[energy][m]
                 sensitivity = scores[energy, m]
                 if sensitivity > resolution:
-                    S, record = _physical(H, frame, plan.contacts, energy, m, sensitivity)
+                    S, record = _physical(
+                        H, frame, plan.contacts, energy, m, sensitivity, enclosure
+                    )
                     evidence[destination] = record
                     if S is not None:
                         amplitudes[destination] = S[outgoing, incoming]
@@ -292,7 +459,17 @@ def measure(draw: Draw, *, plan: AmplitudePlan, workspace=None) -> Observation:
             )
             H = draw.matrix if draw.levels is None else levels
             frame = None if draw.levels is None else solved.vectors
-            _measure(H, frame, levels, projected, plan, workspace, amplitudes, evidence)
+            _measure(
+                H,
+                frame,
+                levels,
+                solved.vectors,
+                projected,
+                plan,
+                workspace,
+                amplitudes,
+                evidence,
+            )
     return Observation(
         index=draw.index,
         fingerprint=draw.fingerprint,
@@ -348,28 +525,95 @@ def validate(row: Observation, plan: AmplitudePlan):
     ordinary = recovery == 0
     direct = recovery == 1
     exact = recovery == 2
-    unresolved = recovery == 3
+    checked = recovery == 3
+    bordered = recovery == 4
+    unresolved = recovery == 5
+    measured = direct | checked
+    certified = checked | bordered
+    pole = evidence[..., -4]
+    if (
+        not np.isnan(pole[~bordered]).all()
+        or not np.isfinite(pole[bordered]).all()
+        or np.any(pole[bordered] <= 2.0**-400)
+    ):
+        raise ValueError("Invalid pole coupling")
+    bounds = evidence[..., 12:-4]
+    if (
+        not np.isnan(bounds[~certified]).all()
+        or not np.isfinite(bounds[certified]).all()
+        or np.any(bounds[certified] < 0)
+    ):
+        raise ValueError("Inconsistent channel error bounds")
+    if certified.any():
+        distance, residual_bound, solution, contact, contraction, error = bounds[
+            certified
+        ].T
+        if (
+            np.any(pole[certified] > contact)
+            or np.any(distance <= 0)
+            or np.any(contact <= 0)
+            or np.any(solution <= 0)
+            or np.any(residual_bound <= 0)
+            or np.any(contraction < 4 * eps)
+            or np.any(error > _SCREEN)
+            or not np.array_equal(
+                error,
+                _channel_error(
+                    distance,
+                    residual_bound,
+                    solution,
+                    contact,
+                    contraction,
+                    np.where(bordered, pole, np.inf)[certified],
+                ),
+            )
+        ):
+            raise ValueError("Unresolved channel error")
     bounded = max(plan.dimension, c) <= solves.EXACT_SIZE
     singular = reason == REASONS.index("singular")
     if (
         not np.isin(recovery, np.arange(len(RECOVERY))).all()
         or np.any((sensitivity > _resolution(plan)) != ~ordinary)
         or np.any((fallback == REASONS.index("sensitive")) != ~ordinary)
-        or np.any(~ordinary & (route != ROUTES.index("open")))
-        or np.any(~ordinary & (size != plan.dimension) & ~unresolved)
-        or not np.isnan(evidence[~ordinary, 10:12]).all()
+        or np.any(~ordinary & ~bordered & (route != ROUTES.index("open")))
+        or np.any(
+            bordered
+            & (
+                (route != ROUTES.index("bordered"))
+                | (size <= c)
+                | (size >= plan.dimension)
+                | (count != 2)
+            )
+        )
+        or (
+            bordered.any()
+            and (
+                plan.generation.law != "Poisson"
+                or row.frame_fingerprint is None
+                or plan.dimension <= 2 * c
+            )
+        )
+        or np.any(~ordinary & ~bordered & (size != plan.dimension) & ~unresolved)
+        or not np.isnan(evidence[~ordinary & ~bordered, 10:12]).all()
         or np.any(unresolved != (reason == REASONS.index("size_limit")))
-        or np.any(unresolved & (bounded | (count != 0)))
-        or not np.isnan(evidence[unresolved, 4:10]).all()
+        or np.any(unresolved & (bounded | (count > 1)))
+        or not np.isnan(evidence[unresolved & (count == 0), 4:10]).all()
+        or np.any(unresolved & (count == 1) & (size != plan.dimension))
+        or np.any(certified & (bounded | ~valid))
+        or np.any(
+            _direct_error(plan.dimension, c, magnitude[checked])
+            <= _SCREEN * condition[checked]
+        )
         or np.any(direct & (~valid | (bounded & (sensitivity >= 1))))
-        or not np.isnan(magnitude[~direct]).all()
-        or not np.isnan(evidence[direct, 9]).all()
-        or not np.all(magnitude[direct] >= 0)
+        or not np.isnan(magnitude[~measured]).all()
+        or not np.isnan(evidence[measured, 9]).all()
+        or not np.isfinite(magnitude[measured]).all()
+        or not np.all(magnitude[measured] >= 0)
         or np.any(
             _direct_error(plan.dimension, c, magnitude[direct])
             > _SCREEN * condition[direct]
         )
-        or np.any((exact | direct) & (count != 1))
+        or np.any((exact | measured) & (count != 1))
         or np.any(exact & (not bounded))
         or np.any(exact & ~(valid | singular))
         or np.any(
@@ -413,9 +657,9 @@ def validate(row: Observation, plan: AmplitudePlan):
         or np.any(valid & (route == 3) & (size != plan.dimension))
         or np.any(valid & (route == 2) & ~(evidence[..., 9] <= 32 * plan.dimension * eps))
         or np.any(
-            ~np.isfinite(evidence[ordinary, 10])
-            | (evidence[ordinary, 10] < 0)
-            | (evidence[ordinary, 10] > c * c)
+            ~np.isfinite(evidence[ordinary | bordered, 10])
+            | (evidence[ordinary | bordered, 10] < 0)
+            | (evidence[ordinary | bordered, 10] > c * c)
         )
         or np.any(valid & ((residual < 0) | (residual > 32 * size * eps)))
         or np.any(
@@ -427,6 +671,17 @@ def validate(row: Observation, plan: AmplitudePlan):
     scores = _sensitivity(row.energies, plan, destinations)
     for energy, settings in destinations.items():
         for m, indices in settings.items():
+            if bordered[indices].any():
+                gaps = abs(energy - row.energies)
+                if (
+                    not m
+                    or np.count_nonzero(gaps == 0) != 1
+                    or not np.all(
+                        evidence[indices][..., 12]
+                        == np.min(gaps[gaps > 0]) * (1 - 4 * eps)
+                    )
+                ):
+                    raise ValueError("Inconsistent isolated pole")
             if not np.all(sensitivity[indices] == scores[energy, m]):
                 raise ValueError("Invalid scattering sensitivity")
             for data in (S, evidence):
@@ -509,6 +764,16 @@ def validate_support(run, result, reference):
     if result.retained != np.count_nonzero(valid.reshape(len(valid), -1).any(axis=1)):
         raise ValueError("Inconsistent scattering draw support")
     settings = result.details
+    if (
+        canonical(settings.get("multipliers")) != canonical(run.plan.multipliers)
+        or canonical(settings.get("reference_multipliers"))
+        != canonical(reference.plan.multipliers)
+        or type(settings.get("reference_attempted")) is not int
+        or settings["reference_attempted"] != len(reference.rows)
+        or type(settings.get("conditional")) is not bool
+        or canonical(settings.get("slots")) != canonical(run.plan.slots)
+    ):
+        raise ValueError("Inconsistent scattering preparation or reference support")
     ordered = isinstance(run.plan, SweepPlan)
     repeats = None
     if ordered:
@@ -535,10 +800,28 @@ def validate_support(run, result, reference):
 
     contrast = settings.get("contrast")
     if contrast is None:
-        if reference is not run or "reference_retained" in result.values:
+        if (
+            reference is not run
+            or "reference_retained" in result.values
+            or settings["conditional"]
+            or settings.get("contrast_multipliers") is not None
+        ):
             raise ValueError("Unexpected reference support")
         return
+    if (
+        not isinstance(contrast, tuple | list)
+        or len(contrast) != 2
+        or any(
+            type(i) is not int or not 0 <= i < len(parent.plan.multipliers)
+            for i, parent in zip(contrast, (run, reference), strict=True)
+        )
+    ):
+        raise ValueError("Invalid scattering contrast")
     a, b = contrast
+    if canonical(settings.get("contrast_multipliers")) != canonical(
+        (run.plan.multipliers[a], reference.plan.multipliers[b])
+    ):
+        raise ValueError("Inconsistent contrast support")
     other = valid if reference is run else _support(reference, result.kind)
     left, right = valid[:, a], other[:, b]
     if settings["pairing"] == "matched":
@@ -550,3 +833,45 @@ def validate_support(run, result, reference):
         "difference_retained" if ordered else "delta_retained", left.sum(axis=0), repeats
     )
     check("reference_retained", right.sum(axis=0), repeats)
+    if result.kind == "enhancement":
+        first = _enhancement_support(run, a, left, groups, settings["directions"])
+        second = _enhancement_support(reference, b, right, groups, settings["directions"])
+        full, corrected = first & second
+        for field, expected in (
+            ("difference_available", corrected),
+            ("difference_zero_denominator", ~full),
+        ):
+            actual = result.values.get(field)
+            if (
+                actual is None
+                or actual.dtype != bool
+                or not np.array_equal(actual, expected)
+            ):
+                raise ValueError("Inconsistent enhancement contrast support")
+
+
+def _enhancement_support(run, strength, mask, groups, directions):
+    center = run.plan.gaps.index(0.0)
+    slots = [run.plan.slots.index(tuple(pair)) for pair in directions]
+    values = np.array(
+        [
+            row.amplitudes[strength, center, 0, slots]
+            for row, keep in zip(run.rows, mask, strict=True)
+            if keep
+        ]
+    )
+    support = np.zeros((2, len(slots)), dtype=bool)
+    if len(values) < 2:
+        return support
+    labels = np.arange(len(values)) % groups
+    for i, column in enumerate(values.T):
+        different = np.flatnonzero(column != column[0])
+        if len(different):
+            support[0, i] = True
+            support[1, i] = len(values) >= 3
+            witness_groups = {labels[0], labels[different[0]]}
+            for group in witness_groups:
+                kept = column[labels != group]
+                if not np.any(kept != kept[0]):
+                    support[1, i] = False
+    return support

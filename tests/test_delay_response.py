@@ -296,7 +296,9 @@ class DelayResponseTests(unittest.TestCase):
             )
             self.assertEqual(recovered.evidence[0, 0, 4], 3)
             with patch.object(
-                solves, "_recover", side_effect=np.linalg.LinAlgError("recovery failed")
+                solves,
+                "pole_response",
+                side_effect=np.linalg.LinAlgError("recovery failed"),
             ):
                 failed = measure(plan)
         self.assertTrue(np.isnan(failed.packed).all())

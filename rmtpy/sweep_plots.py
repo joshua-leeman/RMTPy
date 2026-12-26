@@ -7,6 +7,12 @@ import numpy as np
 from .records import SweepResult, digest, validate_result
 
 
+def draw_note(retained, attempted):
+    low, high = int(retained.min()), int(retained.max())
+    counts = str(low) if low == high else f"{low}–{high}"
+    return f"{counts}/{attempted} draws"
+
+
 def display(
     estimate,
     *,
@@ -391,6 +397,8 @@ def plot(
         title = f"Ordered correlation · m = {details['multipliers'][opening]:g}"
     panels[0].set_title(
         f"{title} · E = {details['center']:g} {estimate.generation.energy_unit}"
+        + " · "
+        + draw_note(data["retained"], estimate.attempted)
         + probe_note(details)
     )
     panels[-1].set_xlabel(data["xlabel"])

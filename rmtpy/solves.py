@@ -409,7 +409,7 @@ def _open_matrices(B, X, z, probe):
     return S, gram
 
 
-def _internal(H, B, z, probe, *, opening=None):
+def internal_response(H, B, z, probe, *, opening=None):
     factor = 0.5j * (B @ B.conj().T if opening is None else opening)
     diagonal = np.diag_indices(len(H))
     if H.ndim == 2:
@@ -424,13 +424,16 @@ def _internal(H, B, z, probe, *, opening=None):
     if rcond <= eps**0.25:
         if B.dtype == np.complex64:
             del factor, X
-            return _internal(H, B.astype(np.complex128), z.astype(np.complex128), probe)
+            return internal_response(
+                H, B.astype(np.complex128), z.astype(np.complex128), probe
+            )
         probe.internal_scale = float((np.abs(B).T @ np.abs(X)).max())
         if probe.internal_scale > eps**-0.125:
             raise np.linalg.LinAlgError(
                 "Unresolved internal conditioning and cancellation"
             )
-    return _open_matrices(B, X, z, probe)
+    S, gram = _open_matrices(B, X, z, probe)
+    return S, gram, X
 
 
 def open_response(
@@ -466,7 +469,7 @@ def open_response(
         diagnostics.append(probe)
         try:
             with np.errstate(over="raise", invalid="raise"):
-                S[i], gram[i] = _internal(H, B, z, probe, opening=opening)
+                S[i], gram[i] = internal_response(H, B, z, probe, opening=opening)[:2]
         except (np.linalg.LinAlgError, FloatingPointError) as error:
             probe.reason = str(error)
             raise ResponseError(diagnostics) from error
@@ -537,7 +540,7 @@ def exact_response(H, W, energy, strength, probe, *, frame=None):
     return S, X
 
 
-def _recover(levels, B, z, probe):
+def pole_response(levels, B, z, probe):
     gaps = z - levels
     B = B.astype(np.result_type(B, gaps), copy=False)
     widths = (np.abs(B) ** 2).sum(axis=1)
@@ -546,7 +549,7 @@ def _recover(levels, B, z, probe):
     channels = B.shape[1]
     if len(levels) <= max(2 * channels, count + channels):
         probe.route = "open"
-        return _internal(levels, B, z, probe)
+        return internal_response(levels, B, z, probe)
 
     probe.route = "bordered"
     identity = np.eye(channels, dtype=B.dtype)
@@ -579,7 +582,7 @@ def _recover(levels, B, z, probe):
     probe.open_residual = _ratio(_norm(residual), scale)
     if not probe.open_residual <= 32 * len(B) * np.finfo(B.dtype).eps:
         raise np.linalg.LinAlgError("Failed reconstructed open residual")
-    return _open_matrices(B, X, z, probe)
+    return *_open_matrices(B, X, z, probe), X
 
 
 def _channel(K, K2, scale, identity, probe):
@@ -659,7 +662,9 @@ def _response(reaction, K2, multiplier, workspace):
             start = perf_counter()
             try:
                 with np.errstate(over="raise", invalid="raise", divide="raise"):
-                    S, gram = _recover(reaction.levels, m * reaction.projected, z, probe)
+                    S, gram = pole_response(
+                        reaction.levels, m * reaction.projected, z, probe
+                    )[:2]
                     matrices[i] = S if K2 is None else gram
             except (np.linalg.LinAlgError, FloatingPointError, MemoryError) as failure:
                 probe.reason = str(failure) or type(failure).__name__

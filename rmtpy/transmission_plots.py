@@ -55,6 +55,7 @@ def plot(
     scale=1.0,
 ):
     from .families.transmission import probe_note
+    from .sweep_plots import draw_note
 
     validate_result(estimate)
     quantity = quantity or "T"
@@ -181,10 +182,18 @@ def plot(
         ax.set_ylabel(f"{title} [{unit}]")
         ax.legend(handles=artists[first:])
     panels[-1].set_xlabel(f"Energy [{estimate.generation.energy_unit}]")
-    title = (
-        f"Transmission · m = {estimate.details['multipliers'][opening]:g}"
-        if not quantity.startswith("delta_")
-        else "Transmission contrast"
-    )
+    if quantity.startswith("delta_"):
+        title = "Transmission contrast"
+        title += " · " + draw_note(estimate.values["delta_retained"], estimate.attempted)
+        if estimate.details["pairing"] == "independent":
+            title += " vs " + draw_note(
+                estimate.values["reference_retained"],
+                estimate.details["reference_attempted"],
+            )
+    else:
+        title = f"Transmission · m = {estimate.details['multipliers'][opening]:g}"
+        title += " · " + draw_note(
+            estimate.values["retained"][opening], estimate.attempted
+        )
     panels[0].set_title(title + probe_note(estimate.details))
     return tuple(artists)

@@ -283,6 +283,9 @@ def estimate(
         multipliers=plan.multipliers,
         contrast=contrast,
         conditional=conditional,
+        contrast_multipliers=None
+        if contrast is None
+        else (plan.multipliers[contrast[0]], source.plan.multipliers[contrast[1]]),
         reference_multipliers=source.plan.multipliers,
         reference_attempted=len(source.membership),
         excluded_count=sum(

@@ -278,7 +278,7 @@ class SweepPlan(AmplitudePlan):
         }
         return digest(
             dict(
-                method="directed-scattering-v2",
+                method="directed-scattering-v3",
                 generation=asdict(self.generation),
                 experiment=self.experiment,
                 contacts=self.contact_record,
@@ -322,7 +322,7 @@ class TransmissionPlan(AmplitudePlan):
     def measurement_id(self):
         return digest(
             dict(
-                method="physical-transmission-v2",
+                method="physical-transmission-v3",
                 spectrum=super().measurement_id,
                 contacts=self.contact_record,
                 multipliers=self.multipliers,

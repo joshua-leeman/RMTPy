@@ -308,6 +308,9 @@ def estimate(
         contrast=contrast,
         conditional=conditional,
         reference_attempted=len(second),
+        contrast_multipliers=None
+        if contrast is None
+        else (plan.multipliers[contrast[0]], source.plan.multipliers[contrast[1]]),
         reference_multipliers=source.plan.multipliers,
         pairing="independent" if independent else "matched",
         support="Cyclic on sorted jointly finite draws per point or paired contrast. -1 excludes a row.",
