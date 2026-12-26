@@ -395,7 +395,7 @@ class ScientificSpecificationTests(unittest.TestCase):
                             "parity": True,
                             "seed": 123,
                         },
-                        compound=compound,
+                        **({} if compound is None else {"compound": compound}),
                         simulation_arguments=arguments,
                         realizs=4,
                         tasks=2,

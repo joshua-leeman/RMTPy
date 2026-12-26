@@ -20,13 +20,10 @@ from matplotlib.patches import Patch
 
 from .._plotting import _pad_ylim, _set_tick_aligned_ylim
 from ..compounds import CompoundEnsemble
-from ..conversion import RMT_CONVERTER
 from ..ensembles import ManyBodyEnsemble
 from ..naming import format_fixed_decimal
-from ..serialization import unwrap_json_value
 from ..universal import wigner_surmise
 from .base_data import Data
-from .base_simulation import SimulationManifest
 from .histograms import CoefficientsHistogram, Histogram
 from .plot_axes import (
     ConfigurableAxes,
@@ -79,7 +76,7 @@ def _configure_matplotlib() -> None:
 @dataclasses.dataclass(kw_only=True, eq=False)
 class Plot[PlotData: Data = Data](ABC):
     data: PlotData
-    context: SimulationManifest = dataclasses.field(repr=False)
+    context: CompoundEnsemble = dataclasses.field(repr=False)
 
     fig: Figure = dataclasses.field(init=False, repr=False)
     ax: Axes = dataclasses.field(init=False, repr=False)
@@ -121,16 +118,12 @@ class Plot[PlotData: Data = Data](ABC):
         )
         return self.ylim != default_ylim
 
-    @cached_property
+    @property
     def compound(self) -> CompoundEnsemble:
-        return self.store_manifest_arg("compound", CompoundEnsemble)
+        return self.context
 
-    @cached_property
+    @property
     def ensemble(self) -> ManyBodyEnsemble:
-        parameters = cast(dict[str, object], self.context.configuration["parameters"])
-        if "ensemble" in parameters:
-            return self.store_manifest_arg("ensemble", ManyBodyEnsemble)
-
         return self.compound.ensemble
 
     @property
@@ -171,11 +164,8 @@ class Plot[PlotData: Data = Data](ABC):
         return "MC"
 
     def simulation_statement(self, *, coupling_sweep: bool = False) -> str:
-        parameters = cast(dict[str, object], self.context.configuration["parameters"])
-        if "compound" in parameters:
-            expression = self.compound.format_latex(coupling_sweep=coupling_sweep)
-            return rf"$S \sim {expression.strip('$')}$"
-        return rf"$H \sim {self.ensemble.to_latex.strip('$')}$"
+        expression = self.compound.format_latex(coupling_sweep=coupling_sweep)
+        return rf"$S \sim {expression.strip('$')}$"
 
     def simulation_title(self, title: str, *, coupling_sweep: bool = False) -> str:
         return f"{title}: {self.simulation_statement(coupling_sweep=coupling_sweep)}"
@@ -391,21 +381,6 @@ class Plot[PlotData: Data = Data](ABC):
             figure = cast(object, self.fig)
             if isinstance(figure, Figure):
                 plt.close(figure)
-
-    def store_manifest_arg[T](self, key: str, cls: type[T]) -> T:
-        parameters = self.context.configuration["parameters"]
-        if not isinstance(parameters, dict):
-            raise ValueError("Simulation configuration parameters are malformed.")
-
-        try:
-            value = parameters[key]
-        except KeyError as exc:
-            raise ValueError(f"Simulation parameter not found: {key}.") from exc
-
-        value = unwrap_json_value(value)
-        if isinstance(value, cls):
-            value = cast(object, RMT_CONVERTER.unstructure(value))
-        return RMT_CONVERTER.structure(value, cls)
 
     def draw_spacing_references(
         self,

@@ -1,12 +1,10 @@
 import tempfile
 import unittest
-from pathlib import Path
 from typing import cast
 
 import numpy as np
 
 from rmtpy import api
-from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.histograms import (
     Histogram,
     Histogram2D,
@@ -18,6 +16,7 @@ from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
 from rmtpy.simulations.resonance_statistics.resonance_coefficients_histogram import (
     ResonanceCoefficientsHistogram,
 )
+from tests.support import roundtrip_arrays
 from tests.test_partial_widths_statistics import estimate, width_plan
 
 
@@ -190,8 +189,7 @@ class CoefficientTests(unittest.TestCase):
         assert combined.average_coefficient is not None
         self.assertAlmostEqual(combined.average_coefficient, 10.3 / 4)
         with tempfile.TemporaryDirectory() as root:
-            combined.save(directory=root)
-            loaded = Data.load(Path(root) / combined.to_path)
+            loaded = roundtrip_arrays(combined, root)
             self.assertIsInstance(loaded, ResonanceCoefficientsHistogram)
             assert isinstance(loaded, ResonanceCoefficientsHistogram)
             self.assertEqual(loaded.sample_sum, combined.sample_sum)

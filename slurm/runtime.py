@@ -14,7 +14,7 @@ from rmtpy.records import Receipt, environment
 from rmtpy.simulations.realizations import payload_hash
 
 from . import spectra
-from .configuration import ContactRequest, ScientificSpec, StateRequest
+from .configuration import ScientificSpec
 
 SPEC_FILE_NAME = "spec.json"
 WORKSPACE_MARKER = ".rmtpy-slurm-workspace"
@@ -41,8 +41,7 @@ def prepare_workspace(
         raise ValueError("The result must be outside the disposable workspace.")
     plan = spec.manifest.plan()
     plan_id = plan.id
-    if isinstance(spec.manifest, (StateRequest, ContactRequest)):
-        spec.manifest.validate_prefix(spec.directory)
+    spec.manifest.validate_prefix(spec.directory)
     if scheduler == "local":
         validate_capacity(plan, workers=spec.tasks, count=spec.total_realizs)
     reserve = (
@@ -67,9 +66,7 @@ def prepare_workspace(
             "allocation": payload_hash(workspace / SPEC_FILE_NAME),
             "plan": plan_id,
             "environment": dict(environment()),
-            "prefix": spec.manifest.prefix
-            if isinstance(spec.manifest, (StateRequest, ContactRequest))
-            else None,
+            "prefix": spec.manifest.prefix,
         },
     )
     return workspace
@@ -102,12 +99,7 @@ def _load_job(workspace: Path) -> tuple[ScientificSpec, dict]:
     ):
         raise ValueError("Workspace, job or allocation changed after preparation.")
     spec = ScientificSpec.from_json(path.read_text(encoding="utf-8"))
-    prefix = (
-        spec.manifest.prefix
-        if isinstance(spec.manifest, (StateRequest, ContactRequest))
-        else None
-    )
-    if job["prefix"] != prefix:
+    if job["prefix"] != spec.manifest.prefix:
         raise ValueError("Named prefix changed after preparation.")
     if job["plan"] != spec.manifest.plan().id:
         raise ValueError("Indexed plan changed after preparation.")
@@ -232,8 +224,7 @@ def merge_production(work_directory: str | Path, /) -> Path:
     workspace = Path(work_directory)
     spec, job = _load_job(workspace)
     try:
-        if isinstance(spec.manifest, (StateRequest, ContactRequest)):
-            spec.manifest.validate_prefix(spec.directory)
+        spec.manifest.validate_prefix(spec.directory)
         receipts = _validate_production_ranks(workspace, spec, job)
         destination = spectra.merge(workspace, spec, job, receipts)
         if _load_job(workspace)[1] != job:

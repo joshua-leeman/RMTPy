@@ -848,6 +848,11 @@ def _validate_state_values(name, values):
 
 def _validate_resonance(result: ResonanceResult):
     if (
+        result.method == "complex_histogram"
+        and result.details.get("width_normalization") != "local_mean_spacing"
+    ):
+        raise ValueError("Complex histograms require widths in local mean spacings")
+    if (
         result.kind not in ("resonances", "resonance_prediction")
         or not result.method
         or not 0 <= result.retained <= result.attempted

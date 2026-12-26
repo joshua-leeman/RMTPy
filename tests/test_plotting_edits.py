@@ -138,7 +138,7 @@ class PlottingEditTests(PlotTestCase):
         data = simulation.coefficients[0]
         data.add_histogram_contribution(np.array([-0.4, -0.1, 0.2]))
         data.compute_statistics()
-        plot = ResonanceCoefficientsHistogramPlot(data=data, context=simulation.manifest)
+        plot = ResonanceCoefficientsHistogramPlot(data=data, context=simulation.compound)
         with (
             tempfile.TemporaryDirectory() as root,
             patch.object(Figure, "savefig", new=save_stub),
@@ -184,7 +184,7 @@ class PlottingEditTests(PlotTestCase):
             data.compute_statistics()
             density, bins = data.histogram.copy(), data.bins.copy()
             cls = WidthHistogramPlot
-            plot = cls(data=data, context=simulation.manifest)
+            plot = cls(data=data, context=simulation.compound)
             with patch.object(Plot, "finish_plot"):
                 plot.plot("unused")
             np.testing.assert_allclose(

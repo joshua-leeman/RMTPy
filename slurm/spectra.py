@@ -12,7 +12,7 @@ from rmtpy import api, sampling
 from rmtpy.records import Observation, Plan, Receipt, canonical, digest
 from rmtpy.simulations.realizations import payload_hash
 
-from .configuration import CONTACT_EXPERIMENTS, SWEEPS, ScientificSpec, SpectralRequest
+from .configuration import SWEEPS, ScientificSpec, SpectralRequest
 
 
 def assignment_id(job: dict) -> str:
@@ -286,8 +286,7 @@ def merge(
     private = Path(tempfile.mkdtemp(prefix=f".{workspace.name}.", dir=workspace.parent))
     offline = workspace.rename(private / "offline")
     try:
-        if plan.experiment in ("states", *CONTACT_EXPERIMENTS):
-            _verify_publication(run, sample)
+        _verify_publication(run, sample)
         reopened = api.load(run.id, store=spec.directory)
         if _contributions(reopened) != _contributions(sample):
             raise ValueError("Published run differs from worker contributions.")

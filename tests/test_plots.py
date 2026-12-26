@@ -43,7 +43,7 @@ class PlotTests(PlotTestCase):
         simulation = plot_data(fill=True)
         plot = ResonanceHistogramPlot(
             data=simulation.centers,
-            context=simulation.manifest,
+            context=simulation.compound,
             histogram_color="Magenta",
             pdf_color="ForestGreen",
             pdf_width=2.5,
@@ -175,7 +175,7 @@ class PlotTests(PlotTestCase):
                     data = simulation.centers
                     plot = ResonanceHistogramPlot(
                         data=data,
-                        context=simulation.manifest,
+                        context=simulation.compound,
                         coefficient_histograms=simulation.coefficients,
                     )
                     density = simulation.compound.resonance_density
@@ -204,7 +204,7 @@ class PlotTests(PlotTestCase):
     def test_uncertainty_bands_preserve_logarithmic_gaps_and_toggle(self) -> None:
         simulation = plot_data()
         plot = ResonanceHistogramPlot(
-            data=simulation.centers, context=simulation.manifest
+            data=simulation.centers, context=simulation.compound
         )
         plot.build_figure()
         set_yscale = cast(Callable[..., object], plot.ax.set_yscale)
@@ -288,7 +288,7 @@ class PlotTests(PlotTestCase):
 
     def test_png_output_is_complete_and_never_overwritten(self) -> None:
         simulation = plot_data()
-        plot = OutputPlot(data=Data(file_name="example"), context=simulation.manifest)
+        plot = OutputPlot(data=Data(file_name="example"), context=simulation.compound)
         with tempfile.TemporaryDirectory() as root:
             plot.plot(root)
             destination = Path(root) / "example_plot.png"
@@ -301,7 +301,7 @@ class PlotTests(PlotTestCase):
 
     def test_failed_output_removes_partial_files_and_closes_figure(self) -> None:
         simulation = plot_data()
-        plot = OutputPlot(data=Data(file_name="example"), context=simulation.manifest)
+        plot = OutputPlot(data=Data(file_name="example"), context=simulation.compound)
         plot.build_figure()
 
         def fail(path: str | Path, **_arguments: object) -> None:

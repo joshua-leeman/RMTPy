@@ -570,7 +570,7 @@ git clone https://github.com/joshua-leeman/RMTPy.git
 cd RMTPy
 
 conda create -n rmtpy-env -c conda-forge \
-  python=3.14 numpy scipy numba attrs cattrs matplotlib
+  python=3.14 numpy scipy numba attrs cattrs matplotlib psutil
 conda activate rmtpy-env
 ```
 
@@ -579,12 +579,10 @@ BLAS/LAPACK routines. Numba compiles numerical kernels; `attrs` and `cattrs`
 provide validated records and conversion. Matplotlib generates the figures.
 Run Python from the repository root so the source packages are importable.
 
-Plotting uses LaTeX with `amsmath`, `amssymb`, and Latin Modern Roman.
-Install a TeX distribution with these components before calling `plot()`
-or a run helper with `plot=True`. Numerical execution and saving do not
-require TeX. Public classes are imported from `rmtpy.ensembles`,
-`rmtpy.compounds`, and `rmtpy.simulations`; the top-level package has no
-convenience imports.
+The scientific rendering checks use LaTeX with `amsmath`, `amssymb` and
+Latin Modern Roman. Numerical execution and saving do not require TeX.
+Import `api` from `rmtpy` and physical models from `rmtpy.ensembles`
+and `rmtpy.compounds`.
 
 ## Ensembles and channels
 
@@ -835,51 +833,26 @@ with TemporaryDirectory() as store:
 
 ### Families and result access
 
-Use `rmtpy.api` for indexed spectra and states. Classes exported by
-`rmtpy.simulations` supply the remaining six families and their run,
-load and plot helpers.
+Use `rmtpy.api` for all eight entries in `api.EXPERIMENTS`. Each plan requires
+an ensemble, sequence and measurement settings. The six contact experiments
+take `contacts` and `multipliers`. Specify `coordinate="raw"` at measurement.
 
-| Simulation | Required scientific inputs | Main products |
+| Experiment | Fields | Additional inputs |
 | --- | --- | --- |
-| `"spectra"` | ensemble, sequence, indices | Complete levels, count maps, spacings, coefficients and powers |
-| `ResonanceStatisticsSimulation` | `compound`, `realizs` | Pole centers, widths, complex histogram, center form factors, Wigner delay and its correlations |
-| `PartialWidthsStatisticsSimulation` | `compound`, `width_indices`, `realizs` | Mean-scaled partial and total closed-state widths |
-| `delays` | Contact, energies, multipliers, draw indices | Packed Wigner–Smith matrices, proper delays and adjusted times |
-| `TransmissionCoefficientsSimulation` | `compound`, `channel_indices`, `correlation_indices`, `realizs` | Channel transmissions, all-channel Weisskopf estimate, zero-separation correlations |
-| `ScatteringCorrelationsSimulation` | `compound`, `correlation_indices`, `epsilon_over_gamma_w`, `realizs` | Complex correlations and cross-section fluctuation diagnostics, with optional absorption |
-| `ElasticEnhancementFactorSimulation` | `compound`, `realizs` | Connected-variance ratios at $`E=0`$ across an opening scan |
-| `"states"` | ensemble, sequence, indices, basis label, physical grid | Population rows, levels, paired reference and losses |
-
-A partial-width selector `(state, channel)` chooses $`\gamma_{na}`$;
-`(state,)` chooses $`\gamma_n`$. Selectors must be unique and in range.
-Resonances expose `raw_buffers`, `wgt_unfolded_buffers` and tuples of
-`var_unfolded_buffers`. Elastic enhancement holds its complete scan in `data`.
-Transmission and scattering correlations use the result mapping described next.
+| `spectra` | `energies` | Select the clock and window when estimating power |
+| `states` | `energies`, `populations` | `initial`, `times` |
+| `widths` | `energies`, `intensity` | `states`, `channels`, `totals` |
+| `resonances` | `poles` | Select an opening for a histogram or delay |
+| `transmission` | `amplitudes` | `energies`, optional `pairs` and `columns` |
+| `correlations` | `amplitudes` | Ordered `pairs`, `gaps` and their `units` |
+| `enhancement` | `amplitudes` | Directed channel pairs in `directions` |
+| `delays` | `packed` | Physical `energies` |
 
 ### Coupling sweeps
 
-Transmission and scattering correlations accept
-`coupling_multipliers`, defaulting to `(0.1, 1.0, 10.0)`. A multiplier $`m`$
-replaces $`W`$ by $`mW`$, so squared-coupling terms scale as $`m^2`$.
-The baseline `compound.couplings` remains the input profile. Supply a positive
-finite scalar or a nonempty one-dimensional collection of distinct positive
-finite values; `(1.0,)` requests a single strength.
-
-Each strength receives all `realizs` draws. Within a realization, the strengths
-share the closed Hamiltonian, eigensystem, and baseline reaction matrices.
-Their statistical errors are consequently correlated. Strengths are processed
-sequentially through a reusable channel-space workspace; accumulators grow
-with the number of strengths, while individual realizations are discarded.
-
-`simulation.results` is a read-only mapping keyed by multiplier, in input
-order. Its values expose:
-
-| Family | Fields of `simulation.results[m]` |
-| --- | --- |
-| Transmission | `transmission_data`, `weisskopf_data`, `correlation_data` |
-| Scattering correlations | `data` |
-
-`delays` uses an indexed plan.
+A multiplier $`m`$ replaces $`W`$ by $`mW`$, so squared-coupling terms
+scale as $`m^2`$. Strengths share each draw. The saved rows retain their
+dependence for paired analysis. This example estimates proper delays.
 
 ```python
 import numpy as np
@@ -910,10 +883,6 @@ histogram = api.estimate(
 print(histogram.values["mean"])
 ```
 
-Execution metadata separates sampling and reference calculations. Transmission
-and scattering-correlation runs record `monte_carlo_seconds`,
-`transmission_theory_seconds_by_multiplier`, and `theory_seconds_by_multiplier`.
-
 ### Delay histograms and overlays
 
 `edges` specifies positive increasing bin boundaries. Bins include their
@@ -936,13 +905,9 @@ The overlay uses separate logarithmic right axes.
 
 ### Transmission predictions
 
-Transmission and zero-separation correlations are sampled at **27 equally
-spaced physical energies** across the ensemble density's plotting range.
-A separate **401-point grid** resolves the theoretical transmission and
-Weisskopf curves. `channel_indices` selects which individual transmissions
-are saved; every open channel enters the scattering calculation and the
-Weisskopf sum. Correlation quadruples select $`C_{ab;cd}(0;E)`$ on the same
-measurement grid.
+Supply the measurement energies and any zero-gap correlation quadruples.
+The opening index selects a strength for prediction. Individual channel
+transmissions and the all-channel Weisskopf sum share the physical opening.
 
 The deterministic prediction uses a covariance operator for the Hamiltonian
 and the actual opening matrix. For SYK and Poisson it uses a
@@ -995,8 +960,7 @@ auxiliary scalar) precompute covariance and channel-contraction maps; larger
 block problems apply these maps without storing a dense operator. Starting
 guesses have a separate 8 MiB storage budget. Each prediction saves its grid,
 model identifier, mean scattering amplitudes, backend, and convergence
-diagnostics. Loading and plotting use these saved values. Aggregation requires
-matching saved transmission references and reuses them.
+diagnostics. Loading and plotting use these saved values. Attach a prediction to the appropriate numerical parent.
 
 Transmission theory uses the actual contact matrix in both modes. The
 symmetry-preserving GOE/GSE opening uses the existing Clifford block solver in
@@ -1011,23 +975,15 @@ midpoint transmission prediction per coupling strength.
 Transmission figures show Monte Carlo points with one-standard-error bars.
 The theory label identifies the backend: “Self-consistent approx.,”
 “Finite-opening Gaussian approx.,” or “Semicircle optical theory.”
-Weisskopf figures show the dimensionless sum on a logarithmic vertical axis. An optional
-`resonance_statistics_manifest` imports a compatible raw resonance histogram
-and its saved normalization reference; exact matching theory nodes are reused.
+Weisskopf figures show the dimensionless sum on a logarithmic vertical axis. Use
+`api.compare_transmission` with explicit parent and comparison IDs.
 
 ### Correlation theory and enhancement scans
 
-`ScatteringCorrelationsSimulation` takes a strictly increasing
-`epsilon_over_gamma_w` grid starting at zero within `[0, 5.5]`.
-`theory_epsilon_over_gamma_w` is an independent grid covering the measurements;
-it defaults to 101 uniformly spaced base points with 50 additional points
-concentrated in the first 10% of the interval, for 151 total. The scattering
-notebooks use the same refined theory grid over `[0, 5.5]`, alongside 42
-uniformly spaced measurement points. Explicit theory grids are used unchanged.
-
-For each coupling multiplier, theoretical transmissions are prepared at the
-single `center_energy` before any sampling, even with `compute_theory=False`.
-The center defaults to the midpoint of the spectral support. With its local
+Use `units="energy"` for physical gaps, `"spacing"` for local level spacings
+or `"width"` for separations scaled by the predicted escape width. The last
+choice requires a verified placement before sampling.
+The center defaults to zero. For width units, with local
 spacing $`d(E)`$, the physical separation is
 $`\varepsilon=x\Gamma_{\mathrm W}(E)`$ where
 $`\Gamma_{\mathrm W}/d=\sum_cT_c/(2\pi)`$. Each coupling therefore has its
@@ -1039,7 +995,7 @@ zero or unrepresentable Weisskopf widths are rejected.
 These are stationary local bulk comparisons. Density and optical amplitudes
 must vary little across the probes; being inside the spectral support alone
 does not establish locality. All scales and references use the midpoint, never
-a separate transmission prediction at each shifted energy. `absorption=gamma`
+a separate transmission prediction at each shifted energy. `loss=gamma`
 adds $`i\gamma d/(4\pi)`$ to the probes. The horizontal Weisskopf escape
 width excludes this absorption contribution.
 
@@ -1048,15 +1004,8 @@ grids, theoretical transmission and escape-width references, physical separation
 and quadrature diagnostics. There is no theoretical-intercept normalization or
 normalization-reference selection.
 
-Full GOE/GUE integrations can be deferred and completed later. Pending-theory
-runs can render Monte Carlo-only figures; completing theory adds both comparison
-curves. Existing quadrature controls remain: `theory_inner_order=64`,
-`theory_atol=1e-7`, `theory_rtol=1e-6`, and automatic inner refinement by default.
-Zero is an ordinary theory-grid point; there are no separate zero-separation
-normalization integrations. Integration diagnostics remain separate from Monte
-Carlo errors; see [scattering accuracy](docs/scattering_accuracy.md).
-
-`jackknife_blocks=16` sets the block count for fluctuation diagnostics.
+Save GOE/GUE comparisons separately. Inspect quadrature diagnostics
+alongside the prediction. See [scattering accuracy](docs/scattering_accuracy.md).
 
 Theoretical inputs include all-channel transmissions and complex mean
 scattering amplitudes predicted for the given ensemble and opening. GOE/GUE
@@ -1068,41 +1017,12 @@ with arbitrary contacts. Numerical integration diagnostics are saved
 separately from Monte Carlo errors. The low-level
 `model.correlations(epsilon_over_d, correlation_indices, **options)` returns
 `CorrelationGridResult` values of shape `(components, separations)` and
-matching diagnostics. Simulation correlation arrays use the same component-first
-organization; `results[m].data.mean_s` contains all midpoint channel means.
+matching diagnostics. Inspect the recorded axes for indexed results.
 
-Elastic enhancement uses a separate scan and one `data` object. It requires
-at least two channels and defaults to `channel_pairs=((0, 1),)`. The simulation
-copies the coupling profile and normalizes its arithmetic mean to
-$`\sqrt{E_0}`$ before applying its multipliers. The default scan has **25
-logarithmically spaced multipliers from 0.1 to 10**, including 1.
-`theory_coupling_multipliers` supplies an independent dense theory grid;
-`ericson_t` controls the approximation's total-transmission grid.
-
-Enhancement is evaluated at zero energy without absorption. Coupling figures
-compare with full zero-separation GOE/GUE correlation ratios. Both transmission
-figures use $`\Lambda^{-1}\sum_c T_c(0;\lambda)`$, the channel average at zero
-energy as the coupling multiplier varies. Horizontal standard errors use the
-same normalization; stored statistics and `ericson_t` remain total transmissions.
-The full correlation curve retains coupling order, including branches with
-similar transmissions at different opening strengths. The separate Ericson
-comparison is restricted to $`\alpha\leq0`$;
-its GSE substitution is provisional. The form-factor enhancement comparison
-follows [Sokolov and Zhirov](https://arxiv.org/abs/1411.6211); it does not
-establish finite-SYK universality. The default enhancement tolerances are
-`theory_atol=1e-9` and `theory_rtol=1e-8`, with inner order 64.
-
-New runs precompute additional theory for the padded horizontal views, with and
-without uncertainty bars, in `elastic_enhancement_factor/plot_theory.npz`.
-Plotting fixes those limits before drawing the extended curves. Transmission
-limits are trimmed at the profile's reachable maximum; the full correlation
-ratio uses a small positive numerical endpoint when a margin reaches zero,
-where both variances vanish. The Ericson reference includes zero. The auxiliary
-archive also retains integration errors, accuracy diagnostics, and messages.
-Saved figures require no further theory evaluation. Existing archives without
-this file continue using their original saved support. For direct
-`ElasticEnhancementFactorPlot` use, pass the simulation's `plot_references`;
-custom horizontal limits must be within the precomputed support.
+For enhancement, supply at least two channels and an explicit strength scan.
+The form-factor enhancement comparison follows
+[Sokolov and Zhirov](https://arxiv.org/abs/1411.6211). Its applicability to a
+finite SYK system needs separate assessment.
 
 ### CDO spectral references
 
@@ -1119,56 +1039,40 @@ between single and double precision. Phases use binary64 energies. State
 rows retain the measured grid only. Use a new run for a different seed
 label or evolution grid.
 
-### Execution lifecycle and direct accumulation
+### Measured transmission
 
-Each simulation class in `rmtpy.simulations` permits one execution attempt.
-
-```text
-NEW ──► RUNNING ──► COMPLETE
-              └──► FAILED
-```
-
-Completion and failure are terminal. Saving and plotting require a complete
-simulation; plotting also requires its saved NPZ files. Iteration exposes a
-standalone simulation's `Data` objects in storage order; they are finalized
-after successful execution. Run helpers default to saving under `outputs/` with
-plotting disabled.
-
-For direct use of a data class, adding contributions invalidates derived
-statistics; call `compute_statistics()` after accumulation. Execution and
-aggregation finalize automatically. For example:
+This example saves the parent before computing a transmission estimate.
+The first estimator is corrected and the second is the plug-in estimate.
 
 ```python
+from tempfile import TemporaryDirectory
+
 import numpy as np
 
-from rmtpy.simulations.transmission_coefficients.transmission_coefficients import (
-    TransmissionCoefficientsData,
-)
+from rmtpy import api
+from rmtpy.ensembles import GOE
 
-transmission = TransmissionCoefficientsData.create(
-    energies=np.array([-0.5, 0.5]), channel_index=0,
+source = GOE(num_majoranas=8, seed=17)
+transmission_plan = api.plan(
+    source, "transmission", sequence=source.sequence,
+    measurements=dict(fields=("amplitudes",), coordinate="raw",
+                      contacts=np.eye(source.dimension, 2),
+                      multipliers=(1.0,), energies=(-0.5, 0.5)),
 )
-for amplitude in (0.4 + 0.1j, 0.5 + 0.2j, 0.6 + 0.25j):
-    transmission.add_scattering_diagonal(np.full(2, amplitude))
-transmission.compute_statistics()
-print(transmission.transmission_coefficients)
-print(transmission.transmission_coefficients_standard_error)
+with TemporaryDirectory() as store:
+    run = api.save(api.sample(transmission_plan, indices=range(1, 9), workers=1), store=store)
+    measured = api.estimate(run, statistic=dict(kind="transmission"), uncertainty="delete_draw")
+    estimate_id = api.attach(run, measured)
+    transmission = api.load(estimate_id, store=store)
+    print(transmission.values["T"][0], transmission.values["T_se"][0])
 ```
-
-This accumulator computes measured statistics. Its optional `theory_energies`
-argument defaults to the measurement grid; accumulation alone does not solve
-the transmission model. Realization fields use the abbreviation `realiz`,
-including `single_realiz_form_factor`, `realiz_feature_mean`,
-`realiz_cross_products`, and `occupied_realiz_counts`; the draw count is
-`realizs`.
 
 ## Statistical uncertainty
 
 ### Finite-sample corrections for scattering observables
 
 New scattering, transmission, and elastic-enhancement runs use corrected
-estimates in their primary result fields and plots. The previous estimates
-remain available in matching `*_plugin` fields. Affected archives from older
+estimates in their primary result fields and plots. Inspect the estimator axis for the matching plug-in values. Affected archives from older
 versions must be regenerated; there is no automatic conversion.
 
 Connected scattering correlations already use the unbiased sample covariance,
@@ -1297,56 +1201,15 @@ numerical arrays under `objects/<id>/`. Keep the referenced parent objects
 together. `api.load(id, store=store)` verifies the dependencies. An export
 with `selection="values_and_errors"` is a summary table.
 
-For the remaining families `save(root)` builds a path from the simulation
-and physical parameters, ending in a UTC timestamp.
-
-SYK directory names such as `SYK_4_even` encode both the interaction order
-`q` and parity, so there is no additional `q_4` directory. The complete
-ensemble parameters, including `q`, are retained in the manifest.
-
-PNGs are written by `plot()`. Result names identify their analysis:
-`weight_unfolded`, `variate_unfolded_degree_2`, or
-`gaussian_windowed_weight_unfolded`, for example. Compound paths identify
-`Nf` or `Lambda` according to the channel selector. Equal couplings use an
-`alpha_...` label; nonuniform profiles use a stable `couplingsID_...` hash.
-
-Numeric path tokens use `p` for positive or zero, `n` for negative, and `d`
-for the decimal point, with at most five decimal places: `p0`, `p1`, `n1`,
-`p0d31623`. Integer counts and indices retain ordinary notation. Alpha values
-within `1e-12` of zero are normalized to zero; an all-zero coupling vector
-has `alpha_ninf`. Timestamps use `YYYYMMDDTHHMMSSffffffZ`. These abbreviated
-labels do not reduce the precision of stored inputs or results.
-
-A coupling sweep shares one manifest and timestamp directory. Strengths
-occupy effective-alpha subfolders such as `alpha_n2`, `alpha_p0`, and
-`alpha_p2`, containing ordinary observable names. For example:
-`alpha_n2/scattering_correlations/scattering_correlations_data.npz`.
-Rounded-label collisions receive stable `_ID_<id>` suffixes; strengths
-with indistinguishable normalized alpha values are rejected.
-
-Scattering-correlation paths also record center energy, absorption, and
-inelastic selections. Complete measurement and theory grids, correlation
-indices, and jackknife settings live in the manifest and archives.
-Component plots are grouped under `indices_<a>_<b>_<c>_<d>`;
-long index labels use a count and hash. Ericson comparison filenames end
-in `_ericson_real_plot.png` or `_ericson_imag_plot.png`. Elastic enhancement
-has its own simulation and archive.
-
-The manifest records the class, constructor configuration, sequences,
-draw indices and fingerprints, dtypes, completion state, and timestamp.
-Each compressed NPZ contains the data-class identity, parameters,
-accumulators, and computed statistics. Loading uses `allow_pickle=False`
-and restores saved curves and errors without resampling. Current loaders
-require the corresponding current data fields, sweep layout, and channel
-model; incompatible older archives are not migrated automatically.
+Each numerical parent records its physical inputs, indexed draws, fingerprints,
+precision and statuses. Estimates and predictions have their own IDs.
+Keep the store and ID together. Historical NPZ files are outside this workflow.
 
 ### Plot controls and conventions
 
-`plot_<family>_simulation(directory=...)` loads a completed run and renders
-its figures beside the NPZ files. Saving over an existing run is rejected.
-Plotting also protects existing figures by default; helpers that expose
-`overwrite=True` permit deliberate regeneration. Theory completion has its
-own controlled replacement behavior, described below.
+Pass an estimate, its compatible predictions and a Matplotlib axis to
+`api.plot`. Save the figure separately. The following display conventions
+describe individual diagnostic views. Check the labels on the selected view.
 
 Plot titles identify the sampled ensemble, for example
 $`H \sim \mathrm{SYK}^{+}_{4}(16)`$ or
@@ -1426,62 +1289,25 @@ for absolute losses, or `"hs_excess"` and `"kl_excess"` for the respective
 empirical excesses. Pointwise errors refit the calibration and empirical
 baseline on matched deletions. They are descriptive at cusps or boundaries.
 
-## Theory completion and aggregation
+## Independent predictions and pooling
 
-### Completing deferred references
-
-Correlation and enhancement integrations can be substantially more expensive
-than accumulating Monte Carlo measurements. `compute_theory=False` allows
-transmission, scattering-correlation, elastic-enhancement, and resonance
-runs to save measurements while deferring their expensive correlation
-references. Deterministic transmissions, mean scattering amplitudes, and
-Weisskopf references needed during execution are still computed.
-
-Resonance runs require the local Weisskopf reference before sampling because
-it defines the saved pole-width normalization. Their `compute_theory` flag
-controls Wigner-delay correlation references only. An adaptive reference
-serves both width normalization and the complex-energy plot, and distributed
-workers share it. Once sampling begins, that normalization is immutable.
-
-For a saved run with pending theory:
+Reopen the numerical parent by ID and attach a comparison. If the calculation
+fails, the measured rows remain available for a retry. This example uses the
+transmission plan above.
 
 ```python
-from rmtpy.simulations import compute_simulation_theory
-
-completed = compute_simulation_theory("outputs/.../manifest.json")
+with TemporaryDirectory() as store:
+    parent_id = api.save(api.sample(transmission_plan, indices=[1, 2, 3], workers=1), store=store).id
+    parent = api.load(parent_id, store=store)
+    model = dict(law="self_consistent", opening=0)
+    comparison = api.predict(parent, model=model, reference=None)
+    prediction_id = api.attach(parent, comparison)
+    assert api.load(prediction_id, store=store).parent_id == parent_id
 ```
 
-The function fills the run's archives and refreshes its generated figures,
-preserving measured statistics, unfolding fits, RNG records, and the original
-timestamp. `replot=False` saves completed theory without rendering;
-`force=True` recomputes the deferrable integrations while preserving completed
-transmission and Weisskopf references. Otherwise, completed theory is reused.
+### Pooling disjoint runs
 
-`manifest.execution["theory_status"]` and `data.theory_computed` record
-correlation availability separately from Monte Carlo completion.
-`transmission_theory_status="complete"` records the required transmission
-phase; mixed data also store `transmission_theory_computed=True`.
-A completed numerical phase can still contain `NaN` predictions where the
-model or evaluator has no valid result; inspect its diagnostics.
-
-Calculation failures before persistence leave the saved measurements intact.
-Completed archives are staged and replaced one file at a time; this is not
-a transaction across the whole run directory. If rendering fails after
-calculation, the theory remains saved for a later plotting retry. Completion
-replaces only the run's generated figures, and an advisory lock prevents
-concurrent completion of the same run. It can run locally or inside a
-separately scheduled job.
-
-### Pooling independent runs
-
-For the six summary families call `aggregate(superfolder, compute_theory=None)`
-method on a directory whose immediate children are named
-`job_<integer>_outputs`. Each child must contain exactly one saved run of
-that family. Scientific settings and dtypes must match. Seeds, streams and
-realization counts may differ. Aggregation checks the numerical environment
-within each sequence and rejects overlapping index ranges for that sequence.
-
-For indexed spectra and states, combine verified rows before estimating.
+Continue the spectral sequence above and combine the disjoint rows before estimating.
 
 ```python
 with TemporaryDirectory() as store:
@@ -1491,23 +1317,14 @@ with TemporaryDirectory() as store:
     print(api.estimate(pooled, statistic=request, uncertainty="delete_draw").connected)
 ```
 
-In the summary families the returned simulation is complete. Its realization count is the sum of
-worker counts, and its curves and errors are calculated from pooled counts,
-moments, and covariance summaries. Between-worker mean differences enter
-the uncertainty calculation. The manifest records contributing directories,
-job indices, realization counts, completion times, and seeds.
-
-For families with deferred theory, `compute_theory` can override the pooled
-run's completion policy. Without an override, source policies must agree.
-Compatible completed references can be reused; theoretical curves are never
-averaged. Diagnostics depending on measurements use pooled statistics, and
-width data must retain a compatible normalization reference.
+To add an independent sequence, sample the same measurement with a distinct
+seed or stream. Pooling checks the measurement and rejects duplicate draws.
 
 ## Slurm jobs
 
 The top-level `slurm` package validates a scientific configuration locally
 and generates a batch script. Independent workers draw Hamiltonians, save
-their summaries, and a coordinator merges the results and plots once.
+their rows, and a coordinator verifies and merges the results.
 This four-task spectral job divides eight draws evenly across the workers.
 
 ```bash
@@ -1561,42 +1378,24 @@ Mappings accept JSON or Python-literal syntax. Ensemble aliases are `N`
 for `num_majoranas`, `J` for `interaction_strength`, `max_degree` for
 `max_spectral_polynomial_degree`, and `parity` for `is_even_parity`.
 
-Supply family options through `--simulation-args`:
+Use the experiment names in [Families and result access](#families-and-result-access)
+for `--simulation`. For `spectra` the measurement is fixed and `--simulation-args`
+takes the power settings, including `times` for plotting. For the other seven
+experiments supply the corresponding measurement dictionary. Use a `histogram`
+for width or delay plots and `power` for a resonance power plot.
 
-| `--simulation` | Required arguments and useful optional controls |
-| --- | --- |
-| `spectra` | Complete indexed levels. Plotting requires `times` and accepts `coordinate`, `degree` and `window` |
-| `resonance-statistics` | Optional window fraction, width support/bin count, center energy, separation grids, jackknife count, and theory controls |
-| `partial-widths-statistics` | `width_indices`, e.g. `[[0, 0], [0]]` |
-| `delays` | `fields=["packed"]`, raw coordinate, contacts, multipliers and energies. Plot with a histogram containing an observable and positive edges |
-| `transmission-coefficients` | `channel_indices`, `correlation_indices`; optional sweep, theory controls, and resonance manifest |
-| `scattering-correlations` | `correlation_indices`, `epsilon_over_gamma_w`; optional sweep, center energy, absorption, inelastic selections, grids, jackknife count, and theory controls |
-| `elastic-enhancement-factor` | Optional channel pairs, coupling and theory scans, `ericson_t`, jackknife count, and theory controls |
-
-The CLI supports these seven standalone families. CDO is a Python workflow. Local generation constructs
-the scientific objects and checks their constructor inputs. Validations that
-require lazily built matrices or numerical execution can still fail in a worker.
-The ensemble requires an explicit master seed. The job specifies a total
-through `--realizs` or a list of global indices through `--indices`. Workers
-receive balanced slices of the sorted indices. Empty ranks return a receipt.
-
-Each worker samples every requested coupling strength for its assigned draws.
-Aggregation checks coverage and pools strengths separately. Resonance workers
-share the prepared Weisskopf reference. Workers leave expensive correlation integrations
-to the merge. The master `compute_theory` policy determines whether the merge
-finishes them or leaves the combined run ready for a separate theory job.
-For example, transmission arguments can include:
-
-```text
-{'channel_indices': [0], 'correlation_indices': [[0, 0, 0, 0]], 'compute_theory': False}
-```
+Supply an explicit master seed and a total through `--realizs` or a list of
+global indices through `--indices`. A `--prefix` run ID in `--directory` with
+`--realizs` selects just the next draws. Pool the saved tail with the prefix
+for the full sample. Workers receive balanced slices of sorted indices.
+Empty ranks return a receipt. Attach optional predictions separately.
 
 Submit from the repository root: the generated script changes to
 `$SLURM_SUBMIT_DIR` and imports the source packages there. Any selected conda
 environment must be activatable in the batch shell.
 
 The batch script prepares a workspace, launches workers with `srun`, waits
-for completion, and merges their saved summaries. Temporary worker data live
+for completion, and merges their saved observations. Temporary worker data live
 under `<directory>/.rmtpy-slurm/$SLURM_JOB_ID`; they are removed after the
 combined run and requested figures succeed, and retained on failure.
 
@@ -1647,7 +1446,9 @@ diagnostics before increasing the calculation.
 rmtpy/
 ├── ensembles/       # Gaussian, BdG, Poisson, and SYK Hamiltonians
 ├── compounds/       # channel construction and open-system streams
-├── simulations/     # measurements, uncertainty, persistence, and plots
+├── families/        # measurements and family statistics
+├── api.py           # indexed operations
+├── store.py         # verified runs and attachments
 ├── scattering.py    # deterministic scattering-correlation kernels
 ├── density.py       # reference and fitted densities, CDFs, interpolation
 ├── fermions.py      # sparse Majorana and complex-fermion algebra
@@ -1655,7 +1456,7 @@ rmtpy/
 ├── universal.py     # spacing, width, form-factor, and CDO references
 ├── grids.py         # numerical supports and grids
 ├── conversion.py    # structured physical-source conversion
-├── serialization.py # JSON and NumPy archive encoding
+├── serialization.py # physical input encoding
 ├── naming.py        # paths and physical labels
 └── validators.py    # numerical input validation
 
@@ -1664,10 +1465,7 @@ tests/               # numerical and workflow checks
 assets/readme/       # retained figures shown above
 ```
 
-Simulation subpackages pair observable data with their plots. Shared
-statistics, unfolding, and time-scale utilities support the family-specific
-buffers. `base_simulation.py` manages execution and manifests;
-`base_plot.py` manages rendering. The [tests](tests/) cover numerical
+The [tests](tests/) cover numerical
 identities, reference comparisons, persistence, plotting, and aggregation.
 The [scientific validation note](docs/scientific_validation.md) gives the
 derivations, section-by-section evidence, reproduction command, and limits of

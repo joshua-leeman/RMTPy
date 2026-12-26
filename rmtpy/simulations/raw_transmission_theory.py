@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast, override
 
 import attrs
@@ -65,11 +64,6 @@ class RawTransmissionTheory(Data):
             ),
             num_open_channels=compound.num_open_channels,
         )
-
-    @property
-    @override
-    def to_path(self) -> Path:
-        return Path("complex_energy_histogram/raw_transmission_theory.npz")
 
     def set_prediction(self, prediction: TransmissionPrediction) -> None:
         if (

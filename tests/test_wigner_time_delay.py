@@ -13,7 +13,6 @@ from scipy.integrate import quad
 from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble
 from rmtpy.scattering import VWZ, EricsonCorrelation, GUECorrelation
-from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.resonance_statistics.wigner_time_delay import (
     WignerTimeDelayData,
@@ -32,6 +31,7 @@ from tests.support import (
     assert_line,
     build_compound,
     no_sampling,
+    roundtrip_arrays,
 )
 
 
@@ -165,8 +165,7 @@ class PoleDelayTests(unittest.TestCase):
             / 2,
         )
         with tempfile.TemporaryDirectory() as root:
-            data.save(directory=root)
-            assert_data_equal(self, data, Data.load(Path(root) / data.to_path))
+            assert_data_equal(self, data, roundtrip_arrays(data, root))
 
 
 class DelayCorrelationStatisticsTests(unittest.TestCase):
@@ -209,8 +208,7 @@ class DelayCorrelationStatisticsTests(unittest.TestCase):
         )
         np.testing.assert_allclose(merged.standard_error, data.standard_error)
         with tempfile.TemporaryDirectory() as root:
-            data.save(directory=root)
-            assert_data_equal(self, data, Data.load(Path(root) / data.to_path))
+            assert_data_equal(self, data, roundtrip_arrays(data, root))
 
     def test_undefined_normalization_and_single_realization(self):
         data = correlation_data()
@@ -436,7 +434,7 @@ class DelayPlotTests(PlotTestCase):
                     values, errors = data.mean_delay.copy(), data.standard_error.copy()
                     plot = WignerTimeDelayPlot(
                         data=data,
-                        context=sim.manifest,
+                        context=sim.compound,
                         show_uncertainty=show,
                         xlim=(-0.1, 0.1) if negative == "outside" else (),
                     )
@@ -460,7 +458,7 @@ class DelayPlotTests(PlotTestCase):
                     np.testing.assert_array_equal(data.mean_delay, values)
                     np.testing.assert_array_equal(data.standard_error, errors)
         for limits in ((-2.0, 60.0), (1.0, 60.0)):
-            plot = WignerTimeDelayPlot(data=data, context=sim.manifest, ylim=limits)
+            plot = WignerTimeDelayPlot(data=data, context=sim.compound, ylim=limits)
             with (
                 tempfile.TemporaryDirectory() as root,
                 patch.object(
@@ -482,7 +480,7 @@ class DelayPlotTests(PlotTestCase):
         data.compute_statistics()
         for show in (True, False):
             plot = WignerTimeDelayPlot(
-                data=data, context=sim.manifest, show_uncertainty=show
+                data=data, context=sim.compound, show_uncertainty=show
             )
             with patch.object(Plot, "finish_plot"):
                 plot.plot("unused")
@@ -505,7 +503,7 @@ class DelayPlotTests(PlotTestCase):
             self.assertGreaterEqual(plot.ylim[-1], np.max(data.reference_mean_delay))
             self.assertIn("Wigner", plot.axes.title)
         custom = WignerTimeDelayPlot(
-            data=data, context=sim.manifest, xlim=(-0.3, 0.3), ylim=(0.0, 2.0)
+            data=data, context=sim.compound, xlim=(-0.3, 0.3), ylim=(0.0, 2.0)
         )
         custom.set_derived_attributes()
         np.testing.assert_allclose(
@@ -524,7 +522,7 @@ class DelayPlotTests(PlotTestCase):
         paths = []
         for comparison in ("universal", "ericson"):
             plot = WignerTimeDelayCorrelationsPlot(
-                data=data, context=sim.manifest, comparison=comparison
+                data=data, context=sim.compound, comparison=comparison
             )
             with patch.object(Plot, "finish_plot"):
                 plot.plot("unused")

@@ -1,13 +1,14 @@
 from . import sampling
 from .draws import Sequence, draw
 from .families import spectra
-from .plans import capacity, plan
+from .plans import EXPERIMENTS, capacity, plan
 from .presentation import export, plot
 from .records import Result, Run, StagedSample
 from .sampling import sample
 from .store import _verify_run, attach, check_reference, load, pool, save
 
 __all__ = [
+    "EXPERIMENTS",
     "Sequence",
     "plan",
     "capacity",

@@ -28,6 +28,23 @@ from .records import (
     WidthPlan,
 )
 
+SWEEPS = ("correlations", "enhancement")
+_PLAN_TYPES = {
+    "spectra": Plan,
+    "states": Plan,
+    "delays": DelayPlan,
+    "widths": WidthPlan,
+    "resonances": ResonancePlan,
+    "transmission": TransmissionPlan,
+    **dict.fromkeys(SWEEPS, SweepPlan),
+}
+
+
+EXPERIMENTS = tuple(_PLAN_TYPES)
+CONTACT_EXPERIMENTS = tuple(
+    name for name, plan_type in _PLAN_TYPES.items() if issubclass(plan_type, ContactPlan)
+)
+
 
 def normal_scale(law: str, radius: float, dimension: int) -> float:
     components = 1 if law in ("GOE", "BdGD") else 2
@@ -500,6 +517,8 @@ def plan(
     measurements: Mapping,
     _prepared_id: str | None = None,
 ) -> Plan:
+    if experiment not in EXPERIMENTS:
+        raise ValueError(f"Unknown experiment {experiment!r}")
     if not isinstance(sequence, Sequence):
         raise TypeError("An explicit sequence is required")
     if experiment == "delays" and isinstance(ensemble, np.ndarray):
@@ -515,16 +534,9 @@ def plan(
     required = {"fields", "coordinate"}
     optional = set()
     settings = {}
-    if experiment in (
-        "delays",
-        "widths",
-        "resonances",
-        "transmission",
-        "correlations",
-        "enhancement",
-    ):
+    if experiment in CONTACT_EXPERIMENTS:
         required.update(("contacts", "multipliers"))
-    if experiment in ("correlations", "enhancement"):
+    if experiment in SWEEPS:
         optional.update(
             (
                 "center",
@@ -564,14 +576,7 @@ def plan(
             tile=measurements.get("tile", 128),
             evolution=measurements.get("evolution", "native"),
         )
-    if experiment in (
-        "delays",
-        "widths",
-        "resonances",
-        "transmission",
-        "correlations",
-        "enhancement",
-    ):
+    if experiment in CONTACT_EXPERIMENTS:
         from .contacts import prepare
 
         profile = measurements["contacts"]
@@ -596,7 +601,7 @@ def plan(
             contact_record=_contact_record(contacts),
             multipliers=tuple(map(float, multipliers)),
         )
-        if experiment in ("correlations", "enhancement"):
+        if experiment in SWEEPS:
             settings.update(
                 _sweep(
                     experiment,
@@ -641,14 +646,7 @@ def plan(
                 channels=tuple(measurements["channels"]),
                 totals=measurements["totals"],
             )
-    plan_type = {
-        "delays": DelayPlan,
-        "widths": WidthPlan,
-        "resonances": ResonancePlan,
-        "transmission": TransmissionPlan,
-        "correlations": SweepPlan,
-        "enhancement": SweepPlan,
-    }.get(experiment, Plan)
+    plan_type = _PLAN_TYPES[experiment]
     spec = plan_type(
         sequence=replace(sequence, generation=generation),
         experiment=experiment,

@@ -90,11 +90,6 @@ def indices_label(
     return label
 
 
-def insert_underscores(string: str, /) -> str:
-    string = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", string)
-    return re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", string)
-
-
 def to_latex(instance: attrs.AttrsInstance, /, *, latex_name: str = "") -> str:
     latex_str = "$" + latex_name
     for label, attr in attrs.fields_dict(type(instance)).items():

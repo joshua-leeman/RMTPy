@@ -40,25 +40,6 @@ def source_parameters(instance: attrs.AttrsInstance, /) -> dict[str, object]:
     }
 
 
-def is_source_dict(_inst: object, _attr: object, configuration: object) -> None:
-    if not isinstance(configuration, dict):
-        raise TypeError("`configuration` must be a dict.")
-
-    mapping = cast(dict[object, object], configuration)
-    for key, item in mapping.items():
-        if not isinstance(key, str):
-            raise TypeError("`configuration` keys must be strings.")
-        if isinstance(item, str):
-            continue
-        if not isinstance(item, dict):
-            raise TypeError("`configuration` values must be strings or dicts.")
-
-        nested = cast(dict[object, object], item)
-        for nested_key in nested:
-            if not isinstance(nested_key, str):
-                raise TypeError("`configuration` nested keys must be strings.")
-
-
 def canonicalize_source_dict(
     source: SourceDict,
     /,

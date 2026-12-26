@@ -445,7 +445,7 @@ class StateWorkers(unittest.TestCase):
             del settings[field]
             with self.subTest(field=field), self.assertRaises(ValueError):
                 request(self.store, simulation_arguments=settings)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(TypeError, "compound"):
             request(self.store, compound={})
         self.assertFalse(self.store.exists())
 

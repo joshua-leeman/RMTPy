@@ -5,8 +5,6 @@ import numpy as np
 from rmtpy import api
 from rmtpy.families import resonances
 from rmtpy.families.pole_statistics import local_widths
-from rmtpy.serialization import json_value
-from rmtpy.simulations import SimulationManifest
 from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
     ComplexEnergyHistogram,
     ComplexEnergyHistogramPlot,
@@ -84,16 +82,8 @@ def compare_payload(test, expected, loaded):
 def plot_data(*, compound=None, realizs=3, max_degree=0, fill=False):
     c = build_compound(max_degree=max_degree) if compound is None else compound
     e = c.ensemble
-    context = SimulationManifest(
-        configuration=dict(
-            type="Resonances", parameters=dict(compound=json_value(c), realizs=realizs)
-        ),
-        rng={},
-        dtype={},
-    )
     raw = SimpleNamespace(
         compound=c,
-        manifest=context,
         centers=ResonanceHistogram.create_raw(resonance_density=c.resonance_density),
         widths=WidthHistogram.create_raw(support=(0.0, 10.0), num_bins=200),
         complex=ComplexEnergyHistogram.create_raw(),
@@ -157,4 +147,4 @@ def figure_examples():
     ):
         if not item.statistics_computed:
             item.compute_statistics()
-        yield cls(data=item, context=f.manifest)
+        yield cls(data=item, context=f.compound)

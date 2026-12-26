@@ -134,7 +134,7 @@ class PlotNotationTests(PlotTestCase):
                             data = resonance.centers
                             data.histogram[:] = peak / scale
                             plot = ResonanceHistogramPlot(
-                                data=data, context=resonance.manifest, ylim=limits
+                                data=data, context=resonance.compound, ylim=limits
                             )
                         else:
                             _, ax = plt.subplots()
@@ -236,7 +236,7 @@ class PlotNotationTests(PlotTestCase):
         from tests.resonance_support import plot_data
 
         simulation = plot_data()
-        plot = WignerTimeDelayPlot(data=simulation.delay, context=simulation.manifest)
+        plot = WignerTimeDelayPlot(data=simulation.delay, context=simulation.compound)
         with patch.object(Plot, "finish_plot"):
             plot.plot("unused")
         self.assertEqual(plot.ax.lines[0].get_color(), "#0072B2")

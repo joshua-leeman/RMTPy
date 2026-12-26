@@ -12,7 +12,7 @@ import numpy as np
 from rmtpy import api, sampling
 from rmtpy.draws import draw_index, unsigned
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, ManyBodyEnsemble, Poisson
-from rmtpy.plans import validate_capacity
+from rmtpy.plans import CONTACT_EXPERIMENTS, SWEEPS, validate_capacity
 from rmtpy.power import window_spec
 from rmtpy.records import Plan, Run
 from rmtpy.sampling import ordered_indices, partition
@@ -98,8 +98,6 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
     ),
 }
 
-SWEEPS = ("correlations", "enhancement")
-CONTACT_EXPERIMENTS = ("delays", "resonances", "widths", "transmission", *SWEEPS)
 for experiment in SWEEPS:
     required = {"fields", "coordinate", "contacts", "multipliers"}
     SIMULATION_ARGUMENTS[experiment] = (
@@ -228,6 +226,7 @@ class SpectralRequest:
     indices: tuple[int, ...] = attrs.field(converter=tuple)
     realizs: int
     plan_id: str
+    prefix: str | None
 
     def plan(self) -> Plan:
         ensemble = _build_ensemble(self.ensemble)
@@ -240,6 +239,12 @@ class SpectralRequest:
         if plan.id != self.plan_id:
             raise ValueError("Spectral plan does not match its generation law.")
         return plan
+
+    def validate_prefix(self, store) -> None:
+        if self.prefix is not None and self.indices != tuple(
+            _tail(store, self.prefix, self.plan(), self.realizs)
+        ):
+            raise ValueError("Continuation indices must follow the named prefix.")
 
 
 def _state_plan(ensemble: ManyBodyEnsemble, measurements: dict) -> Plan:
@@ -300,7 +305,6 @@ def _tail(store, prefix: str, plan: Plan, count: int) -> range:
 class ContactRequest(SpectralRequest):
     experiment: str
     measurements: dict
-    prefix: str | None
 
     def plan(self):
         if self.experiment not in CONTACT_EXPERIMENTS:
@@ -318,12 +322,6 @@ class ContactRequest(SpectralRequest):
             _prepared_id=self.plan_id,
         )
 
-    def validate_prefix(self, store):
-        if self.prefix is not None and self.indices != tuple(
-            _tail(store, self.prefix, self.plan(), self.realizs)
-        ):
-            raise ValueError("Continuation indices must follow the named prefix.")
-
 
 @attrs.frozen(kw_only=True, weakref_slot=False)
 class StateRequest(SpectralRequest):
@@ -331,7 +329,6 @@ class StateRequest(SpectralRequest):
     basis: str
     time_unit: str
     precision: str
-    prefix: str | None
 
     def plan(self) -> Plan:
         plan = _state_plan(_build_ensemble(self.ensemble), self.measurements)
@@ -345,12 +342,6 @@ class StateRequest(SpectralRequest):
         ):
             raise ValueError("State request differs from its bound plan.")
         return plan
-
-    def validate_prefix(self, store) -> None:
-        if self.prefix is not None and self.indices != tuple(
-            _tail(store, self.prefix, self.plan(), self.realizs)
-        ):
-            raise ValueError("Continuation indices must follow the named prefix.")
 
 
 @attrs.frozen(kw_only=True, eq=True, weakref_slot=False)
@@ -488,7 +479,6 @@ class ScientificSpec:
         *,
         simulation: str,
         ensemble: Mapping[str, object],
-        compound: Mapping[str, object] | None = None,
         simulation_arguments: Mapping[str, object],
         realizs: int | None = None,
         indices: Sequence[int] | None = None,
@@ -510,12 +500,8 @@ class ScientificSpec:
             raise ValueError(f"Missing simulation arguments: `{tuple(sorted(missing))}`.")
         if (realizs is None) == (indices is None):
             raise ValueError("Specify either the total realizs or explicit indices.")
-        if prefix is not None and (
-            simulation_name not in ("states", *CONTACT_EXPERIMENTS) or indices is not None
-        ):
-            raise ValueError(
-                "Use a saved prefix with states or a contact measurement and an additional count."
-            )
+        if prefix is not None and indices is not None:
+            raise ValueError("Specify an additional count with a saved prefix.")
         if indices is None:
             validate_positive_integer(realizs, label="realizs")
             realizs = draw_index(realizs)
@@ -528,8 +514,6 @@ class ScientificSpec:
 
         ensemble_instance = _build_ensemble(ensemble)
         if simulation_name in CONTACT_EXPERIMENTS:
-            if compound is not None:
-                raise ValueError("Supply realized contacts in the measurement")
             plot_arguments = arguments.pop(
                 "histogram" if simulation_name in ("widths", "delays") else "power", {}
             )
@@ -599,8 +583,6 @@ class ScientificSpec:
                 plot_arguments=plot_arguments,
             )
         if simulation_name == "states":
-            if compound is not None:
-                raise ValueError("States do not accept a compound input.")
             plan = _state_plan(ensemble_instance, arguments)
             validate_capacity(plan, workers=1, count=realizs)
             if prefix is not None:
@@ -630,8 +612,6 @@ class ScientificSpec:
                 plot=plot,
             )
         if simulation_name == "spectra":
-            if compound is not None:
-                raise ValueError("Spectra do not accept a compound input.")
             plan = api.plan(
                 ensemble_instance,
                 "spectra",
@@ -639,7 +619,10 @@ class ScientificSpec:
                 measurements={"coordinate": "raw", "fields": ("energies",)},
             )
             validate_capacity(plan, workers=1, count=realizs)
+            if prefix is not None:
+                indices = _tail(directory, prefix, plan, realizs)
             request = SpectralRequest(
+                prefix=prefix,
                 ensemble=dict(ensemble),
                 indices=indices if indices is not None else range(1, realizs + 1),
                 realizs=realizs,

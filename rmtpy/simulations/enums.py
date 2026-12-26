@@ -15,10 +15,3 @@ class UnfoldingTypes(FunctionalStringEnum):
     RAW = "raw"
     WEIGHT = "weight"
     VARIATE = "variate"
-
-
-class ExecutionState(FunctionalStringEnum):
-    NEW = "new"
-    RUNNING = "running"
-    COMPLETE = "complete"
-    FAILED = "failed"

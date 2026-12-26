@@ -12,7 +12,6 @@ from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble
 from rmtpy.ensembles import GSE
 from rmtpy.families.pole_statistics import local_widths
-from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.raw_transmission_theory import RawTransmissionTheory
 from rmtpy.simulations.resonance_statistics.complex_energy_histogram import (
@@ -25,7 +24,6 @@ from rmtpy.theory.transmission_prediction import (
 from tests.resonance_support import compare_payload, estimate, plot_data, saved
 from tests.support import (
     PlotTestCase,
-    archive_fields,
     assert_data_equal,
     build_compound,
     histogram_counts,
@@ -165,23 +163,27 @@ class ComplexEnergyHistogramPersistenceTests(unittest.TestCase):
             )
 
     def test_legacy_and_incompatible_archives_are_rejected(self) -> None:
-        for unfolding, _degree in (("raw", None),):
-            histogram = ComplexEnergyHistogram.create_raw()
-            with tempfile.TemporaryDirectory() as root:
-                histogram.save(directory=root)
-                archive = Path(root) / histogram.to_path
-                original = archive_fields(archive)
-                opposite = "unfolded" if unfolding == "raw" else "local_mean_spacing"
-                for normalization in (None, "spectral_radius", "unrecognized", opposite):
-                    with self.subTest(unfolding=unfolding, normalization=normalization):
-                        payload = original.copy()
-                        if normalization is None:
-                            del payload["width_normalization"]
-                        else:
-                            payload["width_normalization"] = np.array(normalization)
-                        np.savez_compressed(archive, allow_pickle=False, **payload)
-                        with self.assertRaises(ValueError):
-                            Data.load(archive)
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as root:
+            run = saved(root)
+            histogram = estimate(
+                run, "complex_histogram", edges=[-1.0, 1.0], width_edges=[1e-8, 1e8]
+            )
+            key = api.attach(run, histogram)
+            for normalization in (None, "spectral_radius", "unrecognized", "unfolded"):
+                with self.subTest(normalization=normalization):
+                    details = dict(histogram.details)
+                    if normalization is None:
+                        del details["width_normalization"]
+                    else:
+                        details["width_normalization"] = normalization
+                    with self.assertRaisesRegex(ValueError, "local mean spacings"):
+                        api.attach(
+                            run,
+                            replace(histogram, details=details, calculation_digest=None),
+                        )
+                    compare_payload(self, histogram, api.load(key, store=root))
 
     def test_incompatible_merge_and_restore_leave_target_unchanged(self) -> None:
         target = ComplexEnergyHistogram.create_raw()
@@ -219,7 +221,7 @@ class ComplexEnergyHistogramPlotTests(PlotTestCase):
         )
         return ComplexEnergyHistogramPlot(
             data=histogram,
-            context=simulation.manifest,
+            context=simulation.compound,
             raw_theory=theory,
             show_uncertainty=False,
         )
@@ -448,7 +450,7 @@ class ComplexEnergyHistogramPlotTests(PlotTestCase):
                     plot_class = ComplexEnergyHistogramPlot
                     plot = plot_class(
                         data=histogram,
-                        context=simulation.manifest,
+                        context=simulation.compound,
                         show_uncertainty=show_uncertainty,
                     )
                     with patch.object(Plot, "finish_plot"):

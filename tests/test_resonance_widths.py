@@ -14,7 +14,6 @@ from rmtpy import api
 from rmtpy.compounds import PoissonCompoundEnsemble
 from rmtpy.ensembles import Poisson
 from rmtpy.families.pole_statistics import local_widths
-from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
     ResonanceHistogram,
@@ -40,6 +39,7 @@ from tests.support import (
     PlotTestCase,
     assert_data_equal,
     build_compound,
+    roundtrip_arrays,
 )
 
 
@@ -90,8 +90,7 @@ class WeisskopfInterpolationTests(unittest.TestCase):
         np.testing.assert_allclose(reference.interpolator()(x), expected, rtol=2e-3)
         self.assertTrue(np.isnan(reference.interpolator()(np.array([2 * radius]))[0]))
         with tempfile.TemporaryDirectory() as root:
-            reference.save(directory=root)
-            loaded = WeisskopfReference.load(Path(root) / reference.to_path)
+            loaded = roundtrip_arrays(reference, root)
             assert_data_equal(self, reference, loaded)
 
     def test_refinement_limit_fails_before_sampling(self):
@@ -218,8 +217,7 @@ class WidthPDFStatisticsTests(unittest.TestCase):
                 getattr(data, name), getattr(merged, name), atol=1e-15
             )
         with tempfile.TemporaryDirectory() as root:
-            data.save(directory=root)
-            assert_data_equal(self, data, Data.load(Path(root) / data.to_path))
+            assert_data_equal(self, data, roundtrip_arrays(data, root))
 
     def test_one_realization_error_is_unavailable_and_atoms_are_counted(self):
         data = WidthHistogram.create_raw()
@@ -329,7 +327,7 @@ class ResonancePDFPlotTests(PlotTestCase):
         for limits in (None, (0.0, 3.0), (0.2, 3.3)):
             plot = WidthHistogramPlot(
                 data=data,
-                context=simulation.manifest,
+                context=simulation.compound,
                 dpi=60,
                 xlim=limits or (0.0, 5.0),
             )
@@ -361,7 +359,7 @@ class ResonancePDFPlotTests(PlotTestCase):
                 np.concatenate((np.array([1.0]), np.full(100, 8.0)))
             )
         data.compute_statistics()
-        plot = WidthHistogramPlot(data=data, context=simulation.manifest)
+        plot = WidthHistogramPlot(data=data, context=simulation.compound)
         plot.set_derived_attributes()
         self.assertLess(plot.ylim[1], 2.0)
         self.assertGreater(data.histogram.max(), 10.0)
@@ -377,7 +375,7 @@ class ResonancePDFPlotTests(PlotTestCase):
         data = simulation.widths
         data.add_histogram_contribution(np.array([0.2, 1.0]))
         data.compute_statistics()
-        plot = WidthHistogramPlot(data=data, context=simulation.manifest)
+        plot = WidthHistogramPlot(data=data, context=simulation.compound)
         with patch.object(Plot, "finish_plot"):
             plot.plot("unused")
         self.assertFalse(plot.ax.lines)
@@ -390,7 +388,7 @@ class ResonancePDFPlotTests(PlotTestCase):
         for show in (True, False):
             plot = WidthHistogramPlot(
                 data=simulation.widths,
-                context=simulation.manifest,
+                context=simulation.compound,
                 show_uncertainty=show,
             )
             with patch.object(Plot, "finish_plot"):
@@ -423,7 +421,7 @@ class ResonancePDFPlotTests(PlotTestCase):
                 data.compute_statistics()
                 plot = cls(
                     data=data,
-                    context=simulation.manifest,
+                    context=simulation.compound,
                     show_uncertainty=show,
                 )
                 with patch.object(Plot, "finish_plot"):

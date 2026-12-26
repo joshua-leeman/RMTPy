@@ -5,16 +5,11 @@ import unittest
 import warnings
 from pathlib import Path
 
-import attrs
 import numpy as np
 
 from rmtpy import api
 from rmtpy.scattering import AccuracyStatus
-from rmtpy.simulations.base_data import Data
-from rmtpy.simulations.theory_lifecycle import (
-    _copy_theory_fields,
-    theory_fields,
-)
+from tests.support import roundtrip_arrays
 from tests.test_deterministic_scattering_theory import comparison, measured
 from tests.test_wigner_time_delay import correlation_data
 from tests.transmission_support import predict, retained, saved
@@ -35,17 +30,13 @@ class SavedScatteringAccuracyTests(unittest.TestCase):
             )
         ]
         self.assertTrue(names)
-        for name in names:
-            self.assertIn(name, theory_fields(data))
         with tempfile.TemporaryDirectory() as directory:
-            data.save(directory=directory)
-            restored = Data.load(Path(directory) / data.to_path)
+            restored = roundtrip_arrays(data, directory)
         for name in names:
             np.testing.assert_array_equal(getattr(restored, name), getattr(data, name))
-        target = attrs.evolve(data)
-        _copy_theory_fields(target, data, theory_fields(data))
-        for name in names:
-            np.testing.assert_array_equal(getattr(target, name), getattr(data, name))
+            self.assertFalse(
+                np.shares_memory(getattr(restored, name), getattr(data, name))
+            )
         restored.reset_statistics()
         for name in names:
             value = getattr(restored, name)

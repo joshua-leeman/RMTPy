@@ -207,13 +207,14 @@ class NamingTests(unittest.TestCase):
 
     def test_subdirectory_is_saved_separately_from_the_filename(self) -> None:
         data = Data(file_name="example", output_subdirectory="alpha_n1")
-        self.assertEqual(data.to_path, Path("alpha_n1/example/example_data.npz"))
+        from tests.resonance_support import saved
+
         with tempfile.TemporaryDirectory() as root:
-            data.save(directory=root)
-            restored = Data.load(Path(root) / data.to_path.parent)
-            self.assertEqual(restored.file_name, "example")
-            self.assertEqual(restored.output_subdirectory, "alpha_n1")
-            self.assertEqual(restored.to_path, data.to_path)
+            run = saved(Path(root) / data.output_subdirectory / data.file_name)
+            restored = api.load(run.id, store=run.store)
+            self.assertEqual(restored.store, Path(root).resolve() / "alpha_n1/example")
+            self.assertEqual(restored.id, run.id)
+            self.assertFalse(any(restored.store.rglob("*.npz")))
         for invalid in ("../other", "/absolute", "alpha_-1", "alpha_0.1"):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 _ = Data(output_subdirectory=invalid)

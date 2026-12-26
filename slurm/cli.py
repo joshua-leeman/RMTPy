@@ -87,7 +87,7 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
     )
     _ = parser.add_argument(
         "--prefix",
-        help="Saved state or contact measurement run ID in --directory. Schedule only the next --realizs draws.",
+        help="Saved measurement run ID in --directory. Schedule only the next --realizs draws.",
     )
     _ = parser.add_argument("--directory", "-dir", default="outputs")
     _ = parser.add_argument("--job-name")

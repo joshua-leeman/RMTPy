@@ -19,8 +19,8 @@ from rmtpy.theory.transmission_prediction import (
 from ...compounds import CompoundEnsemble
 from ...serialization import json_value
 from ..base_data import Data
-from ..base_simulation import physical_inputs
 from ..raw_transmission_theory import RawTransmissionTheory
+from ..realizations import physical_inputs
 
 WEISSKOPF_RTOL: float = 1e-3
 WEISSKOPF_FLOOR: float = 1e-12

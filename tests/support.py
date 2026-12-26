@@ -1,7 +1,7 @@
 import json
 import math
 import unittest
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import cast
@@ -19,7 +19,6 @@ from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE, SYK, ManyBodyEnsemble
 from rmtpy.simulations.base_data import Data
 
-type ArchiveArray = np.ndarray[tuple[int, ...], np.dtype[np.generic]]
 type FloatArray = np.ndarray[tuple[int, ...], np.dtype[np.floating]]
 type ComplexArray = np.ndarray[tuple[int, ...], np.dtype[np.complexfloating]]
 type FloatVector = np.ndarray[tuple[int], np.dtype[np.floating]]
@@ -137,9 +136,20 @@ def bounded_test_matrix(
     matrix[indices[1:], indices[:-1]] = off_diagonal
 
 
-def archive_fields(path: Path, /) -> dict[str, ArchiveArray]:
-    with cast(np.lib.npyio.NpzFile, np.load(path, allow_pickle=False)) as archive:
-        return {name: cast(ArchiveArray, archive[name]) for name in archive.files}
+def roundtrip_arrays(data: Data, directory: str) -> Data:
+    from copy import deepcopy
+
+    restored = deepcopy(data)
+    for field in attrs.fields(type(data)):
+        value = getattr(data, field.name)
+        if isinstance(value, np.ndarray):
+            path = Path(directory) / f"{field.name}.npy"
+            np.save(path, value, allow_pickle=False)
+            array = np.load(path, allow_pickle=False)
+            array.flags.writeable = value.flags.writeable
+            object.__setattr__(restored, field.name, array)
+    attrs.validate(restored)
+    return restored
 
 
 def json_mapping(text: str, /) -> dict[str, object]:
@@ -148,20 +158,6 @@ def json_mapping(text: str, /) -> dict[str, object]:
         raise TypeError("Expected a JSON object.")
 
     return cast(dict[str, object], value)
-
-
-def manifest_section(
-    mapping: Mapping[str, object],
-    *keys: str,
-) -> dict[str, object]:
-    for key in keys:
-        value = mapping[key]
-        if not isinstance(value, dict):
-            raise TypeError(f"Expected a mapping at `{key}`.")
-
-        mapping = cast(dict[str, object], value)
-
-    return cast(dict[str, object], mapping)
 
 
 def histogram_counts(

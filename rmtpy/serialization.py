@@ -1,6 +1,4 @@
 import base64
-import importlib
-import json
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -12,20 +10,6 @@ import numpy as np
 from .conversion import SourceDict, source_parameters
 
 TYPE_KEY: str = "__rmtpy_manifest_type__"
-
-
-def import_rmtpy_object(qualname: str, *, module_name: str) -> object:
-    if not module_name.startswith("rmtpy."):
-        raise ValueError(f"Module `{module_name}` is outside `rmtpy`.")
-
-    imported: object = importlib.import_module(module_name)
-    for token in qualname.split("."):
-        if token == "":
-            raise ValueError(f"Qualname `{qualname}` is malformed.")
-
-        imported = cast(object, getattr(imported, token))
-
-    return imported
 
 
 def source_dict(instance: attrs.AttrsInstance, /) -> SourceDict:
@@ -134,14 +118,6 @@ def json_value(value: object, /) -> object:
         return source_dict(value)
 
     raise TypeError(f"Unsupported value: {type(value).__name__}.")
-
-
-def json_value_serializer(
-    _instance: attrs.AttrsInstance,
-    _field: attrs.Attribute[object],
-    value: object,
-) -> object:
-    return json_value(value)
 
 
 def unwrap_json_value(value: object) -> object:
@@ -274,47 +250,3 @@ def unwrap_json_value(value: object) -> object:
         return bit_generator
 
     raise ValueError(f"Unknown manifest tag `{type_tag}`.")
-
-
-def numpy_savez_value(
-    value: object, /
-) -> np.ndarray[tuple[int, ...], np.dtype[np.generic]]:
-    if isinstance(value, dict):
-        value = json.dumps(
-            value,
-            allow_nan=False,
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-
-    if value is None:
-        return np.array(np.nan, dtype=np.float64)
-
-    if isinstance(value, bool | str | np.integer):
-        return np.array(value)
-
-    if isinstance(value, int):
-        return np.array(value, dtype=np.int64)
-
-    if isinstance(value, float):
-        return np.array(value, dtype=np.float64)
-
-    if isinstance(value, complex):
-        return np.array(value, dtype=np.complex128)
-
-    if isinstance(value, list | tuple):
-        value = [numpy_savez_value(val) for val in cast(Sequence[object], value)]
-        return np.asarray(value)
-
-    if isinstance(value, np.ndarray):
-        return value
-
-    raise TypeError(f"Unsupported value: {type(value).__name__}.")
-
-
-def numpy_savez_serializer(
-    _instance: attrs.AttrsInstance,
-    _field: attrs.Attribute[object],
-    value: object,
-) -> np.ndarray[tuple[int, ...], np.dtype[np.generic]]:
-    return numpy_savez_value(value)

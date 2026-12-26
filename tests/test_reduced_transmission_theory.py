@@ -5,7 +5,6 @@ import math
 import tempfile
 import unittest
 from decimal import Decimal, localcontext
-from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -28,6 +27,7 @@ from rmtpy.theory.transmission_closure import (
 from rmtpy.theory.transmission_prediction import (
     MODEL_IDENTIFIER,
 )
+from tests.support import roundtrip_arrays
 
 
 class GaussianOpticalTests(unittest.TestCase):
@@ -114,8 +114,7 @@ class GaussianOpticalTests(unittest.TestCase):
         self.assertTrue(np.isfinite(values).all())
         self.assertTrue(np.all(values > 0))
         with tempfile.TemporaryDirectory() as directory:
-            reference.save(directory=directory)
-            loaded = WeisskopfReference.load(Path(directory) / reference.to_path)
+            loaded = roundtrip_arrays(reference, directory)
             with patch(
                 "rmtpy.theory.transmission.predict_transmission",
                 side_effect=AssertionError("unexpected solve"),
