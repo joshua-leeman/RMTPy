@@ -3,17 +3,18 @@ from dataclasses import dataclass
 import numpy as np
 import psutil
 
-from ..coordinates import map_levels
+from ..coordinates import ambiguous_cut, map_levels
 from ..power import (
     PairedPower,
     common_weights,
     deletion_error,
     level_weights,
     paired_power,
+    phase_origin,
     trace_pair,
     window_spec,
 )
-from ..records import ResonanceResult
+from ..records import POWER_METHOD, ResonanceResult
 from .resonances import opening
 from .spectra import _reference as reference
 from .spectra import _time_grid
@@ -44,7 +45,7 @@ def _coordinate(generation, coordinate, degree, affine):
     if workspace > psutil.virtual_memory().available:
         raise MemoryError("Count interpolation exceeds available workspace")
     uniform = coordinate == "ensemble" and generation.law == "Poisson"
-    scale = generation.dimension / (2 * generation.radius) if uniform else None
+    scale = 0.5 * generation.dimension / generation.radius if uniform else None
     return "state", scale, count
 
 
@@ -68,9 +69,7 @@ def mapped(run, opening_index, *, coordinate="raw", degree=None, affine=None):
                 generation.law, "Chebyshev U"
             ),
             calibration="per complete row" if degree else "fixed ensemble density",
-            integration="Simpson on arcsine angles, PCHIP in energy, zero at E=0"
-            if scale is None
-            else "uniform count from E=0",
+            integration=count.integration if scale is None else "uniform count from E=0",
             nodes=len(count.grid),
         )
     levels = {}
@@ -80,7 +79,7 @@ def mapped(run, opening_index, *, coordinate="raw", degree=None, affine=None):
         if not solution.valid:
             details["excluded"].append(solution.reason)
             continue
-        centers = solution.poles.real
+        centers = solution.centers
         x = centers
         reason = None
         if coordinate == "affine":
@@ -93,12 +92,11 @@ def mapped(run, opening_index, *, coordinate="raw", degree=None, affine=None):
                 centers, coordinate=coordinate, degree=degree, reference=count
             )
             x, reason = result.values, result.reason
-            if scale is not None and x is not None:
-                x = scale * centers
             details["maps"][-1] = dict(
                 coefficients=result.coefficients.tolist(),
                 coordinates=None if x is None else x.tolist(),
                 mass_residual=result.mass_residual,
+                resolution=result.resolution,
                 minimum_polynomial=result.minimum_polynomial,
                 minimum_slope=result.minimum_slope,
             )
@@ -131,7 +129,7 @@ def _view(solutions, levels, details, times, window, precision):
     scale = details["width_scale"]
     widths = {}
     for i, x in levels.items():
-        gamma = solutions[i].widths
+        gamma = solutions[i].physical_widths
         if scale is None:
             if gamma.any():
                 details["damping"] = "nonlinear_width_map_unavailable"
@@ -164,7 +162,33 @@ def _view(solutions, levels, details, times, window, precision):
         if window is None:
             details["normalization"] = d**2
         else:
-            windows = {i: level_weights(x, window=window) for i, x in levels.items()}
+            coordinates = levels.copy()
+            if window["kind"] == "hard":
+                unresolved = []
+                for i, x in levels.items():
+                    if details["coordinate"] == "raw":
+                        coordinates[i] = solutions[i].boundary_centers(window)
+                        if coordinates[i] is None:
+                            unresolved.append(i)
+                    elif details["maps"][i] is not None and ambiguous_cut(
+                        x, window, details["maps"][i]["resolution"]
+                    ):
+                        unresolved.append(i)
+                if unresolved:
+                    details.update(
+                        reason="unresolved_window_boundary", uncertain_edges=unresolved
+                    )
+                    return View(levels, widths, None, arguments, g, details)
+            windows = {
+                i: level_weights(
+                    x,
+                    window=window,
+                    correction=solutions[i].center_correction
+                    if details["coordinate"] == "raw"
+                    else None,
+                )
+                for i, x in coordinates.items()
+            }
             _, diagonal, shift = common_weights(list(windows.values()))
             total = float(diagonal.sum())
             if shift is None:
@@ -175,7 +199,7 @@ def _view(solutions, levels, details, times, window, precision):
                 norm = d * g * total / len(levels)
                 scale2 = float(np.exp(2 * shift))
                 details.update(
-                    log_weight_scale=shift,
+                    log_weight_scale=shift if np.isfinite(shift) else None,
                     normalization=norm * scale2 if scale2 else None,
                     scaled_normalization=norm,
                     scaled_squared_weights=diagonal.tolist(),
@@ -204,10 +228,12 @@ def _reduce(view, positions, tile, single=None):
     windows = None if view.windows is None else [view.windows[i] for i in positions]
     if windows is not None and not any(w.weights.any() for w in windows):
         return None
+    origin = phase_origin([view.levels[i] for i in positions])
     rows = [
         trace_pair(
             view.levels[i],
             widths=view.widths[i],
+            origin=origin,
             arguments=view.arguments[tile],
             window=None if view.windows is None else view.windows[i],
         )
@@ -375,6 +401,7 @@ def estimate(run, *, statistic, uncertainty):
     common = set.intersection(*(set(v.levels) for v in views))
     details = dict(
         modes=["centers", "poles"],
+        algorithm=POWER_METHOD,
         single=statistic.get("single"),
         multipliers=list(plan.multipliers),
         window=window,

@@ -1,12 +1,14 @@
 from dataclasses import dataclass
 from functools import cached_property
 
+import attrs
 import numpy as np
 from numpy.polynomial import Chebyshev
 from scipy.integrate import cumulative_simpson
 from scipy.interpolate import PchipInterpolator
 
 from .density import DensityModel
+from .polynomials import chebyshev_polynomials_2, legendre_polynomials
 
 
 @dataclass(frozen=True)
@@ -17,11 +19,64 @@ class Coordinates:
     mass_residual: float | None = None
     minimum_polynomial: float | None = None
     minimum_slope: float | None = None
+    resolution: float = 0.0
 
 
 @dataclass(frozen=True)
 class CountReference:
     density: DensityModel
+
+    @property
+    def integration(self):
+        basis = self.density.orthonormal_polynomials
+        if basis is legendre_polynomials:
+            return "Legendre primitive from E=0"
+        if basis is chebyshev_polynomials_2:
+            return "Chebyshev U primitive from E=0"
+        return "Simpson on arcsine angles, PCHIP from E=0, doubled mesh"
+
+    @cached_property
+    def refined(self):
+        return CountReference(
+            attrs.evolve(self.density, num_lerp_pts=2 * self.density.num_lerp_pts)
+        )
+
+    def count(self, levels, coefficients, cdf):
+        d = len(levels)
+        y = levels / self.density.support_radius
+        basis = self.density.orthonormal_polynomials
+        resolution = 32 * d * len(coefficients) * np.finfo(float).eps
+        if basis is legendre_polynomials:
+            density = coefficients * np.sqrt(2 * np.arange(len(coefficients)) + 1)
+            if len(coefficients) == 2:
+                return (0.5 * d * y) * (density[0] + 0.5 * density[1] * y), resolution
+            primitive = np.polynomial.legendre.legint(density)
+            values = np.polynomial.legendre.legval(
+                y, primitive
+            ) - np.polynomial.legendre.legval(0, primitive)
+            return 0.5 * d * values, resolution
+        if basis is chebyshev_polynomials_2:
+            angle = np.arcsin(y)
+
+            def integral(k):
+                if not k:
+                    return angle
+                if k % 2:
+                    return (-1) ** (k // 2) * (2 / k) * np.sin(0.5 * k * angle) ** 2
+                return (-1) ** (k // 2) * np.sin(k * angle) / k
+
+            values = sum(
+                a * (integral(k) - integral(k + 2)) for k, a in enumerate(coefficients)
+            )
+            return (d / np.pi) * values, resolution
+        fine = (
+            self.refined.common
+            if len(coefficients) == 1
+            else self.refined.integrate(coefficients)
+        )
+        values = d * (fine(levels) - fine(0.0))
+        change = np.max(abs(values - d * (cdf(levels) - cdf(0.0))))
+        return values, float(resolution + 4 * change)
 
     @cached_property
     def angle(self):
@@ -115,6 +170,15 @@ def map_levels(
     )
     if not np.isfinite(coefficients).all():
         return Coordinates(None, np.empty(0), "unresolved coefficients")
+    if degree is None and density.orthonormal_polynomials is legendre_polynomials:
+        scale = 0.5 * len(levels) / density.support_radius
+        values = scale * levels
+        reason = (
+            "collapsed levels"
+            if np.any(np.diff(values)[multiplicity - 1 :: multiplicity] == 0)
+            else None
+        )
+        return Coordinates(values, coefficients, reason, 0.0, 1.0, scale / len(levels))
     try:
         minimum = 1.0 if degree is None else _minimum_polynomial(density, coefficients)
         cdf = reference.common if degree is None else reference.integrate(coefficients)
@@ -122,7 +186,7 @@ def map_levels(
         return Coordinates(None, coefficients, "unresolved count interpolation")
     residual = float(cdf(right) - 1.0)
     slope = _minimum_slope(cdf)
-    values = len(levels) * (cdf(levels) - cdf(0.0))
+    values, resolution = reference.count(levels, coefficients, cdf)
     reason = None
     if minimum < 0:
         reason = "negative fitted density"
@@ -132,7 +196,18 @@ def map_levels(
         reason = "reversed count"
     elif np.any(np.diff(values)[multiplicity - 1 :: multiplicity] == 0):
         reason = "collapsed levels"
-    return Coordinates(values, coefficients, reason, residual, minimum, slope)
+    return Coordinates(
+        values, coefficients, reason, residual, minimum, slope, float(resolution)
+    )
+
+
+def ambiguous_cut(values, window, resolution):
+    if not resolution or window["kind"] != "hard":
+        return False
+    return any(
+        np.any((values != 0) & (abs(values - edge) <= resolution))
+        for edge in (window["left"], window["right"])
+    )
 
 
 def distinct_gaps(levels, *, multiplicity=None, groups=None):

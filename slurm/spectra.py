@@ -40,6 +40,9 @@ def _layout(plan: Plan, count: int) -> dict:
             leakage=("draw", "time"),
         )
     sizes = dict(draw=count, level=d, basis=d, time=t)
+    if plan.stores_centers:
+        axes["evidence"] = ("draw", "center_component")
+        sizes["center_component"] = d
     if plan.experiment == "delays":
         axes["packed"] = ("draw", "multiplier", "energy", "component")
         axes["evidence"] = ("draw", "multiplier", "energy", "diagnostic")

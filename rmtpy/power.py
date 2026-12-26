@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 from numpy.typing import NDArray
@@ -11,12 +12,18 @@ class Power:
     ordinary_se: NDArray[np.float64]
     connected_se: NDArray[np.float64]
     plugin: NDArray[np.float64]
+    ordinary_spread: NDArray[np.float64]
 
 
 @dataclass(frozen=True, slots=True)
 class Window:
     weights: np.ndarray
     log_scale: float
+    pivot: float | Fraction | None = None
+    center: float = 0.0
+    width: float = 1.0
+    weight_change: float = 0.0
+    scatter: float = 0.0
 
 
 def window_spec(window):
@@ -45,7 +52,53 @@ def window_spec(window):
     raise ValueError("Unknown spectral window")
 
 
-def level_weights(levels, *, window) -> Window:
+def _nearest(x, center):
+    with np.errstate(over="ignore"):
+        distances = abs(x - center)
+    i = distances.argmin()
+    possible = x[distances == distances[i]]
+    lo, hi = float(possible.min()), float(possible.max())
+    if lo == hi or center <= lo:
+        return lo
+    if center >= hi:
+        return hi
+    lo = float(possible[possible <= center].max())
+    hi = float(possible[possible >= center].min())
+    return lo if Fraction(lo) + Fraction(hi) >= 2 * Fraction(center) else hi
+
+
+def _relative_logs(x, pivot, center, width):
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        separation = x - pivot
+        left = center - pivot
+        right = center - x
+        midpoint = 0.5 * left + 0.5 * right
+        logs = (separation / width) * (midpoint / width)
+        uncertain = (
+            ~np.isfinite(logs)
+            | (abs(midpoint) < 0.01 * np.maximum(abs(left), abs(right)))
+            | (abs(midpoint) < np.finfo(float).tiny)
+            | (logs == 0)
+        )
+    for i in np.flatnonzero(uncertain & (x != pivot)):
+        a, b, c = Fraction(float(x[i])), Fraction(pivot), Fraction(center)
+        difference = (a - b) * (2 * c - a - b) / (2 * Fraction(width) ** 2)
+        logs[i] = float(difference) if difference > -750 else -np.inf
+    logs[x == pivot] = 0
+    return logs
+
+
+def _resolved_logs(levels, center, width):
+    distance = [abs(x - Fraction(center)) for x in levels]
+    i = distance.index(min(distance))
+    peak = distance[i] ** 2
+    norm = 2 * Fraction(width) ** 2
+    logs = [(peak - x * x) / norm for x in distance]
+    relative = np.array([float(x) if x > -750 else -np.inf for x in logs])
+    return relative, levels[i]
+
+
+def level_weights(levels, *, window, correction=None) -> Window:
     x = np.asarray(levels, dtype=float)
     if window["kind"] == "hard":
         left, right = window["left"], window["right"]
@@ -53,12 +106,31 @@ def level_weights(levels, *, window) -> Window:
             (x >= left) & (x <= right) if window["closed"] else (x > left) & (x < right)
         )
         return Window(inside.astype(float), 0.0)
-    with np.errstate(over="ignore"):
-        logs = -0.5 * ((x - window["center"]) / window["width"]) ** 2
-    offset = float(logs.max())
-    if not np.isfinite(offset):
-        return Window(np.zeros_like(x), float("-inf"))
-    return Window(np.exp(logs - offset), offset)
+    center, width = float(window["center"]), float(window["width"])
+    if correction is not None and np.any(correction):
+        resolved = [Fraction(a) + Fraction(b) for a, b in zip(x, correction, strict=True)]
+        logs, pivot = _resolved_logs(resolved, center, width)
+    else:
+        pivot = _nearest(x, center)
+        logs = _relative_logs(x, pivot, center, width)
+    if isinstance(pivot, Fraction):
+        exponent = (pivot - Fraction(center)) ** 2 / (2 * Fraction(width) ** 2)
+        offset = -float(exponent) if exponent <= np.finfo(float).max else -np.inf
+    else:
+        with np.errstate(over="ignore"):
+            distance = np.float64(pivot) - center
+            scaled = (
+                distance / width
+                if np.isfinite(distance)
+                else pivot / width - center / width
+            )
+            offset = -0.5 * scaled * scaled
+    delta = np.expm1(logs)
+    total = float(delta.sum())
+    delta -= total / len(x)
+    return Window(
+        np.exp(logs), float(offset), pivot, center, width, total, float(delta @ delta)
+    )
 
 
 def _check_blocks(dimension: int, multiplicity: int) -> None:
@@ -110,19 +182,63 @@ def trace_amplitude(
     return terms.sum(axis=1)
 
 
+def trace_increment(x, *, arguments, origin, window):
+    terms = np.expm1(-1j * np.outer(arguments, x - origin))
+    if window is None:
+        return terms.sum(axis=1), None
+    increment = (terms * window.weights).sum(axis=1)
+    total = window.weights.sum()
+    if total:
+        terms -= (increment / total)[:, None]
+    deficit = total * (abs(terms) ** 2 * window.weights).sum(axis=1)
+    return increment, deficit
+
+
+def _scale_logs(windows):
+    if windows[0].pivot is None:
+        offsets = np.array([w.log_scale for w in windows])
+        return offsets - offsets.max()
+    center, width = windows[0].center, windows[0].width
+    if any(isinstance(w.pivot, Fraction) for w in windows):
+        logs, _ = _resolved_logs([Fraction(w.pivot) for w in windows], center, width)
+        return logs
+    pivots = np.array([w.pivot for w in windows])
+    return _relative_logs(pivots, _nearest(pivots, center), center, width)
+
+
 def common_weights(windows):
-    offsets = np.array([w.log_scale for w in windows])
-    shift = float(offsets.max(initial=-np.inf))
-    if not np.isfinite(offsets).all():
-        return np.zeros(len(windows)), np.zeros(len(windows)), None
-    factors = np.exp(offsets - shift)
+    if not windows:
+        return np.empty(0), np.empty(0), None
+    factors = np.exp(_scale_logs(windows))
     diagonal = np.array([w.weights @ w.weights for w in windows]) * factors**2
-    return factors, diagonal, shift
+    return factors, diagonal, max(w.log_scale for w in windows)
 
 
-def _spread(values):
-    shifted = values - values[0]
-    return np.sqrt(np.sum((shifted - shifted.mean(axis=0)) ** 2, axis=0))
+def phase_origin(levels):
+    lo = min(x.min() for x in levels)
+    hi = max(x.max() for x in levels)
+    return 0.5 * lo + 0.5 * hi if lo > 0 or hi < 0 else 0.0
+
+
+def _weight_changes(windows, factors, totals):
+    if not windows or windows[0].pivot is None:
+        return None
+    d = len(windows[0].weights)
+    if totals.min() <= 0.5 * d:
+        return None
+    loss = np.array([w.weight_change for w in windows])
+    return d * np.expm1(_scale_logs(windows)) + factors * loss
+
+
+def _fluctuations(amplitudes, increments, totals, factors, weight_changes):
+    if increments is None:
+        return _center(amplitudes)
+    shape = (len(totals),) + (1,) * (amplitudes.ndim - 1)
+    scale = factors.reshape(shape)
+    shifted = totals - totals[0] if weight_changes is None else weight_changes
+    deviations = increments * scale + shifted.reshape(shape)
+    small = np.max(abs(increments * scale), axis=0) < totals.max()
+    return _center(np.where(small, deviations, amplitudes))
 
 
 def _center(traces):
@@ -138,6 +254,8 @@ def estimate_power(
     multiplicity: int,
     uncertainty: str,
     complete_rows: tuple[np.ndarray, np.ndarray] | None = None,
+    increments=None,
+    window_deficits=None,
 ) -> Power:
     _check_blocks(dimension, multiplicity)
     if uncertainty != "delete_draw":
@@ -150,17 +268,8 @@ def estimate_power(
         raise ValueError("Require one window per complete row")
     missing = np.full(size, np.nan)
     if n == 0:
-        return Power(*(missing.copy() for _ in range(5)))
-    if window is None:
-        traces = rows
-        denominator = dimension**2
-    else:
-        factors, diagonal, _ = common_weights(window)
-        traces = rows * factors[:, None]
-        denominator = dimension * multiplicity * diagonal.mean()
-        if denominator == 0:
-            return Power(*(missing.copy() for _ in range(5)))
-
+        return Power(*(missing.copy() for _ in range(6)))
+    deficits = window_deficits
     if complete_rows is not None:
         powers, deficits = complete_rows
         if (
@@ -169,47 +278,35 @@ def estimate_power(
             or deficits.shape != rows.shape
         ):
             raise ValueError("Require power and deficit for every complete trace")
-        ordinary = powers.mean(axis=0)
-        coherent = ordinary > 0.5
-        ordinary[coherent] = 1 - deficits[:, coherent].mean(axis=0)
-        variation = np.where(coherent, deficits, powers)
-    else:
-        powers = np.abs(traces) ** 2
-        ordinary = powers.mean(axis=0) / denominator
-        if window is None:
-            variation = powers / denominator
-    fluctuations = _center(traces)
-    plugin = fluctuations.mean(axis=0) / denominator
-    if n == 1:
-        return Power(ordinary, missing, missing.copy(), missing.copy(), plugin)
-    connected = fluctuations.sum(axis=0) / ((n - 1) * denominator)
-    factor = np.sqrt((n - 1) / n)
-    connected_se = missing
-    if window is None:
-        ordinary_se = _spread(variation) / np.sqrt(n * (n - 1))
-        if n >= 3:
-            connected_se = (
-                factor * _spread(fluctuations) * n / ((n - 1) * (n - 2) * denominator)
+        deficits = deficits * dimension**2
+        if increments is None:
+            increments = rows - dimension
+            near = rows.real > dimension / 2
+            increments.real[near] = -(deficits[near] + rows.imag[near] ** 2) / (
+                dimension + rows.real[near]
             )
-        return Power(ordinary, connected, ordinary_se, connected_se, plugin)
-
-    dominant = int(diagonal.argmax())
-    retained_windows = window[:dominant] + window[dominant + 1 :]
-    factors, remaining, _ = common_weights(retained_windows)
-    if remaining.sum() == 0:
-        return Power(ordinary, connected, missing, missing.copy(), plugin)
-    retained = np.delete(rows, dominant, axis=0) * factors[:, None]
-    totals = diagonal.sum() - diagonal
-    totals[dominant] = remaining.sum()
-    deleted_norm = dimension * multiplicity * totals[:, None] / (n - 1)
-    deleted_power = powers.sum(axis=0) - powers
-    deleted_power[dominant] = np.sum(np.abs(retained) ** 2, axis=0)
-    ordinary_se = factor * _spread(deleted_power / ((n - 1) * deleted_norm))
-    if n >= 3:
-        deleted_scatter = fluctuations.sum(axis=0) - n / (n - 1) * fluctuations
-        deleted_scatter[dominant] = _center(retained).sum(axis=0)
-        connected_se = factor * _spread(deleted_scatter / ((n - 2) * deleted_norm))
-    return Power(ordinary, connected, ordinary_se, connected_se, plugin)
+    if window is not None and not any(w.weights.any() for w in window):
+        return Power(*(missing.copy() for _ in range(6)))
+    summary = _statistics(
+        rows[:, None],
+        increments=None if increments is None else increments[:, None],
+        deficits=None if deficits is None else deficits[:, None],
+        contrast=None,
+        dimension=dimension,
+        multiplicity=multiplicity,
+        windows=window,
+        deletions=True,
+        single=None,
+    )
+    values = summary.values
+    return Power(
+        ordinary=values["ordinary"][0],
+        connected=values["connected"][0],
+        plugin=values["plugin"][0],
+        ordinary_se=values["ordinary_se"][0],
+        connected_se=values["connected_se"][0],
+        ordinary_spread=values["ordinary_spread"][0],
+    )
 
 
 @dataclass(frozen=True)
@@ -220,7 +317,7 @@ class TracePair:
     contrast: np.ndarray
 
 
-def trace_pair(levels, *, widths, arguments, window: Window | None):
+def trace_pair(levels, *, widths, arguments, window: Window | None, origin=0.0):
     x = np.asarray(levels, dtype=float)
     u = np.asarray(arguments, dtype=float)
     gamma = np.asarray(widths, dtype=float)
@@ -238,14 +335,15 @@ def trace_pair(levels, *, widths, arguments, window: Window | None):
     with np.errstate(over="ignore"):
         decay = np.outer(u, gamma) * -0.5
     phase_terms = -1j * phases
-    damped_terms = phase_terms + decay
+    relative = -1j * np.outer(u, x - origin) if origin else phase_terms
+    damped_terms = relative + decay
     centers = np.exp(phase_terms) * weights
     damped = centers * np.exp(decay)
     z = np.stack((centers.sum(axis=1), damped.sum(axis=1)))
     difference = (centers * np.expm1(decay)).sum(axis=1)
     contrast = ((z[1] + z[0]).conj() * difference).real
     increments = np.stack(
-        [(np.expm1(terms) * weights).sum(axis=1) for terms in (phase_terms, damped_terms)]
+        [(np.expm1(terms) * weights).sum(axis=1) for terms in (relative, damped_terms)]
     )
     total = weights.sum()
     deficit = total**2 - abs(z) ** 2
@@ -305,6 +403,32 @@ def paired_power(
         )
     ):
         raise ValueError("Require compatible complete rows and one window per draw")
+    return _statistics(
+        np.stack([r.amplitude for r in rows]),
+        increments=np.stack([r.increment for r in rows]),
+        deficits=np.stack([r.deficit for r in rows]),
+        contrast=np.stack([r.contrast for r in rows]),
+        dimension=dimension,
+        multiplicity=multiplicity,
+        windows=windows,
+        deletions=deletions,
+        single=single,
+    )
+
+
+def _statistics(
+    rows,
+    *,
+    increments,
+    deficits,
+    contrast,
+    dimension,
+    multiplicity,
+    windows,
+    deletions,
+    single,
+):
+    n = len(rows)
     if windows is None:
         factors = np.ones(n)
         normalizers = np.full(n, float(dimension**2))
@@ -316,88 +440,96 @@ def paired_power(
     denominator = normalizers.sum()
     if not denominator > 0:
         raise ValueError("Require positive pooled squared weight")
-    amplitudes = np.stack([r.amplitude for r in rows]) * factors[:, None, None]
+    amplitudes = rows * factors[:, None, None]
     powers = abs(amplitudes) ** 2
-    contrast = np.stack([r.contrast for r in rows]) * factors[:, None] ** 2
-    deficits = np.stack([r.deficit for r in rows]) * factors[:, None, None] ** 2
-    coherent = powers.sum(axis=0) > 0.5 * (totals @ totals)
-    if np.all(totals == totals[0]):
-        increments = np.stack([r.increment for r in rows]) * factors[:, None, None]
-        traces = np.where(coherent, increments, amplitudes)
-        variation = (
-            np.where(coherent, -deficits, powers)
-            if np.all(normalizers == normalizers[0])
-            else powers
-        )
-    else:
-        traces = amplitudes
-        variation = powers
-    fluctuations = _center(traces)
+    ordinary = powers.sum(axis=0) / denominator
+    variation = spread = powers
+    weight_changes = _weight_changes(windows, factors, totals)
+    values = dict(ordinary=ordinary)
+    if deficits is not None:
+        scaled = deficits * factors[:, None, None] ** 2
+        coherent = powers.sum(axis=0) > 0.5 * (totals @ totals)
+        if windows is None:
+            values["deficit"] = scaled.sum(axis=0) / denominator
+            ordinary[coherent] = 1 - values["deficit"][coherent]
+        if weight_changes is not None:
+            offset = weight_changes * (2 * dimension + weight_changes)
+            spread = np.where(coherent, offset[:, None, None] - scaled, powers)
+            scatter = dimension * factors**2 * np.array([w.scatter for w in windows])
+            variation = np.where(coherent, -scatter[:, None, None] - scaled, powers)
+        elif np.all(totals == totals[0]) and np.all(normalizers == normalizers[0]):
+            variation = spread = np.where(coherent, -scaled, powers)
+    observations = dict(ordinary=variation)
+    if contrast is not None:
+        observations["contrast"] = contrast * factors[:, None] ** 2
+        values["contrast"] = observations["contrast"].sum(axis=0) / denominator
+    fluctuations = _fluctuations(amplitudes, increments, totals, factors, weight_changes)
     plugin = fluctuations.sum(axis=0) / denominator
-    values = dict(
-        ordinary=powers.sum(axis=0) / denominator,
-        contrast=contrast.sum(axis=0) / denominator,
-        plugin=plugin,
-        connected=plugin * n / (n - 1) if n > 1 else np.full_like(plugin, np.nan),
-    )
-    if windows is None:
-        values["deficit"] = deficits.sum(axis=0) / denominator
-        values["ordinary"][coherent] = 1 - values["deficit"][coherent]
+    values["plugin"] = plugin
+    values["connected"] = plugin * n / (n - 1) if n > 1 else np.full_like(plugin, np.nan)
     if single is not None:
         values["single"] = powers[single] * n / denominator
     if not deletions:
         return PairedPower(values, {})
 
-    changes = dict(
-        ordinary=np.full_like(powers, np.nan),
-        connected=np.full_like(powers, np.nan),
-        contrast=np.full_like(contrast, np.nan),
-    )
+    changes = {k: np.full_like(v, np.nan) for k, v in observations.items()}
+    changes["connected"] = np.full_like(powers, np.nan)
+    values["ordinary_spread"] = np.full_like(plugin, np.nan)
     if n > 1:
-        shifted = variation - variation[0]
+        shifted = spread - spread[0]
         values["ordinary_spread"] = (
             np.hypot.reduce(shifted - shifted.mean(axis=0), axis=0)
             * n
             / (np.sqrt(n - 1) * denominator)
         )
-        dominant = int(normalizers.argmax())
         remaining = denominator - normalizers
-        recompute = windows is not None and normalizers[dominant] > denominator / 2
-        if recompute:
-            remaining[dominant] = 1.0
-        for name, observations in (("ordinary", variation), ("contrast", contrast)):
-            scale = (n,) + (1,) * (observations.ndim - 1)
-            ratio = observations.sum(axis=0) / denominator
+        rebuild = set()
+        if windows is not None:
+            dominant = int(normalizers.argmax())
+            if normalizers[dominant] > denominator / 2 and (
+                weight_changes is None or normalizers[dominant] > 0.75 * denominator
+            ):
+                rebuild.add(dominant)
+            if weight_changes is None and np.count_nonzero(factors == 1) == 1:
+                rebuild.add(int(factors.argmax()))
+            for i in rebuild:
+                remaining[i] = 1.0
+        for name, data in observations.items():
+            shape = (n,) + (1,) * (data.ndim - 1)
+            ratio = data.sum(axis=0) / denominator
             changes[name] = (
-                normalizers.reshape(scale) * ratio - observations
-            ) / remaining.reshape(scale)
+                normalizers.reshape(shape) * ratio - data
+            ) / remaining.reshape(shape)
         if n > 2:
             changes["connected"] = (
                 (n - 1) * normalizers[:, None, None] * plugin - n * fluctuations
             ) / ((n - 2) * remaining[:, None, None])
-        if recompute:
-            retained = windows[:dominant] + windows[dominant + 1 :]
-            if any(w.weights.any() for w in retained):
-                reduced = paired_power(
-                    rows[:dominant] + rows[dominant + 1 :],
-                    dimension=dimension,
-                    windows=retained,
-                    multiplicity=multiplicity,
-                    deletions=False,
-                ).values
-                changes["ordinary"][dominant] = reduced["ordinary"] - values["ordinary"]
-                changes["contrast"][dominant] = reduced["contrast"] - values["contrast"]
-                if n > 2:
-                    changes["connected"][dominant] = reduced["connected"] - plugin * (
-                        n - 1
-                    ) / (n - 2)
-            else:
+        for i in rebuild:
+            retained = windows[:i] + windows[i + 1 :]
+            if not any(w.weights.any() for w in retained):
                 for delta in changes.values():
-                    delta[dominant] = np.nan
-    else:
-        values["ordinary_spread"] = np.full_like(plugin, np.nan)
+                    delta[i] = np.nan
+                continue
+            keep = np.arange(n) != i
+            reduced = _statistics(
+                rows[keep],
+                increments=None if increments is None else increments[keep],
+                deficits=None if deficits is None else deficits[keep],
+                contrast=None if contrast is None else contrast[keep],
+                dimension=dimension,
+                multiplicity=multiplicity,
+                windows=retained,
+                deletions=False,
+                single=None,
+            ).values
+            for name in observations:
+                changes[name][i] = reduced[name] - values[name]
+            if n > 2:
+                changes["connected"][i] = reduced["connected"] - plugin * (n - 1) / (
+                    n - 2
+                )
     for name, delta in changes.items():
         values[name + "_se"] = deletion_error(delta)
-    if windows is None:
+    if windows is None and deficits is not None:
         values["deficit_se"] = values["ordinary_se"].copy()
     return PairedPower(values, changes)

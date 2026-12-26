@@ -118,6 +118,8 @@ def _run_record(data: StagedSample):
             arrays[name] = np.stack([getattr(row, name) for row in data.rows])
     if data.plan.experiment == "widths":
         arrays["intensity"] = data.intensity
+    if data.plan.stores_centers:
+        arrays["evidence"] = np.stack([row.evidence for row in data.rows])
     if isinstance(data.plan, ResonancePlan):
         arrays["poles"] = data.poles
         arrays["evidence"] = np.stack([row.evidence for row in data.rows])
@@ -196,15 +198,15 @@ def _run_record(data: StagedSample):
             intensity_unit="E",
             total="incoherent",
         )
+    if data.plan.stores_centers:
+        manifest.update(evidence="physical_centers_high_then_low")
     if isinstance(data.plan, ResonancePlan):
-        from .families.resonances import EVIDENCE
-
         manifest.update(
             closed_multiplicity=generation.multiplicity,
             ordering="algebraic-poles-by-opening",
             storage_precision="complex128,float64",
             energies="first-opening-centers",
-            evidence=EVIDENCE,
+            evidence=data.plan.evidence_names,
             valid="all-openings-solved",
             width="-2 Im z",
         )
@@ -542,6 +544,8 @@ def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict
         unit = "1/E" if name == "packed" else "per-field"
     elif manifest["kind"] == "run" and name == "poles":
         axes, unit = ("draw", "opening", "pole"), "E"
+    elif manifest.get("method") == "spectra" and name == "evidence":
+        axes, unit = ("draw", "center_component"), "E"
     elif manifest["kind"] == "run" and name == "evidence":
         axes, unit = ("draw", "opening", "pole", "diagnostic"), "per-field"
     elif name == "energies":
@@ -620,6 +624,11 @@ def _read_object(directory, object_id):
         roles = {"energies", "index", "sequence", "valid"}
         if manifest["method"] == "widths":
             roles.add("intensity")
+        if (
+            manifest["method"] == "spectra"
+            and manifest.get("evidence") == "physical_centers_high_then_low"
+        ):
+            roles.add("evidence")
         if manifest["method"] == "delays":
             roles.update(("packed", "evidence"))
         if manifest["method"] == "resonances":
@@ -764,6 +773,13 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
         raise ValueError("Only a numerical run can be a parent")
     if manifest["kind"] == "run":
         allocations = tuple(map(_allocation, manifest["allocations"]))
+        if (
+            allocations
+            and allocations[0].plan.measurement_id != manifest["measurement_id"]
+        ):
+            raise ValueError(
+                "Incompatible measurement. Remeasure verified inputs into a new parent"
+            )
         expanded = arrays.copy()
         if allocations and isinstance(allocations[0].plan, SweepPlan):
             routes = allocations[0].plan.routes

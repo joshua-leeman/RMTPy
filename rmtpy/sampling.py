@@ -103,17 +103,16 @@ def _checksum(receipt: Receipt) -> str:
                             row.populations,
                             row.norm_error,
                             row.leakage,
-                            *((row.intensity,) if row.intensity is not None else ()),
                             *(
-                                (row.amplitudes, row.evidence)
-                                if row.amplitudes is not None
-                                else ()
-                            ),
-                            *((row.poles, row.evidence) if row.poles is not None else ()),
-                            *(
-                                (row.packed, row.evidence)
-                                if row.packed is not None
-                                else ()
+                                array
+                                for array in (
+                                    row.intensity,
+                                    row.amplitudes,
+                                    row.poles,
+                                    row.packed,
+                                    row.evidence,
+                                )
+                                if array is not None
                             ),
                         )
                     ],
@@ -225,9 +224,13 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             raise ValueError("Invalid opening payload or diagnostics")
         validate(row, plan)
         return
-    if row.poles is not None or (
-        row.evidence is not None and not transmission and not delay
-    ):
+    if plan.stores_centers:
+        from .multiplets import validate
+
+        validate(row, plan.generation)
+    elif row.evidence is not None and not transmission and not delay:
+        raise ValueError("Unexpected measurement evidence")
+    if row.poles is not None:
         raise ValueError("Unexpected opening payload")
     if row.valid:
         if not np.all(np.isfinite(energies)) or np.any(energies[1:] < energies[:-1]):

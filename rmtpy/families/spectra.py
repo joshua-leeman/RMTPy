@@ -4,7 +4,8 @@ import attrs
 import numpy as np
 import psutil
 
-from ..coordinates import CountReference, distinct_gaps, map_levels
+from .. import multiplets
+from ..coordinates import CountReference, ambiguous_cut, distinct_gaps, map_levels
 from ..draws import Draw, check_input, component_digest
 from ..evolution import phase_diagnostics
 from ..plans import ensemble_for
@@ -13,10 +14,12 @@ from ..power import (
     complete_power,
     estimate_power,
     level_weights,
+    phase_origin,
     trace_amplitude,
+    trace_increment,
     window_spec,
 )
-from ..records import Estimate, Observation, Plan, Prediction, Run, withhold
+from ..records import POWER_METHOD, Estimate, Observation, Plan, Prediction, Run, withhold
 from ..solves import eigensystem
 from ..theory.spectra import (
     bulk_calibration,
@@ -31,10 +34,15 @@ def measure(draw: Draw, *, plan: Plan, workspace: None = None) -> Observation:
     if workspace is not None or plan.experiment != "spectra":
         raise ValueError("Require a spectrum plan without additional workspace")
     check_input(draw, plan)
+    evidence = None
+    if multiplets.requires_centers(plan.generation):
+        evidence = multiplets.centers(draw.matrix, plan.generation)
     if draw.levels is None:
         scale = max(float(np.abs(column).max()) for column in draw.matrix.T)
         spectrum = eigensystem(draw.matrix, vectors=False)
         levels, status, reason = spectrum.energies, spectrum.status, spectrum.reason
+        if evidence is not None and reason != "ok":
+            evidence.fill(np.nan)
     else:
         levels, status, reason = draw.levels, None, "ok"
         scale = float(np.abs(levels).max())
@@ -42,6 +50,7 @@ def measure(draw: Draw, *, plan: Plan, workspace: None = None) -> Observation:
         index=draw.index,
         fingerprint=draw.fingerprint,
         energies=levels.astype(float, copy=False),
+        evidence=evidence,
         key_digest=component_digest(draw.key),
         status=status,
         reason=reason,
@@ -92,6 +101,7 @@ def _mapped(rows, coordinate, degree, eligible):
     ):
         raise ValueError("Require unique positions in the parent run")
     excluded = []
+    unresolved = []
     mapped = {}
     diagnostics = []
     for index, row in enumerate(observations):
@@ -99,8 +109,12 @@ def _mapped(rows, coordinate, degree, eligible):
             excluded.append(row.reason if not row.valid else "outside selection")
             diagnostics.append(None)
             continue
+        levels = multiplets.levels(row, generation)
+        if levels is None:
+            unresolved.append(index)
+            levels = row.energies
         result = map_levels(
-            row.energies,
+            levels,
             coordinate=coordinate,
             reference=reference,
             degree=degree,
@@ -114,6 +128,7 @@ def _mapped(rows, coordinate, degree, eligible):
                 dict(
                     coefficients=result.coefficients.tolist(),
                     mass_residual=result.mass_residual,
+                    resolution=result.resolution,
                     minimum_slope=result.minimum_slope,
                     minimum_polynomial=result.minimum_polynomial,
                     coordinates=None if result.values is None else result.values.tolist(),
@@ -124,6 +139,7 @@ def _mapped(rows, coordinate, degree, eligible):
         time_unit="1/E" if coordinate == "raw" else "1/state",
         degree=degree,
         excluded=excluded,
+        unresolved_multiplets=unresolved,
         excluded_count=int(rows.valid.sum()) - len(mapped),
     )
     if reference is not None:
@@ -135,7 +151,7 @@ def _mapped(rows, coordinate, degree, eligible):
             if degree is None
             else "per complete row",
             support=list(reference.density.support),
-            integration="Simpson on equally spaced arcsine angles, PCHIP in energy, zero at E=0",
+            integration=reference.integration,
             nodes=len(reference.grid),
             maps=diagnostics,
         )
@@ -164,34 +180,67 @@ def _block_diagnostics(mapped, g, times, precision):
     return evidence
 
 
-def _weights(levels, window, dimension, g, details):
+def _windows(rows, mapped, window, details):
+    levels = list(mapped.values())
     if window is None:
+        return None
+    unresolved = details["unresolved_multiplets"]
+    if unresolved:
+        details["window_reason"] = "unresolved_multiplets"
+    if window["kind"] == "hard":
+        uncertain = []
+        for j, (i, x) in enumerate(mapped.items()):
+            if details["coordinate"] == "raw":
+                adjusted = multiplets.boundary_levels(
+                    rows.rows[i], rows.plan.generation, window
+                )
+                if adjusted is None:
+                    uncertain.append(i)
+                else:
+                    levels[j] = adjusted
+            elif ambiguous_cut(x, window, details["maps"][i]["resolution"]):
+                uncertain.append(i)
+        if uncertain:
+            details["uncertain_edges"] = uncertain
+            details.setdefault("window_reason", "unresolved_window_boundary")
+    generation = rows.plan.generation
+    refine = (
+        details["coordinate"] == "raw"
+        and window["kind"] == "gaussian"
+        and multiplets.requires_centers(generation)
+    )
+    windows = []
+    for i, x in zip(mapped, levels, strict=True):
+        correction = None
+        if refine and i not in unresolved:
+            correction = rows.rows[i].evidence[generation.dimension // 2 :].repeat(2)
+        windows.append(level_weights(x, window=window, correction=correction))
+    return windows
+
+
+def _normalization(windows, count, dimension, g, details):
+    if windows is None:
         details["normalization"] = dimension**2
-        return None, np.ones(len(levels)), dimension**2
-    windows = [level_weights(x, window=window) for x in levels]
+        return np.ones(count), dimension**2
     factors, diagonal, shift = common_weights(windows)
     total = float(diagonal.sum())
-    norm = dimension * g * total / len(levels) if total else None
+    norm = dimension * g * total / count if total else None
     scale2 = float(np.exp(2 * shift)) if shift is not None else 0.0
     details.update(
         normalization=norm * scale2 if norm and scale2 else None,
         scaled_normalization=norm,
-        log_weight_scale=shift,
+        log_weight_scale=shift if shift is not None and np.isfinite(shift) else None,
         squared_weights=(scale2 * diagonal).tolist() if scale2 else None,
         scaled_squared_weights=diagonal.tolist(),
         nonempty=sum(bool(w.weights.any()) for w in windows),
-        support="unresolved Gaussian scale"
-        if shift is None
-        else "positive"
-        if total
-        else "empty",
+        support="positive" if total else "empty",
         largest_share=float(diagonal.max() / total) if total else None,
         effective_rows=total**2 / float(diagonal @ diagonal) if total else None,
         min_remaining_scaled_weight=float(np.delete(diagonal, diagonal.argmax()).sum())
         if total
         else None,
     )
-    return windows, factors, norm
+    return factors, norm
 
 
 def _qualify_phases(rows, mapped, arguments, details, series, extra):
@@ -259,10 +308,13 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
     details.update(
         window=window,
         argument_divisor=1 if window is None else g,
+        algorithm=POWER_METHOD,
         blocks=_block_diagnostics(mapped, g, arguments, generation.precision),
         single=single,
     )
-    windows, factors, norm = _weights(mapped.values(), window, d, g, details)
+    windows = _windows(rows, mapped, window, details)
+    factors, norm = _normalization(windows, len(mapped), d, g, details)
+    origin = phase_origin(mapped.values()) if mapped else 0.0
     series = {name: np.empty_like(times) for name in Estimate.arrays if name != "times"}
     extra = dict(ordinary_spread=np.full_like(times, np.nan))
     if window is None:
@@ -270,7 +322,7 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
     if single is not None:
         extra["single"] = np.full_like(times, np.nan)
         position = list(mapped).index(single)
-    bytes_per_time = 256 * len(mapped) + 64 * d
+    bytes_per_time = 768 * len(mapped) + 128 * d
     tile_size = min(
         128, (psutil.virtual_memory().available - grid_bytes) // bytes_per_time
     )
@@ -279,11 +331,16 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
     for start in range(0, len(times), tile_size):
         tile = slice(start, start + tile_size)
         amplitudes = np.empty((len(mapped), times[tile].size), dtype=np.complex128)
+        increments = np.empty_like(amplitudes)
+        window_deficits = np.empty(amplitudes.shape) if windows is not None else None
         complete_rows = None
         if windows is None:
             powers = np.empty(amplitudes.shape)
             deficits = np.empty_like(powers)
             for i, x in enumerate(mapped.values()):
+                increments[i], _ = trace_increment(
+                    x, arguments=arguments[tile], origin=origin, window=None
+                )
                 amplitudes[i], powers[i], deficits[i] = complete_power(
                     x, times=times[tile], multiplicity=g
                 )
@@ -292,6 +349,9 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
                 extra["deficit"][tile] = deficits.mean(axis=0)
         else:
             for i, x in enumerate(mapped.values()):
+                increments[i], window_deficits[i] = trace_increment(
+                    x, arguments=arguments[tile], origin=origin, window=windows[i]
+                )
                 amplitudes[i] = trace_amplitude(
                     x, times=times[tile], window=windows[i], multiplicity=g, widths=None
                 )
@@ -304,20 +364,27 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
             multiplicity=g,
             uncertainty=uncertainty,
             complete_rows=complete_rows,
+            increments=increments,
+            window_deficits=window_deficits,
         )
         for name, values in series.items():
             values[tile] = getattr(power, name)
         if norm:
             if len(mapped) > 1:
-                extra["ordinary_spread"][tile] = (
-                    power.ordinary_se * np.sqrt(len(mapped))
-                    if windows is None
-                    else np.std(powers - powers[0], axis=0, ddof=1)
-                )
+                extra["ordinary_spread"][tile] = power.ordinary_spread
             if single is not None:
                 extra["single"][tile] = powers[position]
     if window is None:
         extra["deficit_se"] = series["ordinary_se"].copy()
+    if "window_reason" in details:
+        details["support"] = "unresolved"
+        withhold(
+            details,
+            series | extra,
+            ("ordinary", "connected", "plugin", "single"),
+            np.ones(len(times), dtype=bool),
+            details["window_reason"],
+        )
     _qualify_phases(rows, mapped, arguments, details, series, extra)
     return Estimate(
         parent_id=rows.id,

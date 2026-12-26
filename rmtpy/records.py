@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 type Membership = tuple[tuple[int, int, int], ...]
 type Environment = tuple[tuple[str, str], ...]
 
+POWER_METHOD = "power-v10b"
+
 
 def _typed(value):
     if type(value) is int:
@@ -122,16 +124,27 @@ class Plan:
         return self.generation.dimension
 
     @property
+    def stores_centers(self) -> bool:
+        from .multiplets import requires_centers
+
+        return self.experiment == "spectra" and requires_centers(self.generation)
+
+    @property
     def row_bytes(self) -> int:
+        if self.stores_centers:
+            return 16 * self.dimension
         return 8 * (self.dimension + (self.dimension + 2) * len(self.times))
 
     @property
     def measurement_id(self) -> str:
+        method = "indexed-eigensystem-v3"
+        if self.experiment == "states":
+            method = "indexed-eigensystem-v3a"
+        if self.stores_centers:
+            method = "indexed-eigensystem-centers-v1"
         return digest(
             {
-                "method": "indexed-eigensystem-v3a"
-                if self.experiment == "states"
-                else "indexed-eigensystem-v3",
+                "method": method,
                 "initial": self.initial,
                 "physical_times": self.times,
                 "evolution": self.evolution,
@@ -339,17 +352,25 @@ class TransmissionPlan(AmplitudePlan):
 
 @dataclass(frozen=True, kw_only=True)
 class ResonancePlan(ContactPlan):
-    solver = "zgeev-binary64-left-right-v1"
+    @property
+    def solver(self):
+        if self.generation.multiplicity == 2:
+            return "zgeev-binary64-left-right-multiplets-v1"
+        return "zgeev-binary64-left-right-v1"
 
     @property
     def pole_shape(self):
         return len(self.multipliers), self.dimension
 
     @property
-    def evidence_shape(self):
-        from .families.resonances import EVIDENCE
+    def evidence_names(self):
+        from .families.resonances import EVIDENCE, PHYSICAL
 
-        return *self.pole_shape, len(EVIDENCE)
+        return EVIDENCE + PHYSICAL if self.generation.multiplicity == 2 else EVIDENCE
+
+    @property
+    def evidence_shape(self):
+        return *self.pole_shape, len(self.evidence_names)
 
     @property
     def row_bytes(self):
@@ -801,7 +822,7 @@ class Estimate(PowerResult):
     ordinary_se: np.ndarray
     connected_se: np.ndarray
     plugin: np.ndarray
-    method = "power-v3a"
+    method = POWER_METHOD
     uncertainty = "delete_draw"
     arrays = ("times", "ordinary", "connected", "ordinary_se", "connected_se", "plugin")
 
@@ -893,6 +914,12 @@ def validate_result(result: Result) -> None:
         ids += (result.id,)
     if not all(re.fullmatch("[0-9a-f]{64}", item) for item in ids):
         raise ValueError("Invalid record identifier")
+    if (
+        isinstance(result, Estimate)
+        or isinstance(result, ResonanceResult)
+        and result.method == "open_powers"
+    ) and result.details.get("algorithm") != POWER_METHOD:
+        raise ValueError("Stale spectral power. Recompute with verified measurements")
     if result._digest() != result.calculation_digest:
         raise ValueError("Result differs from the bound calculation")
     if isinstance(result, DelayResult):

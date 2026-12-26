@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import attrs
 import numpy as np
+from scipy.linalg import expm
 
 from rmtpy import api, sampling
 from slurm.configuration import ScientificSpec
@@ -48,8 +49,17 @@ def estimates(run):
     )
 
 
-def explicit_power(levels, times):
-    traces = np.exp(-1j * levels[:, :, None] * times).mean(axis=1)
+def explicit_power(run, times):
+    if run.plan.generation.law == "GSE":
+        traces = []
+        for row in run.rows:
+            draw = api.draw(run.plan.sequence, index=row.index)
+            assert draw.fingerprint == row.fingerprint
+            h = draw.matrix.astype(complex)
+            traces.append([np.trace(expm(-1j * t * h)) / len(h) for t in times])
+        traces = np.asarray(traces)
+    else:
+        traces = np.exp(-1j * run.energies[:, :, None] * times).mean(axis=1)
 
     def statistics(rows):
         return np.stack([(abs(rows) ** 2).mean(axis=0), rows.var(axis=0, ddof=1)])
@@ -69,6 +79,7 @@ def compare(run, root, indices):
         assert row.fingerprint == expected.fingerprint
         assert row.coefficient_fingerprint == expected.coefficient_fingerprint
         assert row.status == expected.status
+        np.testing.assert_array_equal(row.evidence, expected.evidence)
     np.testing.assert_array_equal(run.valid, serial.valid)
     np.testing.assert_array_equal(run.energies, serial.energies)
     merged = estimates(run)
@@ -78,7 +89,7 @@ def compare(run, root, indices):
     values = np.stack(
         [merged.ordinary, merged.connected, merged.ordinary_se, merged.connected_se]
     )
-    oracle = explicit_power(serial.energies, merged.times)
+    oracle = explicit_power(serial, merged.times)
     phase = np.abs(serial.energies).max() * np.abs(merged.times).max()
     tolerance = 256 * np.finfo(float).eps * (1 + serial.plan.dimension + phase)
     np.testing.assert_allclose(values, oracle, atol=tolerance, rtol=0)

@@ -8,11 +8,12 @@ import numpy as np
 from scipy.linalg.lapack import zgeev
 from scipy.sparse import issparse
 
-from .. import contacts, solves
+from .. import contacts, multiplets, solves
 from ..coordinates import distinct_gaps
-from ..draws import Draw, SYKGeneration, check_input, component_digest
+from ..draws import Draw, check_input, component_digest
 from ..records import Observation, ResonancePlan, readonly
 
+PHYSICAL = ("physical_center", "physical_width", "center_low")
 EVIDENCE = (
     "status",
     "reason",
@@ -63,7 +64,7 @@ class Solution:
     evidence: np.ndarray
 
     def column(self, name):
-        return self.evidence[:, EVIDENCE.index(name)]
+        return self.evidence[:, (EVIDENCE + PHYSICAL).index(name)]
 
     @property
     def structure(self):
@@ -84,6 +85,39 @@ class Solution:
     @property
     def widths(self):
         return self.column("width")
+
+    @property
+    def centers(self):
+        if self.evidence.shape[1] > len(EVIDENCE):
+            return self.column("physical_center")
+        return self.poles.real
+
+    @property
+    def center_correction(self):
+        if self.evidence.shape[1] == len(EVIDENCE):
+            return None
+        low = self.column("center_low")
+        return low if np.isfinite(low).all() else None
+
+    @property
+    def physical_widths(self):
+        if self.evidence.shape[1] > len(EVIDENCE):
+            return self.column("physical_width")
+        return self.widths
+
+    def boundary_centers(self, window):
+        centers = self.centers
+        if self.structure == Structure.DIAGONAL or self.multiplicity == 0:
+            return centers
+        low = self.center_correction
+        if low is not None:
+            if not low.any():
+                return centers
+            return multiplets.resolve_boundary(centers[::2], low[::2], window)
+        for edge in (window["left"], window["right"]):
+            if np.any(abs(centers - edge) <= self.column("forward_error")):
+                return None
+        return centers
 
     @property
     def visible(self):
@@ -176,37 +210,6 @@ def _tiles(n):
     return (slice(i, i + 64) for i in range(0, n, 64))
 
 
-def _self_dual(matrix, generation, *, complement=False):
-    dimension = len(matrix)
-    if dimension % 2:
-        return False
-    if isinstance(generation, SYKGeneration):
-        if generation.model.dyson_index != 4:
-            return False
-        basis = generation.model.majorana_fermion_basis
-        charge = basis.charge_conjugation_unitary[basis.parity_block_slice].tocsr()
-        if np.any(np.diff(charge.indptr) != 1):
-            return False
-        partners, phase = charge.indices, charge.data
-    else:
-        half = dimension // 2
-        partners = np.roll(np.arange(dimension), half)
-        phase = np.repeat([-1, 1], half)
-    if complement:
-        weights = matrix.diagonal()
-        return (
-            np.count_nonzero(matrix) == np.count_nonzero(weights)
-            and np.all((weights != 0) != (weights[partners] != 0))
-            and np.all(weights + weights[partners] == weights.max())
-        )
-    for tile in _tiles(dimension):
-        dual = matrix[partners[tile, None], partners].conj()
-        dual *= phase[tile, None] * phase.conj()
-        if not np.array_equal(dual, matrix[tile]):
-            return False
-    return True
-
-
 def _structure(h, opening, generation, frame_structure):
     if np.count_nonzero(h) == np.count_nonzero(h.diagonal()) and (
         np.count_nonzero(opening) == np.count_nonzero(opening.diagonal())
@@ -214,10 +217,10 @@ def _structure(h, opening, generation, frame_structure):
         return Structure.DIAGONAL
     if frame_structure is not None:
         return frame_structure
-    if _self_dual(h, generation):
-        if _self_dual(opening, generation):
+    if multiplets.self_dual(h, generation):
+        if multiplets.self_dual(opening, generation):
             return Structure.SELF_DUAL
-        if _self_dual(opening, generation, complement=True):
+        if multiplets.self_dual(opening, generation, complement=True):
             return Structure.COMPLEMENTARY_CONTACTS
     return Structure.GENERAL
 
@@ -413,7 +416,9 @@ def _diagonalize(h, w, multiplier, generation, frame_structure):
         and generation is not None
         and generation.multiplicity == 2
     ):
-        frame_structure = Structure.SELF_DUAL if _self_dual(h, generation) else None
+        frame_structure = (
+            Structure.SELF_DUAL if multiplets.self_dual(h, generation) else None
+        )
     structure = _structure(h, operator, generation, frame_structure)
     trace_h = fsum(h.diagonal().real)
     with np.errstate(under="raise"):
@@ -515,11 +520,14 @@ def _measure_columns(draw, plan):
                 draw.matrix, plan.contacts, multiplier=m, generation=plan.generation
             )
         return
-    is_paired = plan.generation.multiplicity == 2 and _self_dual(
+    is_paired = plan.generation.multiplicity == 2 and multiplets.self_dual(
         draw.matrix, plan.generation
     )
     frame = solves.eigensystem(draw.matrix.astype(np.complex128, copy=True), vectors=True)
-    if frame.reason != "ok":
+    if frame.reason != "ok" or (
+        plan.generation.multiplicity == 2
+        and (not is_paired or not multiplets.separated(frame.energies))
+    ):
         for _ in plan.multipliers:
             yield _failed(plan.dimension, "frame", frame.status)
         return
@@ -536,14 +544,63 @@ def _measure_columns(draw, plan):
             structure = Structure.SELF_DUAL
         else:
             opening = contacts.opening(prepared, dtype=complex)
-            if _self_dual(opening, plan.generation):
+            if multiplets.self_dual(opening, plan.generation):
                 structure = Structure.SELF_DUAL
-            elif _self_dual(opening, plan.generation, complement=True):
+            elif multiplets.self_dual(opening, plan.generation, complement=True):
                 structure = Structure.COMPLEMENTARY_CONTACTS
             del opening
     h = np.diag(draw.levels)
     for m in plan.multipliers:
         yield solve(h, projected, multiplier=m, _frame_structure=structure)
+
+
+def _measurement_evidence(draw, plan, solutions):
+    raw = np.stack([item.evidence for item in solutions])
+    if plan.generation.multiplicity != 2:
+        return raw
+    scalar = None
+    recovered = None
+    evidence = np.full(plan.evidence_shape, np.nan)
+    evidence[:, :, : len(EVIDENCE)] = raw
+    for item, m, physical in zip(
+        solutions, plan.multipliers, evidence[:, :, len(EVIDENCE) :], strict=True
+    ):
+        if not item.valid:
+            continue
+        centers, widths, low = physical.T
+        centers[:] = item.poles.real
+        widths[:] = item.widths
+        if item.structure == Structure.DIAGONAL or not item.multiplicity:
+            continue
+        if item.structure in (Structure.SELF_DUAL, Structure.COMPLEMENTARY_CONTACTS):
+            centers[:] = centers.reshape(-1, 2).mean(axis=1).repeat(2)
+        if item.structure != Structure.SELF_DUAL:
+            continue
+        widths[:] = widths.reshape(-1, 2).mean(axis=1).repeat(2)
+        if m and scalar is None:
+            scalar = not plan.contacts.norms.any()
+            if plan.contacts.channels >= plan.dimension:
+                loss, _, _, _ = _couplings(plan.contacts, m, plan.dimension)
+                scalar = np.count_nonzero(loss) == np.count_nonzero(
+                    loss.diagonal()
+                ) and np.all(loss.diagonal() == loss[0, 0])
+                del loss
+        if scalar or not m:
+            widths.fill(
+                np.sum((m * plan.contacts.norms.astype(float)) ** 2) / plan.dimension
+            )
+            if draw.levels is not None:
+                centers[:] = draw.levels
+                low.fill(0)
+            else:
+                if recovered is None:
+                    recovered = multiplets.centers(draw.matrix, plan.generation)
+                if np.isfinite(recovered).all():
+                    high, correction = np.split(recovered, 2)
+                    centers[:] = high.repeat(2)
+                    if plan.dimension <= 8:
+                        low[:] = correction.repeat(2)
+    return evidence
 
 
 def measure(draw: Draw, *, plan: ResonancePlan, workspace=None) -> Observation:
@@ -561,7 +618,7 @@ def measure(draw: Draw, *, plan: ResonancePlan, workspace=None) -> Observation:
         reason="failed_opening" if failed else "ok",
         scale=float(np.abs(draw.matrix).max()),
         poles=np.stack([item.poles for item in solutions]),
-        evidence=np.stack([item.evidence for item in solutions]),
+        evidence=_measurement_evidence(draw, plan, solutions),
         coefficient_fingerprint=draw.coefficient_fingerprint,
         frame_digest=component_digest(draw.frame_key)
         if draw.frame_key is not None
@@ -574,7 +631,7 @@ def _validate_solution(solution, expected):
     poles, evidence = solution.poles, solution.evidence
     n = len(poles)
     if (
-        not np.isfinite(evidence).all()
+        not np.isfinite(evidence[:, : len(EVIDENCE)]).all()
         or not np.isfinite(poles).all()
         or not np.array_equal(poles, np.sort_complex(poles))
         or np.any(evidence[:, :2] != 0)
@@ -615,6 +672,39 @@ def _validate_solution(solution, expected):
         raise ValueError("Inconsistent widths or grouping evidence")
 
 
+def _validate_physical(solution):
+    centers, widths, low = solution.evidence[:, len(EVIDENCE) :].T
+    paired = solution.multiplicity == 2 and solution.structure == Structure.SELF_DUAL
+    shared = paired or (
+        solution.multiplicity == 1
+        and solution.structure == Structure.COMPLEMENTARY_CONTACTS
+    )
+    if (
+        not np.isfinite(centers).all()
+        or not np.isfinite(widths).all()
+        or np.any(widths < 0)
+        or np.any(np.diff(centers) < 0)
+        or np.any(abs(centers - solution.poles.real) > 2 * solution.phase_error)
+        or np.any(abs(widths - solution.widths) > 4 * solution.phase_error)
+        or not shared
+        and not np.array_equal(centers, solution.poles.real)
+        or shared
+        and not np.array_equal(centers[::2], centers[1::2])
+        or not paired
+        and not np.array_equal(widths, solution.widths)
+        or paired
+        and not np.array_equal(widths[::2], widths[1::2])
+        or not np.isnan(low).all()
+        and (
+            not paired
+            or not np.isfinite(low).all()
+            or np.any(abs(low) > abs(np.spacing(centers)))
+            or not np.array_equal(low[::2], low[1::2])
+        )
+    ):
+        raise ValueError("Inconsistent physical pole evidence")
+
+
 def validate(row: Observation, plan):
     if (
         row.poles is None
@@ -642,6 +732,8 @@ def validate(row: Observation, plan):
             with np.errstate(over="ignore"):
                 expected = np.sum((m * plan.contacts.norms.astype(float)) ** 2)
             _validate_solution(solution, expected)
+            if plan.generation.multiplicity == 2:
+                _validate_physical(solution)
             if trace_h is not None and trace_h != solution.evidence[0, 2]:
                 raise ValueError("Openings refer to different input traces")
             trace_h = solution.evidence[0, 2]
@@ -655,7 +747,10 @@ def validate(row: Observation, plan):
             if (
                 not np.isnan(solution.poles.real).all()
                 or not np.isnan(solution.poles.imag).all()
-                or not np.array_equal(solution.evidence, failed.evidence, equal_nan=True)
+                or not np.array_equal(
+                    solution.evidence[:, : len(EVIDENCE)], failed.evidence, equal_nan=True
+                )
+                or not np.isnan(solution.evidence[:, len(EVIDENCE) :]).all()
                 or (solution.reason == "solver_status" and not status)
                 or (solution.reason not in ("solver_status", "frame") and status)
             ):
