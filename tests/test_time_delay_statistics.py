@@ -1,240 +1,126 @@
+import tempfile
 import unittest
-from pathlib import Path
-from typing import override
 from unittest.mock import patch
 
-import attrs
 import numpy as np
-from scipy.interpolate import PchipInterpolator
 
-from rmtpy.simulations import (
-    TimeDelayStatisticsSimulation,
-)
-from rmtpy.simulations.enums import ExecutionState
-from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
-    TimeDelayHistogram,
-)
-from rmtpy.simulations.unfolding import (
-    TruncatedPolynomialCDFFactory,
-    unfold_time_delays,
-)
-from tests.support import (
-    as_energy_argument,
-    assert_observed_draws,
-    bounded_test_matrix,
-    build_compound,
-    fake_delay_stream,
-    histogram_counts,
-)
+from rmtpy import api
+from rmtpy.delay_coordinates import unfold
+from rmtpy.families.delays import unpack
+from tests import delay_views as delay
+from tests.support import build_compound
 
 
 class DelayUnfoldingTests(unittest.TestCase):
     def test_reciprocal_width_unfolding_and_sample_validation(self) -> None:
-        time_delays = np.array([2.0, 4.0, np.nan, np.inf, 0.0, -1.0])
-        unfolded = unfold_time_delays(
-            time_delays, energy=0.25, cdf=lambda values: values, dimension=2
-        )
-        np.testing.assert_allclose(unfolded, np.array([1.0, 2.0]))
-        empty = unfold_time_delays(
-            np.array([0.0, -1.0, np.nan]),
-            energy=0.0,
-            cdf=lambda values: values,
+        data = unfold(
+            np.array([2.0, 4.0, np.nan, np.inf, 0.0, -1.0]),
+            energies=0.25,
+            cdf=lambda x: x,
+            support=(-1.0, 1.0),
             dimension=2,
         )
-        self.assertEqual(empty.size, 0)
-        simulation = TimeDelayStatisticsSimulation(
-            coupling_multipliers=(1.0,),
-            compound=build_compound(),
-            energies=as_energy_argument((-0.1, 0.1)),
-            realizs=1,
-        )
-        malformed = np.ones((2, 1))
+        np.testing.assert_allclose(data, [1.0, 2.0, np.nan, np.nan, np.nan, np.nan])
+        spec = delay.plan(energies=(-0.1, 0.1))
+        from dataclasses import replace
+
+        sample = api.sample(spec, indices=[1], workers=1)
+        broken = replace(sample.rows[0], packed=np.ones((2, 1)))
         with (
-            fake_delay_stream(return_value=iter(((malformed, np.array([-0.5, 0.5])),))),
+            patch("rmtpy.families.delays.measure", return_value=broken),
             self.assertRaises(ValueError),
         ):
-            simulation.execute()
-        self.assertEqual(simulation.execution_state, ExecutionState.FAILED)
-        with self.assertRaises(RuntimeError):
-            simulation.execute()
-        with self.assertRaises(RuntimeError):
-            _ = simulation.save()
-        with self.assertRaises(RuntimeError):
-            simulation.plot(Path("unused"))
+            api.sample(spec, indices=[1], workers=1)
 
 
 class DelaySamplingTests(unittest.TestCase):
-    @override
-    def setUp(self) -> None:
-        matrix_patch = patch(
-            "rmtpy.ensembles.goe.build_goe_matrix", new=bounded_test_matrix
-        )
-        _ = matrix_patch.start()
-        self.addCleanup(matrix_patch.stop)
-
     def test_seeded_sampling_and_unfolding_match_control(self) -> None:
-        simulation = TimeDelayStatisticsSimulation(
-            coupling_multipliers=(1.0,),
-            compound=build_compound(max_degree=2, seed=314159),
-            energies=as_energy_argument((-0.1, 0.1)),
-            realizs=2,
-        )
-        control = build_compound(max_degree=2, seed=314159)
-        observed = []
-        cdf_factory = TruncatedPolynomialCDFFactory(
-            density=control.ensemble.spectral_density, degrees=(1, 2)
-        )
-        samples: list[np.ndarray] = []
-        variate_cdfs_by_sample: list[tuple[PchipInterpolator, ...]] = []
-        for time_delays, closed_eigenvalues in control.time_delays_stream(
-            energies=simulation.energies, indices=(1, 2), observe=observed.append
-        ):
-            samples.append(time_delays.copy())
-            coefficients = control.ensemble.spectral_density.compute_variate_coeffs(
-                closed_eigenvalues
+        source = build_compound(max_degree=2, seed=314159)
+        energies = np.array([-0.1, 0.1])
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(
+                root,
+                source=source.ensemble,
+                contacts=source,
+                energies=energies,
+                indices=(1, 2),
             )
-            variate_cdfs_by_sample.append(
-                cdf_factory.build_interpolators_from_coeffs(coefficients)
-            )
-        simulation.execute()
-        self.assertEqual(simulation.compound.ensemble.sequence, control.ensemble.sequence)
-        assert_observed_draws(self, simulation, observed)
-        for energy_index, energy in enumerate(simulation.energies):
-            raw_samples = tuple(sample[energy_index] for sample in samples)
-            raw_histogram = simulation.results[1.0].raw_buffers.time_delays[energy_index]
-            assert raw_histogram.mean_time_delay is not None
-            np.testing.assert_array_equal(
-                raw_histogram.counts,
-                histogram_counts(raw_samples, bins=raw_histogram.bins),
-            )
-            self.assertAlmostEqual(
-                raw_histogram.mean_time_delay, float(np.mean(np.concatenate(raw_samples)))
-            )
-            weight_samples = np.concatenate(
-                [
-                    unfold_time_delays(
-                        sample[energy_index],
-                        energy=float(energy),
-                        cdf=control.ensemble.spectral_density.weight_cdf,
-                        dimension=control.ensemble.dimension,
-                    )
-                    for sample in samples
-                ]
-            )
-            weight_histogram = simulation.results[1.0].wgt_unfolded_buffers.time_delays[
-                energy_index
-            ]
-            assert weight_histogram.mean_time_delay is not None
-            self.assertAlmostEqual(
-                weight_histogram.mean_time_delay, float(np.mean(weight_samples))
-            )
-            for degree_index, buffers in enumerate(
-                simulation.results[1.0].var_unfolded_buffers
+            control = list(source.wigner_smith_matrix_stream((1, 2), energies=energies))
+            q = np.linalg.eigvalsh([matrices for matrices, _ in control])
+            np.testing.assert_allclose(q, np.linalg.eigvalsh(unpack(run.packed))[:, 0])
+            for coord, degree in (
+                ("raw", None),
+                ("ensemble", None),
+                ("fit", 1),
+                ("fit", 2),
             ):
-                variate_samples = tuple(
-                    (
-                        unfold_time_delays(
-                            sample[energy_index],
-                            energy=float(energy),
-                            cdf=cdfs[degree_index],
-                            dimension=control.ensemble.dimension,
-                        )
-                        for sample, cdfs in zip(
-                            samples, variate_cdfs_by_sample, strict=True
-                        )
+                data = delay.estimate(run, coordinate=coord, degree=degree).values
+                for e, energy in enumerate(energies):
+                    for i, row in enumerate(run.rows):
+                        if coord == "raw":
+                            expected = q[i, e]
+                        else:
+                            density = source.ensemble.spectral_density
+                            cdf = density.weight_cdf
+                            if degree:
+                                from rmtpy.simulations.unfolding import (
+                                    TruncatedPolynomialCDFFactory,
+                                )
+
+                                coeff = density.compute_variate_coeffs(row.energies)
+                                if (
+                                    not np.isfinite(data["coefficients"][i]).all()
+                                    or not np.isfinite(data["samples"][i, 0, e]).any()
+                                ):
+                                    self.assertTrue(data["mapping_failed"][i, 0, e].all())
+                                    continue
+                                np.testing.assert_allclose(
+                                    data["coefficients"][i], coeff[: degree + 1]
+                                )
+                                (cdf,) = TruncatedPolynomialCDFFactory(
+                                    density=density, degrees=[degree]
+                                ).build_interpolators_from_coeffs(coeff)
+                            expected = unfold(
+                                q[i, e],
+                                energies=energy,
+                                cdf=cdf,
+                                support=density.support,
+                                dimension=2,
+                            )
+                        np.testing.assert_allclose(data["samples"][i, 0, e], expected)
+                    self.assertEqual(
+                        data["counts"][0, e].sum() + data["rejected"][0, e], 4
                     )
-                )
-                variate_histogram = buffers.time_delays[energy_index]
-                assert variate_histogram.mean_time_delay is not None
-                np.testing.assert_array_equal(
-                    variate_histogram.counts,
-                    histogram_counts(variate_samples, bins=variate_histogram.bins),
-                )
-                self.assertAlmostEqual(
-                    variate_histogram.mean_time_delay,
-                    float(np.mean(np.concatenate(variate_samples))),
-                )
 
 
 class DelayAccountingTests(unittest.TestCase):
-    def histogram(self):
-        return TimeDelayHistogram(
-            support=(0.0, 2.0),
-            log_base=10.0,
-            num_bins=2,
-            scale=1.0,
-            energy=0.0,
-            energy_index=0,
-        )
-
     def test_boundaries_tail_mass_empty_and_rejected_samples(self):
-        h = self.histogram()
-        self.assertIsNone(h.mean_time_delay)
-        h.add_histogram_contribution(
-            np.array([0.0, 1.0, 9.0, 10.0, 99.0, 100.0]), rejected_count=2
+        data = delay.distribution([[0.0, 1.0, 9.0, 10.0, 99.0, 100.0, np.nan, np.inf]])
+        np.testing.assert_array_equal(data["counts"].ravel(), [1, 2, 3, 0])
+        self.assertEqual(data["draw_retained"].item(), 6)
+        self.assertAlmostEqual(np.sum(data["density"] * np.diff([1, 10, 100])), 5 / 6)
+        self.assertAlmostEqual(data["mean"].item(), 219 / 6)
+        tails = delay.distribution([[0.0, 1000.0]])
+        np.testing.assert_array_equal(tails["density"], 0)
+        joint = delay.distribution(
+            [
+                [0.0, 1.0, 9.0, 10.0, 99.0, 100.0],
+                [0.0, 1000.0, np.nan, np.nan, np.nan, np.nan],
+            ]
         )
-        h.add_histogram_contribution(np.empty(0))
-        h.compute_statistics()
-        np.testing.assert_array_equal(h.counts, [2, 2])
-        self.assertEqual(
-            (h.sample_count, h.underflow, h.overflow, h.rejected_count, h.realizs),
-            (8, 1, 1, 2, 2),
-        )
-        self.assertAlmostEqual(float(np.sum(h.histogram * np.diff(h.bins))), 0.5)
-        self.assertEqual(h.time_delay_sum, 219.0)
-        self.assertEqual(h.mean_time_delay, 219.0 / 6)
-        with self.assertRaises(ValueError):
-            h.add_histogram_contribution(np.array([np.nan]))
-        self.assertEqual(h.sample_count, 8)
-        self.assertEqual(h.time_delay_sum, 219.0)
-        tail = self.histogram()
-        tail.add_histogram_contribution(np.array([0.0, 1000.0]))
-        tail.compute_statistics()
-        np.testing.assert_array_equal(tail.histogram, 0)
-        h.add_data_contribution(tail)
-        h._validate_accumulators()
-        self.assertEqual((h.sample_count, h.underflow, h.overflow), (10, 2, 2))
-        h.compute_statistics()
-        self.assertAlmostEqual(float(np.sum(h.histogram * np.diff(h.bins))), 0.4)
-        self.assertEqual(h.time_delay_sum, 1219.0)
-        self.assertEqual(h.mean_time_delay, 1219.0 / 8)
+        self.assertAlmostEqual(joint["mean"].item(), 1219 / 8)
 
     def test_mean_preserves_sample_filtering_and_weights_accepted_samples(self):
-        first, second = self.histogram(), self.histogram()
-        first.add_histogram_contribution(np.array([-2.0, 0.0]))
-        self.assertEqual(first.mean_time_delay, -1.0)
-        second.add_histogram_contribution(np.array([4.0, 8.0, 12.0]), rejected_count=2)
-        self.assertEqual(second.mean_time_delay, 8.0)
-        first.add_data_contribution(second)
-        first.compute_statistics()
-        first.reset_statistics()
-        first._validate_accumulators()
-        self.assertEqual(first.time_delay_sum, 22.0)
-        self.assertEqual(first.mean_time_delay, 22.0 / 5)
-
-        empty = self.histogram()
-        empty.add_histogram_contribution(np.empty(0), rejected_count=3)
-        self.assertIsNone(empty.mean_time_delay)
-        with self.assertRaises(ValueError):
-            attrs.evolve(empty, time_delay_sum=1.0)
+        data = delay.distribution([[-2.0, 0.0, np.nan], [4.0, 8.0, 12.0]])
+        self.assertEqual(data["mean"].item(), 22 / 5)
+        self.assertTrue(np.isnan(delay.distribution([[np.nan, np.nan]])["mean"].item()))
 
     def test_closed_channels_are_accounted_for_in_unfolding(self):
-        simulation = TimeDelayStatisticsSimulation(
-            compound=attrs.evolve(build_compound(), couplings=np.zeros(2)),
-            energies=[0],
-            realizs=2,
-            coupling_multipliers=(1,),
-            raw_log_delay_range=(-3, 3),
-            unfolded_log_delay_range=(-3, 3),
-            delay_num_bins=40,
-        )
-        simulation.execute()
-        result = simulation.results[1]
-        self.assertEqual(result.raw_buffers.time_delays[0].underflow, 4)
-        self.assertEqual(result.wgt_unfolded_buffers.time_delays[0].rejected_count, 4)
-        self.assertEqual(result.raw_buffers.time_delays[0].mean_time_delay, 0.0)
-        self.assertIsNone(result.wgt_unfolded_buffers.time_delays[0].mean_time_delay)
-        for data in simulation:
-            assert isinstance(data, TimeDelayHistogram)
-            self.assertEqual(data.sample_count, 4)
-            data._validate_accumulators()
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root, multipliers=[0.0], indices=[1, 2])
+            raw = delay.estimate(run).values
+            self.assertEqual(raw["counts"][0, 0, 0], 4)
+            self.assertEqual(raw["mean"].item(), 0.0)
+            mapped = delay.estimate(run, coordinate="ensemble").values
+            self.assertEqual(mapped["rejected"].item(), 4)
+            self.assertTrue(np.isnan(mapped["mean"].item()))

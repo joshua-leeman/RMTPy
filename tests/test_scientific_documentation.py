@@ -17,9 +17,6 @@ from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble
 from rmtpy.conversion import RMT_CONVERTER
 from rmtpy.ensembles import GOE, GSE, Poisson
 from rmtpy.families import resonances
-from rmtpy.simulations import (
-    TimeDelayStatisticsSimulation,
-)
 from rmtpy.simulations.resonance_statistics.width_references import (
     width_reference_parameters,
 )
@@ -28,6 +25,7 @@ from rmtpy.theory.covariance import (
 )
 from rmtpy.theory.spectra import gaussian_bulk
 from rmtpy.theory.transmission import predict_transmission
+from tests import delay_views as delay
 
 
 def symplectic_form(dimension):
@@ -215,17 +213,15 @@ class FixedBasisGSEContactsTests(unittest.TestCase):
                 atol=1e-8,
             )
             self.assertEqual(c.ensemble.sequence, state)
-            simulation = TimeDelayStatisticsSimulation(
-                compound=c, energies=[0.123], realizs=2, coupling_multipliers=(1.0,)
-            )
-            simulation.execute()
             with tempfile.TemporaryDirectory() as root:
-                directory = simulation.save(root)
-                restored = TimeDelayStatisticsSimulation.load(directory)
-                self.assertEqual(restored.compound.channel_model, "kramers-paired")
+                run = delay.saved(
+                    root, source=c.ensemble, contacts=c, energies=[0.123], indices=[1, 2]
+                )
+                hist = delay.estimate(run)
+                self.assertTrue(run.plan.contacts.preserves_antiunitary)
+                self.assertEqual(c.channel_model, "kramers-paired")
                 np.testing.assert_array_equal(
-                    restored.results[1.0].raw_buffers.time_delays[0].counts,
-                    simulation.results[1.0].raw_buffers.time_delays[0].counts,
+                    delay.reopen(run, hist).values["counts"], hist.values["counts"]
                 )
 
 

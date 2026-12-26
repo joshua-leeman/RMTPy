@@ -10,23 +10,12 @@ import attrs
 import numpy as np
 
 from rmtpy import api, sampling
-from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
-from rmtpy.compounds.base_compound import COMPOUND_REGISTRY
-from rmtpy.conversion import AttrsFields, SourceDict, canonicalize_source_dict
 from rmtpy.draws import draw_index, unsigned
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, ManyBodyEnsemble, Poisson
-from rmtpy.ensembles.base_ensemble import ENSEMBLE_REGISTRY
 from rmtpy.plans import validate_capacity
 from rmtpy.power import window_spec
 from rmtpy.records import Plan, Run
 from rmtpy.sampling import ordered_indices, partition
-from rmtpy.serialization import json_value, unwrap_json_value
-from rmtpy.simulations import (
-    Simulation,
-    TimeDelayStatisticsSimulation,
-)
-from rmtpy.simulations.base_simulation import SimulationManifest
-from rmtpy.simulations.enums import ExecutionState
 
 from .validation import reject_unknown_keys, validate_mapping, validate_positive_integer
 
@@ -46,19 +35,6 @@ ENSEMBLE_TYPES: dict[str, type[ManyBodyEnsemble]] = {
     "syk": SYK,
     "sachdevyekitaev": SYK,
     "sachdevyekitaevensemble": SYK,
-}
-
-COMPOUND_TYPES: dict[str, type[CompoundEnsemble]] = {
-    "compound": CompoundEnsemble,
-    "compoundensemble": CompoundEnsemble,
-    "poissoncompound": PoissonCompoundEnsemble,
-    "poissoncompoundensemble": PoissonCompoundEnsemble,
-    "sykcompound": SYKCompoundEnsemble,
-    "sykcompoundensemble": SYKCompoundEnsemble,
-}
-
-SIMULATION_TYPES: dict[str, type[Simulation]] = {
-    "timedelaystatistics": TimeDelayStatisticsSimulation,
 }
 
 SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
@@ -95,16 +71,17 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
             "totals",
         },
     ),
-    "timedelaystatistics": (
+    "delays": (
         {
+            "fields",
+            "coordinate",
+            "contacts",
+            "multipliers",
             "energies",
-            "spectral_overlay",
-            "coupling_multipliers",
-            "raw_log_delay_range",
-            "unfolded_log_delay_range",
-            "delay_num_bins",
+            "tile",
+            "histogram",
         },
-        {"energies"},
+        {"fields", "coordinate", "contacts", "multipliers", "energies"},
     ),
     "transmission": (
         {
@@ -122,7 +99,7 @@ SIMULATION_ARGUMENTS: dict[str, tuple[set[str], set[str]]] = {
 }
 
 SWEEPS = ("correlations", "enhancement")
-CONTACT_EXPERIMENTS = ("resonances", "widths", "transmission", *SWEEPS)
+CONTACT_EXPERIMENTS = ("delays", "resonances", "widths", "transmission", *SWEEPS)
 for experiment in SWEEPS:
     required = {"fields", "coordinate", "contacts", "multipliers"}
     SIMULATION_ARGUMENTS[experiment] = (
@@ -230,62 +207,6 @@ def _build_ensemble(
         raise TypeError(f"Invalid parameters for {ensemble_cls.__name__}: {exc}") from exc
 
     return ensemble
-
-
-def _build_compound(
-    mapping: Mapping[str, object],
-    /,
-    *,
-    ensemble: ManyBodyEnsemble,
-) -> CompoundEnsemble:
-    arguments = dict(mapping)
-    compound_name = _pop_name(arguments, label="Compound")
-    _rename_aliases(
-        arguments,
-        {
-            "Nf": "num_free_complex_fermions",
-            "v": "couplings",
-        },
-    )
-    if "ensemble" in arguments:
-        raise ValueError("Pass the ensemble through `--ensemble`, not `--compound`.")
-
-    if compound_name is None:
-        if isinstance(ensemble, SYK):
-            compound_cls = SYKCompoundEnsemble
-        elif isinstance(ensemble, Poisson):
-            compound_cls = PoissonCompoundEnsemble
-        else:
-            compound_cls = CompoundEnsemble
-    else:
-        try:
-            compound_cls = COMPOUND_TYPES[normalize_name(compound_name)]
-        except KeyError as exc:
-            choices = ", ".join(("Compound", "PoissonCompound", "SYKCompound"))
-            raise ValueError(
-                f"Unknown compound {compound_name!r}; choose one of {choices}."
-            ) from exc
-
-    try:
-        compound_factory = cast(Callable[..., CompoundEnsemble], compound_cls)
-        compound = compound_factory(ensemble=ensemble, **arguments)
-    except TypeError as exc:
-        raise TypeError(f"Invalid parameters for {compound_cls.__name__}: {exc}") from exc
-
-    if (
-        isinstance(compound, SYKCompoundEnsemble)
-        and compound.num_free_complex_fermions is not None
-        and (
-            compound.ensemble.is_even_parity
-            != (compound.num_free_complex_fermions % 2 == 0)
-        )
-    ):
-        raise ValueError(
-            "SYK parity and `num_free_complex_fermions` must agree: "
-            + "use an even `Nf` for even parity or an odd `Nf` for odd parity."
-        )
-
-    return compound
 
 
 def infer_job_name(ensemble: Mapping[str, object], /) -> str:
@@ -434,9 +355,9 @@ class StateRequest(SpectralRequest):
 
 @attrs.frozen(kw_only=True, eq=True, weakref_slot=False)
 class ScientificSpec:
-    manifest: SimulationManifest | SpectralRequest = attrs.field(
+    manifest: SpectralRequest = attrs.field(
         converter=deepcopy,
-        validator=attrs.validators.instance_of((SimulationManifest, SpectralRequest)),
+        validator=attrs.validators.instance_of(SpectralRequest),
         repr=False,
     )
     tasks: int
@@ -452,163 +373,114 @@ class ScientificSpec:
         unsigned(self.tasks, bits=32, name="tasks")
         if any(character in self.directory for character in ("\n", "\r", "\0")):
             raise ValueError("Output paths may not contain newlines or NUL characters.")
-        if isinstance(self.manifest, SpectralRequest):
-            validate_positive_integer(self.manifest.realizs, label="realizs")
-            if (
-                self.indices != ordered_indices(self.indices)
-                or self.total_realizs != self.manifest.realizs
+        validate_positive_integer(self.manifest.realizs, label="realizs")
+        if (
+            self.indices != ordered_indices(self.indices)
+            or self.total_realizs != self.manifest.realizs
+        ):
+            raise ValueError(
+                "Assignment requires sorted distinct indices and matching count."
+            )
+        validate_capacity(self.manifest.plan(), workers=1, count=self.total_realizs)
+        if (
+            isinstance(self.manifest, ContactRequest)
+            and self.manifest.experiment == "widths"
+        ):
+            histogram = validate_mapping(self.plot_arguments, label="Histogram")
+            if self.plot or histogram:
+                _check_histogram(self.manifest.plan(), histogram)
+            return
+        if (
+            isinstance(self.manifest, ContactRequest)
+            and self.manifest.experiment == "delays"
+        ):
+            settings = validate_mapping(self.plot_arguments, label="Delay histogram")
+            if self.plot or settings:
+                reject_unknown_keys(
+                    settings,
+                    {
+                        "observable",
+                        "edges",
+                        "coordinate",
+                        "degree",
+                        "transmission",
+                        "model",
+                        "incident",
+                        "overlay",
+                        "spacing",
+                    },
+                    label="delay histogram",
+                )
+                edges = np.asarray(settings.get("edges"))
+                if (
+                    settings.get("observable")
+                    not in ("proper", "incident", "incident_mean", "adjusted")
+                    or edges.ndim != 1
+                    or len(edges) < 2
+                    or edges.dtype.kind not in "iuf"
+                    or not np.isfinite(edges).all()
+                    or np.any(edges <= 0)
+                    or np.any(edges[1:] <= edges[:-1])
+                ):
+                    raise ValueError(
+                        "Specify a delay observable and ordered positive edges"
+                    )
+                if settings.get("coordinate", "raw") not in (
+                    "raw",
+                    "ensemble",
+                    "fit",
+                ) or (settings.get("coordinate") == "fit") != ("degree" in settings):
+                    raise ValueError("Only fitted delays require a degree")
+                if "degree" in settings:
+                    validate_positive_integer(settings["degree"], label="degree")
+                if (
+                    settings["observable"].startswith("incident")
+                    and "incident" not in settings
+                ):
+                    raise ValueError("Specify a physical incident preparation")
+                if (
+                    settings["observable"] == "adjusted"
+                    and "transmission" not in settings
+                ):
+                    raise ValueError("Specify a transmission model")
+            return
+        if isinstance(self.manifest, StateRequest) or (
+            isinstance(self.manifest, ContactRequest)
+            and self.manifest.experiment in ("transmission", *SWEEPS)
+        ):
+            if validate_mapping(self.plot_arguments, label="Plot arguments"):
+                raise ValueError("These figures use the measured physical grid.")
+            return
+        arguments = validate_mapping(self.plot_arguments, label="Power")
+        reject_unknown_keys(arguments, SIMULATION_ARGUMENTS["spectra"][0], label="power")
+        if self.plot and not arguments:
+            raise ValueError("Provide a power grid to plot scheduled spectra.")
+        if arguments:
+            if "times" not in arguments:
+                raise ValueError("Specify the power grid.")
+            coordinate = arguments.get("coordinate", "raw")
+            degree = arguments.get("degree")
+            if coordinate not in ("raw", "ensemble", "fit") or (coordinate == "fit") != (
+                "degree" in arguments
             ):
                 raise ValueError(
-                    "Assignment requires sorted distinct indices and matching count."
+                    "Select a spectral coordinate and a degree for fits only."
                 )
-            validate_capacity(self.manifest.plan(), workers=1, count=self.total_realizs)
+            if coordinate == "fit":
+                validate_positive_integer(degree, label="degree")
+            if isinstance(self.manifest, ContactRequest) and coordinate != "raw":
+                raise ValueError("Scheduled pole powers require physical times")
+            window_spec(arguments.get("window"))
+            times = np.asarray(arguments["times"])
             if (
-                isinstance(self.manifest, ContactRequest)
-                and self.manifest.experiment == "widths"
+                times.ndim != 1
+                or not times.size
+                or times.dtype.kind not in "iuf"
+                or not np.all(np.isfinite(times))
+                or isinstance(self.manifest, ContactRequest)
+                and np.any(times < 0)
             ):
-                histogram = validate_mapping(self.plot_arguments, label="Histogram")
-                if self.plot or histogram:
-                    _check_histogram(self.manifest.plan(), histogram)
-                return
-            if isinstance(self.manifest, StateRequest) or (
-                isinstance(self.manifest, ContactRequest)
-                and self.manifest.experiment in ("transmission", *SWEEPS)
-            ):
-                if validate_mapping(self.plot_arguments, label="Plot arguments"):
-                    raise ValueError("These figures use the measured physical grid.")
-                return
-            arguments = validate_mapping(self.plot_arguments, label="Power")
-            reject_unknown_keys(
-                arguments, SIMULATION_ARGUMENTS["spectra"][0], label="power"
-            )
-            if self.plot and not arguments:
-                raise ValueError("Provide a power grid to plot scheduled spectra.")
-            if arguments:
-                if "times" not in arguments:
-                    raise ValueError("Specify the power grid.")
-                coordinate = arguments.get("coordinate", "raw")
-                degree = arguments.get("degree")
-                if coordinate not in ("raw", "ensemble", "fit") or (
-                    coordinate == "fit"
-                ) != ("degree" in arguments):
-                    raise ValueError(
-                        "Select a spectral coordinate and a degree for fits only."
-                    )
-                if coordinate == "fit":
-                    validate_positive_integer(degree, label="degree")
-                if isinstance(self.manifest, ContactRequest) and coordinate != "raw":
-                    raise ValueError("Scheduled pole powers require physical times")
-                window_spec(arguments.get("window"))
-                times = np.asarray(arguments["times"])
-                if (
-                    times.ndim != 1
-                    or not times.size
-                    or times.dtype.kind not in "iuf"
-                    or not np.all(np.isfinite(times))
-                    or isinstance(self.manifest, ContactRequest)
-                    and np.any(times < 0)
-                ):
-                    raise ValueError("Expected finite power times.")
-            return
-        if set(self.manifest.configuration) != {"module", "type", "parameters"}:
-            raise ValueError(
-                "Simulation configuration fields do not match the required structure."
-            )
-        if self.manifest.execution != {"execution_state": ExecutionState.NEW}:
-            raise ValueError("The scientific specification requires a fresh manifest.")
-
-        simulation_type = self.manifest.simulation_class
-        if simulation_type not in SIMULATION_TYPES.values():
-            raise ValueError(
-                "The scientific specification uses an unsupported simulation."
-            )
-        parameters = cast(dict[str, object], self.manifest.configuration["parameters"])
-        allowed = {
-            field.name
-            for field in cast(AttrsFields, attrs.fields(simulation_type))
-            if field.init
-        }
-        reject_unknown_keys(parameters, allowed, label="simulation parameter")
-        if set(parameters) != allowed:
-            raise ValueError(
-                "The scientific specification is missing simulation parameters."
-            )
-        validate_positive_integer(parameters["realizs"], label="realizs")
-        if parameters["realizs"] != self.total_realizs:
-            raise ValueError("Manifest realization count must match the index set.")
-        if self.indices != ordered_indices(self.indices):
-            raise ValueError("Manifest indices must be in increasing order.")
-
-        self._validate_ensemble_configuration(parameters)
-
-        arguments = validate_mapping(self.plot_arguments, label="Plot arguments")
-        allowed_plot: set[str] = (
-            {"spectral_overlay"}
-            if simulation_type is TimeDelayStatisticsSimulation
-            else set()
-        )
-        reject_unknown_keys(arguments, allowed_plot, label="plot argument")
-        if "spectral_overlay" in arguments:
-            overlay = validate_mapping(
-                arguments["spectral_overlay"], label="Spectral overlay"
-            )
-            if (
-                set(overlay) != {"store", "estimates"}
-                or not isinstance(overlay["store"], str)
-                or not overlay["store"]
-                or not isinstance(overlay["estimates"], list)
-                or not overlay["estimates"]
-                or not all(
-                    isinstance(identifier, str)
-                    and re.fullmatch("[a-f0-9]{64}", identifier)
-                    for identifier in overlay["estimates"]
-                )
-            ):
-                raise ValueError("Provide a spectral store and saved estimate IDs.")
-
-    def _validate_ensemble_configuration(self, parameters: dict[str, object]) -> None:
-        compound = cast(
-            SourceDict, validate_mapping(parameters["compound"], label="Compound")
-        )
-        compound = canonicalize_source_dict(compound, registry=COMPOUND_REGISTRY)
-        compound_parameters = validate_mapping(
-            compound["parameters"], label="Compound parameters"
-        )
-        ensemble = validate_mapping(compound_parameters["ensemble"], label="Ensemble")
-        ensemble = canonicalize_source_dict(
-            cast(SourceDict, ensemble), registry=ENSEMBLE_REGISTRY
-        )
-        ensemble_parameters = validate_mapping(
-            ensemble["parameters"], label="Ensemble parameters"
-        )
-        sequences = self.manifest.rng.get("sequences")
-        if not isinstance(sequences, list) or len(sequences) != 1:
-            raise ValueError("A job requires a single indexed sequence.")
-        sequence = validate_mapping(sequences[0], label="Sequence")
-        for name in ("seed", "stream"):
-            value = unsigned(ensemble_parameters[name], bits=128, name=name)
-            if unsigned(sequence[name], bits=128, name=name) != value:
-                raise ValueError(f"Ensemble and manifest {name} must match.")
-        expected_keys = {"measurement", "sequences", "failures", "contacts"}
-        if set(self.manifest.rng) != expected_keys or set(sequence) != {
-            "seed",
-            "stream",
-            "generation",
-            "environment",
-            "draws",
-        }:
-            raise ValueError("Unexpected simulation identity fields.")
-        if sequence["draws"] != [] or self.manifest.rng["failures"] != []:
-            raise ValueError("A job requires an unused sequence.")
-        dtype = unwrap_json_value(ensemble_parameters["dtype"])
-        if not isinstance(dtype, np.dtype):
-            raise TypeError("Ensemble dtype must be an encoded NumPy dtype.")
-        expected_dtype = {
-            "real": np.dtype(dtype.char.lower()).name,
-            "complex": np.dtype(dtype.char.upper()).name,
-        }
-        if self.manifest.dtype != expected_dtype:
-            raise ValueError("Ensemble and manifest dtypes must match.")
+                raise ValueError("Expected finite power times.")
 
     @classmethod
     def create(
@@ -654,15 +526,12 @@ class ScientificSpec:
         if not isinstance(cast(object, directory), str | Path):
             raise TypeError("`directory` must be a string or Path.")
 
-        plot_arguments: dict[str, object] = {}
-        if "spectral_overlay" in arguments:
-            plot_arguments["spectral_overlay"] = arguments.pop("spectral_overlay")
         ensemble_instance = _build_ensemble(ensemble)
         if simulation_name in CONTACT_EXPERIMENTS:
             if compound is not None:
                 raise ValueError("Supply realized contacts in the measurement")
             plot_arguments = arguments.pop(
-                "histogram" if simulation_name == "widths" else "power", {}
+                "histogram" if simulation_name in ("widths", "delays") else "power", {}
             )
             plan = api.plan(
                 ensemble_instance,
@@ -698,6 +567,8 @@ class ScientificSpec:
                     tile=plan.tile,
                     binding=plan.binding,
                 )
+            if simulation_name == "delays":
+                measurements.update(energies=list(plan.energies), tile=plan.tile)
             if simulation_name == "transmission":
                 measurements.update(
                     energies=list(plan.energies),
@@ -781,21 +652,7 @@ class ScientificSpec:
                 plot=plot,
                 plot_arguments=arguments,
             )
-        simulation_type = SIMULATION_TYPES[simulation_name]
-        arguments["compound"] = _build_compound(
-            compound or {}, ensemble=ensemble_instance
-        )
-        instance = cast(Callable[..., Simulation], simulation_type)(
-            realizs=realizs, indices=indices, **arguments
-        )
-
-        return cls(
-            manifest=instance.manifest,
-            tasks=tasks,
-            directory=str(directory),
-            plot=plot,
-            plot_arguments=cast(dict[str, object], json_value(plot_arguments)),
-        )
+        raise ValueError("Unsupported experiment")
 
     @classmethod
     def from_dict(cls, value: Mapping[str, object], /) -> ScientificSpec:
@@ -809,13 +666,7 @@ class ScientificSpec:
             if set(manifest) == set(attrs.fields_dict(request)):
                 arguments["manifest"] = request(**manifest)
                 return cls(**arguments)
-        if set(manifest) != set(attrs.fields_dict(SimulationManifest)):
-            raise ValueError("Manifest fields do not match the required structure.")
-        arguments["manifest"] = cast(
-            Callable[..., SimulationManifest], SimulationManifest
-        )(**manifest)
-
-        return cast(Callable[..., ScientificSpec], cls)(**arguments)
+        raise ValueError("Manifest fields do not match the required structure.")
 
     @classmethod
     def from_json(cls, value: str, /) -> ScientificSpec:
@@ -824,10 +675,7 @@ class ScientificSpec:
 
     @property
     def indices(self) -> tuple[int, ...]:
-        if isinstance(self.manifest, SpectralRequest):
-            return self.manifest.indices
-        parameters = self.manifest.configuration["parameters"]
-        return tuple(parameters["indices"])
+        return self.manifest.indices
 
     @property
     def total_realizs(self) -> int:
@@ -835,20 +683,6 @@ class ScientificSpec:
 
     def assigned_indices(self, rank: int, /) -> tuple[int, ...]:
         return partition(self.indices, tasks=self.tasks, rank=rank)
-
-    def create_simulation(self, *, rank: int | None = None) -> Simulation:
-        if isinstance(self.manifest, SpectralRequest):
-            raise TypeError("Use the indexed measurement plan.")
-        if rank is None:
-            return self.manifest.create_simulation()
-
-        assigned = self.assigned_indices(rank)
-        if not assigned:
-            raise ValueError("An empty rank has no simulation.")
-        return self.manifest.create_simulation(
-            realizs=len(assigned),
-            indices=assigned,
-        )
 
     def to_dict(self) -> dict[str, object]:
         return cast(dict[str, object], attrs.asdict(self))

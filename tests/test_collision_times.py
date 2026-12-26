@@ -1,248 +1,196 @@
-"""Independent checks of collision samples, logarithmic histograms and Eq. (16)."""
-
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import patch
 
-import attrs
 import numpy as np
 from matplotlib import pyplot as plt
 from scipy.integrate import quad
 from scipy.optimize import brentq
 
-from rmtpy import solves
-from rmtpy.simulations import TimeDelayStatisticsSimulation
-from rmtpy.simulations.base_plot import Plot
-from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
-    TimeDelayHistogram,
-    TimeDelayHistogramPlot,
-    UnfoldedTimeDelayHistogramPlot,
-)
-from rmtpy.simulations.unfolding import unfold_time_delays
-from rmtpy.universal import time_delay_pdf
-from tests.support import (
-    PlotTestCase,
-    assert_data_equal,
-    build_compound,
-    histogram_counts,
-    no_sampling,
-)
-
-THEORY = "rmtpy.simulations.time_delay_statistics.time_delay_statistics_simulation.predict_transmission"
-
-
-def predict(transmissions):
-    return SimpleNamespace(transmission_coefficients=np.asarray(transmissions).T)
-
-
-def accepted_mean(histogram: TimeDelayHistogram) -> float:
-    value = histogram.mean_time_delay
-    assert value is not None
-    return value
+from rmtpy import api
+from rmtpy.delay_coordinates import unfold
+from rmtpy.families.delay_statistics import modes
+from rmtpy.theory.delays import time_delay_pdf
+from tests import delay_views as delay
+from tests.support import PlotTestCase, no_sampling
 
 
 class CollisionSamplingTests(unittest.TestCase):
     def test_complex_eigenvectors_mix_physical_channels_before_unfolding(self):
-        compound = attrs.evolve(build_compound(max_degree=0), couplings=[0.3, 0.8])
-        simulation = TimeDelayStatisticsSimulation(
-            compound=compound,
-            energies=[0.0, 0.1],
-            realizs=1,
-            coupling_multipliers=(1.0,),
-            delay_num_bins=30,
-        )
-        transmissions = np.array([[0.2, 0.8], [0.4, 0.9]])
+        T = np.array([[0.2, 0.8], [0.4, 0.9]])
         vectors = np.array(
             [
                 [[np.sqrt(0.8), np.sqrt(0.2)], [1j * np.sqrt(0.2), -1j * np.sqrt(0.8)]],
                 [[1, 1j], [1j, 1]],
             ],
-            dtype=complex,
+            complex,
         )
         vectors[1] /= np.sqrt(2)
-        delays = np.array([[2.0, 7.0], [3.0, 11.0]])
-        matrices = np.einsum("eab,eb,ecb->eac", vectors, delays, vectors.conj())
-        result = simulation.results[1.0]
-        workspace = solves.ChannelWorkspace(matrices.shape, matrices.dtype)
-        with patch(THEORY, return_value=predict(transmissions)) as solver:
-            simulation._prepare_references()
-            with patch.object(solves, "wigner_smith", return_value=matrices) as matrix:
-                simulation._accumulate_reaction_pair(workspace, matrices, result, cdfs=())
-            self.assertEqual(matrix.call_count, 1)
-            self.assertEqual(solver.call_count, 1)
-        expected = delays / np.einsum("eab,ea->eb", np.abs(vectors) ** 2, transmissions)
-        for index, values in enumerate(expected):
-            raw = result.raw_collision_buffers.time_delays[index]
-            weight = result.wgt_unfolded_collision_buffers.time_delays[index]
-            np.testing.assert_array_equal(
-                raw.counts, histogram_counts((values,), bins=raw.bins)
+        q = np.array([[2.0, 7.0], [3.0, 11.0]])
+        matrices = np.einsum("eab,eb,ecb->eac", vectors, q, vectors.conj())
+        expected = q / np.einsum("eab,ea->eb", abs(vectors) ** 2, T)
+        for matrix, t, values in zip(matrices, T, expected, strict=True):
+            np.testing.assert_allclose(modes(matrix, transmission=t)["adjusted"], values)
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root, energies=[0.0, 0.1])
+            raw = delay.estimate(run, "adjusted", transmission=T[None]).values
+            mapped = delay.estimate(
+                run, "adjusted", transmission=T[None], coordinate="ensemble"
+            ).values
+            from rmtpy.plans import ensemble_for
+
+            density = ensemble_for(run.plan.generation).spectral_density
+            grid = np.array(run.plan.energies)[:, None]
+
+            def transform(x):
+                return unfold(
+                    x,
+                    energies=grid,
+                    cdf=density.weight_cdf,
+                    support=density.support,
+                    dimension=run.plan.dimension,
+                )
+
+            denominator = np.einsum("nmeja,ea->nmej", raw["weights"], T)
+            np.testing.assert_allclose(raw["samples"], raw["proper"] / denominator)
+            actual = transform(raw["samples"])
+            np.testing.assert_allclose(mapped["samples"], actual)
+            self.assertTrue(
+                np.any(abs(actual - transform(raw["proper"]) / denominator) > 1.0e-6)
             )
-            self.assertAlmostEqual(accepted_mean(raw), float(np.mean(values)))
-            unfolded = unfold_time_delays(
-                values,
-                energy=float(simulation.energies[index]),
-                cdf=compound.ensemble.spectral_density.weight_cdf,
-                dimension=compound.ensemble.dimension,
-            )
-            self.assertAlmostEqual(accepted_mean(weight), float(np.mean(unfolded)))
-            unfolded_first = unfold_time_delays(
-                delays[index],
-                energy=float(simulation.energies[index]),
-                cdf=compound.ensemble.spectral_density.weight_cdf,
-                dimension=compound.ensemble.dimension,
-            ) / np.einsum("ab,a->b", np.abs(vectors[index]) ** 2, transmissions[index])
-            self.assertFalse(np.allclose(unfolded, unfolded_first, rtol=1e-6))
-            self.assertEqual(raw.sample_count, 2)
+            self.assertTrue((raw["counts"].sum(axis=-1) == 8).all())
 
     def test_uniform_scalar_and_array_couplings_use_eigenvalues_only(self):
-        for couplings in (0.5, [0.5, 0.5]):
-            simulation = TimeDelayStatisticsSimulation(
-                compound=attrs.evolve(build_compound(max_degree=0), couplings=couplings),
-                energies=[0],
-                realizs=1,
-                coupling_multipliers=(1,),
-            )
-            with (
-                patch(THEORY, return_value=predict([[0.25, 0.25]])),
-                patch(
+        for amplitudes in ([0.5, 0.5], [0.3, 0.8]):
+            with tempfile.TemporaryDirectory() as root:
+                run = delay.saved(root, contacts=np.eye(8, 2) * amplitudes)
+                with patch(
                     "numpy.linalg.eigh",
                     side_effect=AssertionError("Eigenvectors requested"),
-                ),
-            ):
-                simulation.execute()
-            result = simulation.results[1]
-            self.assertAlmostEqual(
-                accepted_mean(result.raw_collision_buffers.time_delays[0]),
-                accepted_mean(result.raw_buffers.time_delays[0]) / 0.25,
-            )
+                ):
+                    adjusted = delay.estimate(
+                        run, "adjusted", transmission=[[[0.25, 0.25]]]
+                    )
+                np.testing.assert_allclose(
+                    adjusted.values["mean"], delay.estimate(run).values["mean"] / 0.25
+                )
+                self.assertNotIn("basis", adjusted.values)
+                unequal = delay.estimate(run, "adjusted", transmission=[[[0.25, 1.0]]])
+                self.assertIn("basis", unequal.values)
+                self.assertFalse(
+                    np.allclose(
+                        unequal.values["adjusted"], unequal.values["proper"] / 0.625
+                    )
+                )
 
     def test_closed_channel_divisions_reject_samples_without_losing_accounting(self):
-        simulation = TimeDelayStatisticsSimulation(
-            compound=attrs.evolve(build_compound(max_degree=0), couplings=[0, 0.5]),
-            energies=[0],
-            realizs=1,
-            coupling_multipliers=(1,),
-        )
-        with patch(THEORY, return_value=predict([[0, 0.5]])):
-            simulation._prepare_references()
-            simulation._accumulate_time_delays(
-                np.array([[0.0, 2.0]]),
-                simulation.results[1],
-                cdfs=(),
-                eigenvectors=np.eye(2)[None],
-            )
-        for data in simulation.results[1].raw_collision_buffers:
-            self.assertEqual((data.sample_count, data.rejected_count), (2, 1))
-            self.assertEqual(data.mean_time_delay, 4)
-            data._validate_accumulators()
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root, contacts=np.eye(8, 2) * [0, 0.5], indices=[1])
+            data = delay.estimate(run, "adjusted", transmission=[[[0.0, 0.5]]]).values
+            self.assertEqual(data["counts"].sum(), 1)
+            self.assertEqual(data["rejected"].item(), 1)
+            self.assertAlmostEqual(data["mean"].item(), 2 * data["proper"][0, 0, 0, 1])
 
 
 class CollisionGridTests(unittest.TestCase):
     def test_logarithmic_ranges_and_tail_inclusive_means(self):
-        simulation = TimeDelayStatisticsSimulation(
-            compound=build_compound(max_degree=1),
-            energies=[0],
-            realizs=1,
-            coupling_multipliers=(1,),
-            delay_num_bins=8,
-        )
-        with patch(THEORY, return_value=predict([[0.5, 0.5]])):
-            simulation._prepare_references()
-            simulation._accumulate_time_delays(
-                np.array([[1.0, 1e8]]),
-                simulation.results[1],
-                cdfs=(lambda x: x,),
-                eigenvectors=np.eye(2)[None],
-            )
-        for data in simulation:
-            self.assertEqual(data.log_base, simulation.compound.ensemble.dimension)
-            self.assertEqual(data.sample_count, 2)
-            self.assertGreater(data.overflow, 0)
-            self.assertGreater(accepted_mean(data), data.bins[-1])
-            data._validate_accumulators()
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root)
+            for observable, options in (
+                ("proper", {}),
+                ("adjusted", dict(transmission=[[[0.5, 0.5]]])),
+            ):
+                for coordinate, degree in (("raw", None), ("ensemble", None), ("fit", 1)):
+                    result = delay.estimate(
+                        run,
+                        observable,
+                        coordinate=coordinate,
+                        degree=degree,
+                        edges=np.geomspace(1.0e-8, 1.0e-5, 9),
+                        **options,
+                    )
+                    data = result.values
+                    self.assertGreater(data["counts"][0, 0, -1], 0)
+                    self.assertGreater(data["mean"].item(), data["edges"][-1])
+                    self.assertEqual(data["counts"].sum() + data["rejected"].item(), 8)
+                    self.assertAlmostEqual(
+                        data["mean"].item(), np.nanmean(data["samples"])
+                    )
 
     def test_unavailable_references_reject_collision_times(self):
-        simulation = TimeDelayStatisticsSimulation(
-            compound=attrs.evolve(build_compound(max_degree=0), couplings=np.zeros(2)),
-            energies=[0, 100],
-            realizs=1,
-            coupling_multipliers=(1,),
-        )
-        simulation.execute()
-        for buffers in (
-            simulation.results[1].raw_collision_buffers,
-            simulation.results[1].wgt_unfolded_collision_buffers,
-        ):
-            for data in buffers:
-                self.assertEqual(data.rejected_count, 2)
-                self.assertIsNone(data.reference_time)
-                self.assertIsNone(data.mean_time_delay)
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root, multipliers=[0.0], energies=[0.0, 100.0])
+            for coordinate in ("raw", "ensemble"):
+                data = delay.estimate(
+                    run,
+                    "adjusted",
+                    transmission=np.zeros((1, 2, 2)),
+                    coordinate=coordinate,
+                ).values
+                np.testing.assert_array_equal(data["rejected"], 8)
+                self.assertTrue(np.isnan(data["mean"]).all())
+                self.assertTrue(np.isnan(data["reference"]).all())
 
     def test_round_trip_and_pooling_use_saved_theory(self):
-        sources = []
         with tempfile.TemporaryDirectory() as root:
-            for index, realizs in enumerate((1, 3)):
-                simulation = TimeDelayStatisticsSimulation(
-                    compound=attrs.evolve(
-                        build_compound(max_degree=1, seed=40 + index),
-                        couplings=[0.3, 0.8],
-                    ),
-                    energies=[0.1, 0],
-                    realizs=realizs,
-                    coupling_multipliers=(0.5, 1),
+            runs = [
+                delay.saved(
+                    root, indices=idx, energies=[0.1, 0.0], multipliers=[0.5, 1.0]
                 )
-                simulation.execute()
-                saved = simulation.save(Path(root) / f"job_{index}_outputs")
-                with (
-                    no_sampling(),
-                    patch(THEORY, side_effect=AssertionError("Theory solve")),
-                ):
-                    loaded = TimeDelayStatisticsSimulation.load(saved)
-                for actual, expected in zip(loaded, simulation, strict=True):
-                    assert_data_equal(self, actual, expected)
-                sources.append(simulation)
-            with no_sampling(), patch(THEORY, side_effect=AssertionError("Theory solve")):
-                pooled = TimeDelayStatisticsSimulation.aggregate(root)
-            for first, second, result in zip(*sources, pooled, strict=True):
-                np.testing.assert_array_equal(result.counts, first.counts + second.counts)
-                self.assertEqual(
-                    result.sample_count, first.sample_count + second.sample_count
-                )
-                self.assertEqual(
-                    result.proper_reference_time_count,
-                    first.proper_reference_time_count
-                    + second.proper_reference_time_count,
-                )
-                self.assertAlmostEqual(
-                    result.time_delay_sum, first.time_delay_sum + second.time_delay_sum
-                )
+                for idx in ([1], [2, 3, 4])
+            ]
+            estimates = [
+                delay.reopen(r, delay.estimate(r, "adjusted", transmission="semicircle"))
+                for r in runs
+            ]
+            a, b = estimates
+            with (
+                no_sampling(),
+                patch(
+                    "rmtpy.delay_coordinates.predict_contacts", side_effect=AssertionError
+                ),
+            ):
+                pooled = api.save(api.pool(runs[::-1]), store=root)
+                data = delay.reopen(
+                    pooled, delay.estimate(pooled, "adjusted", transmission=a.values["T"])
+                ).values
+            np.testing.assert_array_equal(
+                data["counts"], a.values["counts"] + b.values["counts"]
+            )
+            np.testing.assert_allclose(
+                data["mean"], (a.values["mean"] + 3 * b.values["mean"]) / 4
+            )
+            np.testing.assert_allclose(data["reference"], a.values["reference"])
+            np.testing.assert_array_equal(data["retained"], 4)
 
-    def test_fresh_runs_save_only_logarithmic_histograms(self):
-        simulation = TimeDelayStatisticsSimulation(
-            compound=build_compound(max_degree=1),
-            energies=[0, 0.1],
-            realizs=1,
-            coupling_multipliers=(0.5, 1),
-        )
-        simulation.execute()
-        self.assertEqual(len(tuple(simulation)), 20)
-        for result in simulation.results.values():
-            for buffers in result.buffers:
-                self.assertFalse(hasattr(buffers, "linear_time_delays"))
+    def test_fresh_runs_retain_packed_q_and_rebin_without_sampling(self):
         with tempfile.TemporaryDirectory() as root:
-            saved = simulation.save(root)
-            archives = tuple(saved.rglob("*_data.npz"))
-            self.assertEqual(len(archives), 20)
-            self.assertTrue(all("_linear" not in path.name for path in archives))
-            for path in archives:
-                with np.load(path, allow_pickle=False) as archive:
-                    self.assertNotIn("automatic_linear_range", archive.files)
-        parameters = simulation.manifest.configuration["parameters"]
-        self.assertNotIn("raw_linear_delay_range", parameters)
-        self.assertNotIn("unfolded_linear_delay_range", parameters)
+            run = delay.saved(
+                root, indices=[1], energies=[0.0, 0.1], multipliers=[0.5, 1.0]
+            )
+            directory = Path(root) / "objects" / run.id
+            self.assertEqual(
+                {p.name for p in directory.glob("*.npy")},
+                {
+                    "energies.npy",
+                    "evidence.npy",
+                    "packed.npy",
+                    "index.npy",
+                    "valid.npy",
+                    "sequence.npy",
+                },
+            )
+            q = np.load(directory / "packed.npy", allow_pickle=False)
+            self.assertEqual(q.shape, (1, 2, 2, 4))
+            np.testing.assert_array_equal(q, run.packed)
+            with no_sampling():
+                for k in (4, 16):
+                    data = delay.estimate(
+                        run, edges=np.geomspace(0.01, 100, k + 1)
+                    ).values
+                    self.assertEqual(data["density"].shape, (2, 2, k))
+                    np.testing.assert_array_equal(data["counts"].sum(axis=-1), 2)
 
 
 class Equation16Tests(unittest.TestCase):
@@ -330,56 +278,80 @@ class Equation16Tests(unittest.TestCase):
 
 class CollisionPlotTests(PlotTestCase):
     def test_saved_pdf_uses_mean_transmission_and_collision_jacobian(self):
-        simulation = TimeDelayStatisticsSimulation(
-            compound=attrs.evolve(build_compound(max_degree=0), couplings=[0.3, 0.8]),
-            energies=[0],
-            realizs=1,
-            coupling_multipliers=(1,),
-        )
-        simulation.execute()
-        for data in simulation:
-            plot_type = (
-                TimeDelayHistogramPlot
-                if data.unfolding == "raw"
-                else UnfoldedTimeDelayHistogramPlot
-            )
-            plot = plot_type(data=data, context=simulation.manifest)
-            with (
-                patch.object(Plot, "finish_plot"),
-                no_sampling(),
-                patch(THEORY, side_effect=AssertionError("Theory solve")),
-            ):
-                plot.plot("unused")
-            self.assertEqual(plot.ax.get_xscale(), "log")
-            self.assertEqual(plot.ax.get_yscale(), "linear")
-            self.assertEqual(plot.log_ax.get_yscale(), "log")
-            self.assertEqual(
-                plot.log_ax.get_xlabel(),
-                r"$t / t_0$" if data.unfolding == "raw" else r"$\tau / \tau_0$",
-            )
-            curve = next(
-                line
-                for line in plot.ax.lines
-                if cast(str, line.get_label()).startswith(r"Eq.\ (16)")
-            )
-            transmission = float(np.mean(data.transmission_coefficients))
-            factor = transmission if data.quantity == "collision" else 1
-            expected = factor * time_delay_pdf(
-                factor * np.asarray(curve.get_xdata()),
-                num_open_channels=simulation.compound.num_open_channels,
-                heisenberg_time=cast(float, data.heisenberg_time)
-                if data.unfolding == "raw"
-                else 2 * np.pi,
-                transmission=transmission,
-            )
-            actual = np.asarray(curve.get_ydata(), dtype=float)
-            np.testing.assert_allclose(actual[actual > 0], expected[actual > 0])
-            self.assertIn("mean-transmission approx.", cast(str, curve.get_label()))
-            self.assertEqual(plot.ax.lines[-1].get_linestyle(), "-")
-            symbol = "t" if data.unfolding == "raw" else r"\tau"
-            self.assertTrue(
-                cast(str, plot.ax.lines[-1].get_label()).startswith(
-                    rf"$\overline{{{symbol}}} / {symbol}_0 ="
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root)
+            for coordinate in ("raw", "ensemble"):
+                comparison = delay.reopen(
+                    run, delay.prediction(run, coordinate=coordinate)
                 )
-            )
-            plt.close(plot.fig)
+                for observable in ("proper", "adjusted"):
+                    options = (
+                        dict(transmission="semicircle")
+                        if observable == "adjusted"
+                        else {}
+                    )
+                    view = delay.reopen(
+                        run,
+                        delay.estimate(run, observable, coordinate=coordinate, **options),
+                    )
+                    with (
+                        no_sampling(),
+                        patch(
+                            "rmtpy.theory.delays.time_delay_pdf",
+                            side_effect=AssertionError,
+                        ),
+                        patch(
+                            "rmtpy.delay_coordinates.predict_contacts",
+                            side_effect=AssertionError,
+                        ),
+                    ):
+                        fig = delay.figure(
+                            api.load(view.id, store=root),
+                            api.load(comparison.id, store=root),
+                        )
+                        fig.canvas.draw()
+                    top, bottom = fig.axes
+                    self.assertEqual(top.get_yscale(), "linear")
+                    self.assertEqual(bottom.get_yscale(), "log")
+                    self.assertEqual(
+                        bottom.get_xlabel(),
+                        r"$t / t_0$" if coordinate == "raw" else r"$\tau / \tau_0$",
+                    )
+                    transmission = float(np.mean(comparison.values["T"]))
+                    self.assertNotEqual(*comparison.values["T"][0, 0])
+                    factor = transmission if observable == "adjusted" else 1.0
+                    symbol = "t" if coordinate == "raw" else r"\tau"
+                    for ax in (top, bottom):
+                        self.assertEqual(ax.get_xscale(), "log")
+                        curve = next(
+                            line
+                            for line in ax.lines
+                            if line.get_label().startswith(r"Eq.\ (16)")
+                        )
+                        self.assertIn("mean-transmission approx.", curve.get_label())
+                        self.assertIn(
+                            curve.get_label(),
+                            [t.get_text() for t in top.get_legend().get_texts()],
+                        )
+                        x = np.asarray(curve.get_xdata())
+                        expected = factor * time_delay_pdf(
+                            factor * x,
+                            num_open_channels=2,
+                            heisenberg_time=4.0 if coordinate == "raw" else 2 * np.pi,
+                            transmission=transmission,
+                        )
+                        actual = np.asarray(curve.get_ydata())
+                        self.assertTrue((actual > 0).any())
+                        np.testing.assert_allclose(
+                            actual[actual > 0], expected[actual > 0]
+                        )
+                        self.assertEqual(ax.lines[-1].get_linestyle(), "-")
+                        self.assertTrue(
+                            ax.lines[-1]
+                            .get_label()
+                            .startswith(rf"$\overline{{{symbol}}} / {symbol}_0 =")
+                        )
+                        self.assertAlmostEqual(
+                            ax.lines[-1].get_xdata()[0], view.values["mean"].item()
+                        )
+                    plt.close(fig)

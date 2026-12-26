@@ -110,6 +110,11 @@ def _checksum(receipt: Receipt) -> str:
                                 else ()
                             ),
                             *((row.poles, row.evidence) if row.poles is not None else ()),
+                            *(
+                                (row.packed, row.evidence)
+                                if row.packed is not None
+                                else ()
+                            ),
                         )
                     ],
                 )
@@ -121,7 +126,11 @@ def _checksum(receipt: Receipt) -> str:
 
 def _worker(plan: Plan, assignment: Assignment) -> Receipt:
     work = None
-    if plan.experiment in ("transmission", "correlations", "enhancement"):
+    if plan.experiment == "delays":
+        from .families.delays import measure, workspace
+
+        work = workspace(plan) if assignment.indices else None
+    elif plan.experiment in ("transmission", "correlations", "enhancement"):
         from .families.transmission import measure, workspace
 
         work = workspace(plan) if assignment.indices else None
@@ -186,6 +195,14 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
     elif row.frame_digest is not None:
         raise ValueError("Unexpected frame")
     transmission = plan.experiment in ("transmission", "correlations", "enhancement")
+    delay = plan.experiment == "delays"
+    if law == "fixed":
+        from .draws import matrix_fingerprint
+
+        if row.index != 1 or row.fingerprint != matrix_fingerprint(plan.fixed_matrix):
+            raise ValueError("Inconsistent fixed Hamiltonian")
+    if not delay and row.packed is not None:
+        raise ValueError("Unexpected delay payload")
     if not transmission and row.amplitudes is not None:
         raise ValueError("Unexpected transmission payload")
     if plan.experiment == "resonances":
@@ -208,7 +225,9 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             raise ValueError("Invalid opening payload or diagnostics")
         validate(row, plan)
         return
-    if row.poles is not None or (row.evidence is not None and not transmission):
+    if row.poles is not None or (
+        row.evidence is not None and not transmission and not delay
+    ):
         raise ValueError("Unexpected opening payload")
     if row.valid:
         if not np.all(np.isfinite(energies)) or np.any(energies[1:] < energies[:-1]):
@@ -245,7 +264,7 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             *(
                 ("projection",)
                 if plan.experiment
-                in ("widths", "transmission", "correlations", "enhancement")
+                in ("delays", "widths", "transmission", "correlations", "enhancement")
                 else ()
             ),
         }
@@ -268,6 +287,10 @@ def _validate_observation(plan: Plan, row: Observation) -> None:
             raise ValueError("Missing state tile or wrong representation")
         if not (np.isfinite(array).all() if row.valid else np.isnan(array).all()):
             raise ValueError("Incomplete state evolution")
+    if delay:
+        from .families.delays import validate
+
+        validate(row, plan)
     if transmission:
         from .families.transmission import validate
 

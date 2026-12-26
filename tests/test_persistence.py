@@ -1,49 +1,24 @@
-import json
 import pickle
 import tempfile
 import unittest
-from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import cast
-from unittest.mock import patch
 
-import attrs
 import numpy as np
 
-import rmtpy.simulations as simulations
-from rmtpy.conversion import AttrsFields
+from rmtpy import api
 from rmtpy.ensembles import GOE
 from rmtpy.serialization import json_value, unwrap_json_value
-from rmtpy.simulations import Simulation, TimeDelayStatisticsSimulation
-from rmtpy.simulations.base_data import MODULE_KEY, QUALNAME_KEY, Data
-from rmtpy.simulations.base_simulation import SimulationManifest
-from rmtpy.simulations.enums import ExecutionState
+from rmtpy.simulations.base_data import Data
 from rmtpy.simulations.histograms import Histogram
+from tests import delay_views as delay
 from tests.resonance_support import compare_payload, estimate
 from tests.resonance_support import saved as save_poles
 from tests.scattering_support import mock_references
 from tests.support import (
-    FAMILIES,
-    NumericArray,
-    SimulationFamily,
-    StatisticsSimulation,
-    archive_fields,
-    assert_data_equal,
-    build_simulation,
-    json_mapping,
-    manifest_section,
     no_references,
     no_sampling,
-    simulation_ensemble,
 )
-
-RUNNERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
-    "delays": simulations.run_time_delay_statistics_simulation,
-}
-LOADERS: dict[SimulationFamily, Callable[..., StatisticsSimulation]] = {
-    "delays": simulations.load_time_delay_statistics_simulation,
-}
 
 
 class PersistenceTests(unittest.TestCase):
@@ -102,63 +77,20 @@ class PersistenceTests(unittest.TestCase):
 
     def test_public_run_and_load_helpers_round_trip_every_family(self) -> None:
         fingerprints = []
-        for family in FAMILIES:
-            with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                configuration = build_simulation(family, coupling_multipliers=(0.5, 1.0))
-                run = RUNNERS[family]
-                load = LOADERS[family]
-                arguments = {
-                    field.name: getattr(configuration, field.name)
-                    for field in cast(AttrsFields, attrs.fields(type(configuration)))
-                    if field.init
-                }
-                arguments["indices"] = (1, 7, 2**32 + 9)
-                simulation = run(**arguments, directory=root)
-                (sequence,) = simulation.manifest.rng["sequences"]
-                draws = sequence["draws"]
-                self.assertEqual(
-                    tuple(draw["index"] for draw in draws), arguments["indices"]
-                )
-                self.assertEqual(simulation.manifest.rng["failures"], [])
-                fingerprints.append(tuple(draw["fingerprint"] for draw in draws))
-                manifest_paths = tuple(Path(root).rglob("manifest.json"))
-                self.assertEqual(len(manifest_paths), 1)
-                directory = manifest_paths[0].parent
-                with no_sampling(), no_references():
-                    restored = load(directory=directory)
-                    generic = Simulation.load(directory)
-                for clone in (deepcopy(restored), pickle.loads(pickle.dumps(restored))):
-                    for original, copied in zip(simulation, clone, strict=True):
-                        assert_data_equal(self, original, copied)
-                self.assertEqual(restored.manifest, simulation.manifest)
-                self.assertEqual(
-                    simulation_ensemble(restored).sequence,
-                    simulation_ensemble(simulation).sequence,
-                )
-                self.assertEqual(restored.execution_state, ExecutionState.COMPLETE)
-                self.assertIs(type(generic), type(simulation))
-                for original, loaded in zip(simulation, restored, strict=True):
-                    assert_data_equal(self, original, loaded)
-                    payload = archive_fields(directory / original.to_path)
-                    self.assertEqual(
-                        set(payload),
-                        {
-                            field.name
-                            for field in cast(AttrsFields, attrs.fields(type(original)))
-                        }
-                        | {MODULE_KEY, QUALNAME_KEY},
-                    )
-                    self.assertFalse(
-                        any(value.dtype.hasobject for value in payload.values())
-                    )
-                self.assertFalse(tuple(directory.rglob("*.png")))
-                with self.assertRaises(FileExistsError):
-                    _ = simulation.save(root)
-
+        arguments = dict(indices=(1, 7, 2**32 + 9))
         from rmtpy import api
 
         source = GOE(num_majoranas=8, seed=123)
         for family, fields in (
+            (
+                "delays",
+                dict(
+                    fields=("packed",),
+                    contacts=np.eye(8, 2),
+                    energies=[-0.25, 0.25],
+                    multipliers=[0.5, 1.0],
+                ),
+            ),
             (
                 "enhancement",
                 dict(
@@ -221,6 +153,13 @@ class PersistenceTests(unittest.TestCase):
                 )
                 self.assertTrue(loaded.valid.all())
                 fingerprints.append(tuple(r.fingerprint for r in loaded.rows))
+                if family == "delays":
+                    for clone in (deepcopy(loaded), pickle.loads(pickle.dumps(loaded))):
+                        self.assertEqual(clone.plan, saved.plan)
+                        np.testing.assert_array_equal(clone.packed, saved.packed)
+                    self.assertEqual(len(list(Path(root).rglob("manifest.json"))), 1)
+                    self.assertFalse(list(Path(root).rglob("*.png")))
+                    self.assertEqual(api.save(loaded, store=root).id, saved.id)
         self.assertEqual(len(fingerprints), 8)
         self.assertEqual(len(set(fingerprints)), 1)
 
@@ -242,109 +181,39 @@ class PersistenceTests(unittest.TestCase):
                 )
                 self.assertEqual(joined.membership, a.membership + b.membership)
                 np.testing.assert_array_equal(joined.rows[0].poles, a.rows[0].poles)
-        for family in FAMILIES:
-            with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                sources: list[StatisticsSimulation] = []
-                directories: list[Path] = []
-                for index, (seed, realizs) in enumerate(((101, 1), (202, 3))):
-                    simulation = build_simulation(
-                        family,
-                        seed=seed,
-                        realizs=realizs,
-                        coupling_multipliers=(0.5, 1.0),
-                    )
-                    simulation.execute()
-                    directories.append(
-                        simulation.save(Path(root) / f"job_{index}_outputs")
-                    )
-                    sources.append(simulation)
-                with no_sampling():
-                    combined = cast(StatisticsSimulation, Simulation.aggregate(root))
-                    saved = combined.save(Path(root) / "combined")
-                    restored = cast(StatisticsSimulation, Simulation.load(saved))
-                self.assertEqual(combined.realizs, 4)
-                self.assertEqual(combined.execution_state, ExecutionState.COMPLETE)
-                sequences = combined.manifest.rng["sequences"]
-                self.assertEqual(len(sequences), 2)
-                self.assertEqual(simulation_ensemble(combined).seed, sequences[0]["seed"])
-                self.assertEqual(
-                    manifest_section(combined.manifest.execution, "aggregation")[
-                        "source_realizs"
-                    ],
-                    [1, 3],
+        with tempfile.TemporaryDirectory() as root:
+            left = delay.saved(root, source=GOE(num_majoranas=8, seed=101), indices=[1])
+            right = delay.saved(
+                root, source=GOE(num_majoranas=8, seed=202), indices=[1, 2, 3]
+            )
+            with no_sampling(), no_references():
+                pool = api.save(api.pool([right, left]), store=root)
+                restored = api.load(pool.id, store=root)
+                self.assertEqual(restored.membership, left.membership + right.membership)
+                np.testing.assert_array_equal(
+                    restored.packed, np.concatenate([left.packed, right.packed])
                 )
-                self.assertEqual(
-                    {s["seed"]: [d["index"] for d in s["draws"]] for s in sequences},
-                    {101: [1], 202: [1, 2, 3]},
+                a, b, total = (
+                    delay.estimate(run).values for run in (left, right, restored)
                 )
-                for first, second, pooled, loaded in zip(
-                    sources[0], sources[1], combined, restored, strict=True
-                ):
-                    self.assertEqual(pooled.realizs, 4)
-                    for name in (
-                        "counts",
-                        "sample_sum",
-                        "sample_count",
-                        "underflow",
-                        "overflow",
-                        "first_moment",
-                        "second_moment",
-                        "scattering_diagonal_sum",
-                        "diagonal_weight_sum",
-                    ):
-                        if hasattr(pooled, name):
-                            np.testing.assert_allclose(
-                                cast(NumericArray | float, getattr(pooled, name)),
-                                cast(NumericArray | float, getattr(first, name))
-                                + cast(NumericArray | float, getattr(second, name)),
-                            )
-                    assert_data_equal(self, pooled, loaded)
-                self.assertTrue(all(directory.is_dir() for directory in directories))
+                np.testing.assert_array_equal(total["counts"], a["counts"] + b["counts"])
+                np.testing.assert_allclose(total["mean"], (a["mean"] + 3 * b["mean"]) / 4)
 
     def test_invalid_saved_data_and_manifest_fields_are_rejected(self) -> None:
-        simulation = build_simulation("delays", max_degree=0)
-        simulation.execute()
         with tempfile.TemporaryDirectory() as root:
-            directory = simulation.save(root)
-            manifest_path = directory / "manifest.json"
-            original_text = manifest_path.read_text()
-            for kind in ("missing", "extra", "state", "rng"):
-                manifest = json_mapping(original_text)
-                if kind == "missing":
-                    del manifest_section(manifest, "configuration", "parameters")[
-                        "energies"
-                    ]
-                elif kind == "extra":
-                    manifest_section(manifest, "configuration", "parameters")[
-                        "unexpected"
-                    ] = 1
-                elif kind == "state":
-                    manifest_section(manifest, "execution")["execution_state"] = "unknown"
-                else:
-                    del manifest_section(manifest, "rng")["sequences"]
-                _ = manifest_path.write_text(json.dumps(manifest))
-                with self.subTest(kind=kind), self.assertRaises(ValueError):
-                    _ = Simulation.load(directory)
-            _ = manifest_path.write_text(original_text)
-            data_path = directory / next(iter(simulation)).to_path
-            payload = archive_fields(data_path)
-            for kind in ("missing", "extra", "class"):
-                malformed = dict(payload)
-                if kind == "missing":
-                    del malformed["counts"]
-                elif kind == "extra":
-                    malformed["unexpected"] = np.array(1)
-                else:
-                    malformed[QUALNAME_KEY] = np.array("Simulation")
-                    malformed[MODULE_KEY] = np.array("rmtpy.simulations.base_simulation")
-                np.savez(data_path, allow_pickle=False, **malformed)
-                with self.subTest(kind=kind), self.assertRaises((ValueError, TypeError)):
-                    _ = Simulation.load(directory)
-            data_path.unlink()
-            with self.assertRaises(ValueError):
-                _ = Simulation.load(directory)
-        with tempfile.TemporaryDirectory() as root, self.assertRaises(ValueError):
-            _ = Simulation.load(root)
+            run = delay.saved(root)
+            directory = Path(root) / "objects" / run.id
+            for file in directory.iterdir():
+                original = file.read_bytes()
+                for damage in (None, b"", original + b"unexpected"):
+                    if damage is None:
+                        file.unlink()
+                    else:
+                        file.write_bytes(damage)
+                    with self.assertRaises((ValueError, OSError)):
+                        api.load(run.id, store=root)
+                file.write_bytes(original)
+            np.testing.assert_array_equal(api.load(run.id, store=root).packed, run.packed)
 
     def test_changed_energy_grid_is_rejected_when_loading_transmission(self) -> None:
         from rmtpy import api
@@ -363,54 +232,28 @@ class PersistenceTests(unittest.TestCase):
                 self.assertEqual(api.load(key, store=root).id, key)
 
     def test_aggregation_rejects_incompatible_and_incomplete_outputs(self) -> None:
-        for mismatch in ("configuration", "dtype", "state", "missing", "ambiguous"):
-            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as root:
-                for index in range(2):
-                    simulation = build_simulation(
-                        "delays",
-                        seed=10 + index,
-                        max_degree=index if mismatch == "configuration" else 0,
-                        dtype="complex64"
-                        if mismatch == "dtype" and index
-                        else "complex128",
-                    )
-                    simulation.execute()
-                    directory = simulation.save(Path(root) / f"job_{index}_outputs")
-                    if index:
-                        if mismatch == "state":
-                            path = directory / "manifest.json"
-                            manifest = json_mapping(path.read_text())
-                            manifest_section(manifest, "execution")["execution_state"] = (
-                                "failed"
-                            )
-                            _ = path.write_text(json.dumps(manifest))
-                        elif mismatch == "missing":
-                            (directory / next(iter(simulation)).to_path).unlink()
-                        elif mismatch == "ambiguous":
-                            other = build_simulation("delays", seed=88, max_degree=0)
-                            other.execute()
-                            _ = other.save(Path(root) / "job_1_outputs")
-                with no_sampling(), self.assertRaises(ValueError):
-                    _ = TimeDelayStatisticsSimulation.aggregate(root)
-        with tempfile.TemporaryDirectory() as root, self.assertRaises(ValueError):
-            _ = Simulation.aggregate(root)
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root)
+            for options in (
+                dict(energies=[0.1]),
+                dict(multipliers=[2.0]),
+                dict(contacts=np.eye(8, 3)),
+            ):
+                other = delay.saved(root, indices=[5], **options)
+                with self.assertRaises(ValueError):
+                    api.pool([run, other])
+            with self.assertRaises(ValueError):
+                api.pool([run, run])
+            with self.assertRaises(ValueError):
+                api.pool([])
 
     def test_all_manifests_are_validated_before_loading_data(self) -> None:
         with tempfile.TemporaryDirectory() as root:
-            for index in range(2):
-                simulation = build_simulation(
-                    "delays", seed=index, max_degree=index, realizs=1
-                )
-                simulation.execute()
-                _ = simulation.save(Path(root) / f"job_{index}_outputs")
-            with (
-                patch.object(
-                    Simulation, "load", side_effect=AssertionError("Early load")
-                ) as load,
-                self.assertRaisesRegex(ValueError, "incompatible configuration"),
-            ):
-                _ = TimeDelayStatisticsSimulation.aggregate(root)
-            load.assert_not_called()
+            a = delay.saved(root, indices=[1])
+            b = delay.saved(root, indices=[2])
+            (a.store / "objects" / a.id / "manifest.json").write_text("{}")
+            with no_sampling(), self.assertRaises(ValueError):
+                api.pool([b, a])
 
     def test_restore_invalidates_caches_and_checks_data_compatibility(self) -> None:
         source = Histogram(support=(0.0, 1.0), num_bins=2)
@@ -457,30 +300,13 @@ class PersistenceTests(unittest.TestCase):
                 else:
                     self.assertEqual(restored, seed)
         ensemble = GOE(num_majoranas=4, seed=19, stream=17, dtype="complex64")
-        from rmtpy.compounds import CompoundEnsemble
-
-        simulation = TimeDelayStatisticsSimulation(
-            compound=CompoundEnsemble(ensemble=ensemble, num_open_channels=1),
-            energies=[0.1],
-            coupling_multipliers=(1.0,),
-            realizs=2,
-        )
-        simulation.execute()
         with tempfile.TemporaryDirectory() as root:
-            directory = simulation.save(root)
+            contacts = np.eye(2, 1)
+            run = delay.saved(root, source=ensemble, contacts=contacts, indices=[1, 2])
+            contacts[0, 0] = 9
             with no_sampling():
-                restored = TimeDelayStatisticsSimulation.load(directory)
-            self.assertEqual(
-                restored.manifest.dtype, {"real": "float32", "complex": "complex64"}
-            )
-            self.assertEqual(restored.compound.ensemble.sequence, ensemble.sequence)
-            configuration = deepcopy(restored.manifest.configuration)
-            detached = SimulationManifest(
-                configuration=configuration,
-                rng=restored.manifest.rng,
-                dtype=restored.manifest.dtype,
-            )
-            manifest_section(configuration, "parameters")["realizs"] = 99
-            self.assertEqual(
-                manifest_section(detached.configuration, "parameters")["realizs"], 2
-            )
+                restored = api.load(run.id, store=root)
+            self.assertEqual(restored.plan.generation.precision, "float32")
+            self.assertEqual(restored.plan.sequence, ensemble.sequence)
+            self.assertEqual(restored.plan.contacts.matrix[0, 0], 1)
+            self.assertEqual(len(restored.rows), 2)

@@ -40,6 +40,11 @@ def _layout(plan: Plan, count: int) -> dict:
             leakage=("draw", "time"),
         )
     sizes = dict(draw=count, level=d, basis=d, time=t)
+    if plan.experiment == "delays":
+        axes["packed"] = ("draw", "multiplier", "energy", "component")
+        axes["evidence"] = ("draw", "multiplier", "energy", "diagnostic")
+        sizes.update(zip(axes["packed"][1:], plan.packed_shape, strict=True))
+        sizes["diagnostic"] = plan.evidence_shape[-1]
     if plan.experiment in ("transmission", *SWEEPS):
         grid = ("energy",) if plan.experiment == "transmission" else ("gap", "endpoint")
         axes["amplitudes"] = ("draw", "multiplier", *grid, "slot")
@@ -170,10 +175,12 @@ def read_receipt(directory, job, rank, assigned, payloads, record, plan):
     return receipt
 
 
-def _plot(run, identifier, quantity):
+def _plot(run, identifier, quantity, **settings):
     from matplotlib import pyplot as plt
 
-    if run.plan.experiment == "correlations":
+    if run.plan.experiment == "delays":
+        figure, axis = plt.subplots(2, sharex=True, figsize=(9, 8), layout="constrained")
+    elif run.plan.experiment == "correlations":
         figure, axis = plt.subplots(2, sharex=True, figsize=(8, 8), layout="constrained")
     elif run.plan.experiment == "resonances":
         figure, axis = plt.subplots(figsize=(10, 6), layout="constrained")
@@ -181,7 +188,7 @@ def _plot(run, identifier, quantity):
         figure, axis = plt.subplots()
     try:
         estimate = api.load(identifier, store=run.store)
-        api.plot(estimate, axes=axis, predictions=(), quantity=quantity)
+        api.plot(estimate, axes=axis, predictions=(), quantity=quantity, **settings)
         destination = run.store / f"{identifier}.png"
         with tempfile.NamedTemporaryFile(dir=run.store) as file:
             figure.savefig(file, format="png")
@@ -199,7 +206,14 @@ def _plot(run, identifier, quantity):
 
 def _save_estimate(run, spec: ScientificSpec) -> None:
     uncertainty = "delete_draw"
-    if run.plan.experiment in SWEEPS:
+    settings = {}
+    if run.plan.experiment == "delays":
+        if not spec.plot_arguments:
+            return
+        statistic = {"kind": "delays", **spec.plot_arguments}
+        settings["overlay"] = statistic.pop("overlay", None)
+        quantity = None
+    elif run.plan.experiment in SWEEPS:
         if not spec.plot:
             return
         uncertainty = "delete_group"
@@ -234,7 +248,7 @@ def _save_estimate(run, spec: ScientificSpec) -> None:
     identifier = api.attach(run, estimate)
     print(statistic["kind"].capitalize(), "estimate", identifier)
     if spec.plot:
-        _plot(run, identifier, quantity)
+        _plot(run, identifier, quantity, **settings)
 
 
 def _contributions(sample) -> str:

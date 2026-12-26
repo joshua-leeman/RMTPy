@@ -5,7 +5,6 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable
-from copy import deepcopy
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -14,14 +13,6 @@ import attrs
 import numpy as np
 
 from rmtpy import api
-from rmtpy.conversion import AttrsFields
-from rmtpy.simulations import (
-    Simulation,
-    TimeDelayStatisticsSimulation,
-)
-from rmtpy.simulations.base_simulation import MANIFEST_FILE_NAME
-from rmtpy.simulations.coupling_sweep import CouplingSweepSimulation
-from rmtpy.simulations.enums import ExecutionState
 from slurm.cli import SlurmArguments, build_parser, generate_from_arguments
 from slurm.cluster import (
     GENERIC_PROFILE,
@@ -46,7 +37,7 @@ from slurm.runtime import (
 )
 from slurm.script import render_job_script, write_job_script
 from tests.scattering_support import mock_references
-from tests.support import json_mapping, manifest_section, no_sampling
+from tests.support import json_mapping, no_sampling
 from tests.test_indexed_scheduler import generated_job
 
 SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
@@ -56,7 +47,13 @@ SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
         contacts=np.eye(8, 2).tolist(),
         multipliers=[1.0],
     ),
-    "time-delay-statistics": {"energies": [-0.25, 0.0, 0.25]},
+    "delays": dict(
+        fields=["packed"],
+        coordinate="raw",
+        contacts=(np.eye(8, 2) * 0.7).tolist(),
+        multipliers=[1.0],
+        energies=[-0.25, 0.0, 0.25],
+    ),
     "transmission": dict(
         fields=["amplitudes"],
         coordinate="raw",
@@ -71,7 +68,7 @@ SIMULATION_ARGUMENTS: dict[str, dict[str, object]] = {
 def create_spec(
     directory: Path,
     *,
-    family: str = "time-delay-statistics",
+    family: str = "delays",
     ensemble: str = "GOE",
     max_degree: int = 2,
     plot: bool = False,
@@ -88,13 +85,12 @@ def create_spec(
     return ScientificSpec.create(
         simulation=family,
         ensemble=source,
-        compound=None
-        if family in ("resonances", "transmission")
-        else {
-            "Nf": 2,
-            "v": 0.5,
-        },
-        simulation_arguments=SIMULATION_ARGUMENTS[family],
+        simulation_arguments=SIMULATION_ARGUMENTS[family]
+        | (
+            dict(histogram=dict(observable="proper", edges=[0.01, 0.1, 1, 10]))
+            if family == "delays" and plot
+            else {}
+        ),
         realizs=4,
         tasks=2,
         directory=directory,
@@ -259,13 +255,10 @@ class ScientificSpecificationTests(unittest.TestCase):
                 }
                 if name == "SYK":
                     ensemble.update(q=4, parity=True)
-                for family in ("spectra", "resonances", "time-delay-statistics"):
+                for family in ("spectra", "resonances", "delays"):
                     spec = ScientificSpec.create(
                         simulation=family,
                         ensemble=ensemble,
-                        compound=None
-                        if family in ("spectra", "resonances")
-                        else {"Nf": 2},
                         simulation_arguments={}
                         if family == "spectra"
                         else SIMULATION_ARGUMENTS[family],
@@ -274,22 +267,11 @@ class ScientificSpecificationTests(unittest.TestCase):
                         plot=False,
                     )
                     restored = ScientificSpec.from_json(spec.to_json())
-                    if family in ("spectra", "resonances"):
-                        self.assertEqual(restored.manifest.plan(), spec.manifest.plan())
-                        self.assertEqual(
-                            restored.manifest.plan().generation.precision, "float32"
-                        )
-                        self.assertEqual(restored.assigned_indices(0), (1, 2))
-                        continue
-                    simulation = restored.create_simulation(rank=0)
+                    self.assertEqual(restored.manifest.plan(), spec.manifest.plan())
                     self.assertEqual(
-                        simulation.manifest.dtype,
-                        {"real": "float32", "complex": "complex64"},
+                        restored.manifest.plan().generation.precision, "float32"
                     )
-                    self.assertEqual(
-                        simulation.manifest.configuration,
-                        spec.create_simulation(rank=0).manifest.configuration,
-                    )
+                    self.assertEqual(restored.assigned_indices(0), (1, 2))
 
     def test_literal_mappings_and_alias_collisions(self) -> None:
         self.assertEqual(parse_mapping('{"name": "GOE"}', label="test"), {"name": "GOE"})
@@ -328,41 +310,21 @@ class ScientificSpecificationTests(unittest.TestCase):
                 restored = ScientificSpec.from_json(spec.to_json())
                 self.assertEqual(restored, spec)
                 self.assertEqual(restored.total_realizs, 4)
-                if family in ("resonances", "transmission"):
-                    plan = restored.manifest.plan()
-                    self.assertEqual(plan.generation.precision, "float64")
-                    self.assertEqual(plan.generation.law, "SYK")
-                    self.assertEqual(plan.sequence, spec.manifest.plan().sequence)
-                    for rank in (0, 1):
-                        self.assertEqual(
-                            restored.assigned_indices(rank), (1 + 2 * rank, 2 + 2 * rank)
-                        )
-                    for rank in (-1, 2, True):
-                        with (
-                            self.subTest(rank=rank),
-                            self.assertRaises((TypeError, ValueError)),
-                        ):
-                            spec.assigned_indices(rank)
-                    continue
-                self.assertEqual(
-                    restored.manifest.dtype, {"real": "float64", "complex": "complex128"}
-                )
-                initial = deepcopy(spec.manifest.rng)
+                plan = restored.manifest.plan()
+                self.assertEqual(plan.generation.precision, "float64")
+                self.assertEqual(plan.generation.law, "SYK")
+                self.assertEqual(plan.sequence, spec.manifest.plan().sequence)
                 for rank in (0, 1):
-                    simulation = restored.create_simulation(rank=rank)
-                    self.assertEqual(simulation.manifest.rng, initial)
                     self.assertEqual(
-                        simulation.manifest.configuration["parameters"]["indices"],
-                        [1 + 2 * rank, 2 + 2 * rank],
+                        restored.assigned_indices(rank), (1 + 2 * rank, 2 + 2 * rank)
                     )
-                    self.assertEqual(simulation.realizs, 2)
-                    self.assertEqual(simulation.execution_state, ExecutionState.NEW)
-                self.assertEqual(spec.manifest.rng, initial)
+                for rank in (-1, 2, True):
+                    with (
+                        self.subTest(rank=rank),
+                        self.assertRaises((TypeError, ValueError)),
+                    ):
+                        spec.assigned_indices(rank)
                 self.assertNotEqual(spec.assigned_indices(0), spec.assigned_indices(1))
-                self.assertEqual(spec.create_simulation().realizs, 4)
-            for rank in (-1, 2, True):
-                with self.subTest(rank=rank), self.assertRaises((TypeError, ValueError)):
-                    _ = spec.assigned_indices(rank)
 
     def test_explicit_seed_is_required_and_degree_zero_is_supported(self) -> None:
         with no_sampling():
@@ -391,7 +353,7 @@ class ScientificSpecificationTests(unittest.TestCase):
             directory = Path(root)
             cases: tuple[tuple[str, dict[str, object] | None, dict[str, object]], ...] = (
                 ("spectra", None, {"unknown": 1}),
-                ("time-delay-statistics", {"Nf": 2}, {}),
+                ("delays", {"Nf": 2}, {}),
                 (
                     "widths",
                     None,
@@ -603,9 +565,9 @@ class DistributedRuntimeTests(unittest.TestCase):
                 directory / "result's $directory; literal", ensemble="GSE", max_degree=0
             )
             destination = generated_job(spec, job_id="offline-test")
-            restored = Simulation.load(destination)
-            self.assertEqual(restored.realizs, 4)
-            self.assertEqual(restored.manifest.configuration, spec.manifest.configuration)
+            restored = api.load(destination.name, store=spec.directory)
+            self.assertEqual(len(restored.rows), 4)
+            self.assertEqual(restored.plan, spec.manifest.plan())
             self.assertFalse(
                 (Path(spec.directory) / ".rmtpy-slurm" / "offline-test").exists()
             )
@@ -619,69 +581,32 @@ class DistributedRuntimeTests(unittest.TestCase):
                 workspace = prepare_workspace(directory / "workspace", spec)
                 self.assertEqual(load_spec(workspace), spec)
                 _ = run_ranks(workspace)
-                if family in ("resonances", "transmission"):
-                    from tests.test_state_workers import compare_rows
+                from tests.test_state_workers import compare_rows
 
-                    serial = api.sample(
-                        spec.manifest.plan(), indices=spec.indices, workers=1
-                    )
-                    with (
-                        no_sampling(),
-                        patch("rmtpy.sampling.draw", side_effect=AssertionError),
-                        patch(
-                            "rmtpy.families.resonances.solve", side_effect=AssertionError
-                        ),
-                    ):
-                        destination = merge_production(workspace)
-                        saved = api.load(destination.name, store=spec.directory)
-                    self.assertFalse(workspace.exists())
-                    self.assertEqual(saved.plan, spec.manifest.plan())
-                    self.assertEqual(
-                        saved.membership, tuple((123, 456, i) for i in range(1, 5))
-                    )
-                    self.assertTrue(saved.valid.all())
-                    for receipt in saved.receipts:
-                        self.assertEqual(
-                            json.loads(receipt.attempt)["job_id"], "offline-test"
-                        )
-                    compare_rows(saved, serial)
-                    if family == "transmission":
-                        np.testing.assert_array_equal(saved.amplitudes, serial.amplitudes)
-                    continue
-                policy = cast(
-                    dict[str, object], spec.manifest.configuration["parameters"]
-                ).get("compute_theory")
-                expected = Simulation.aggregate(
-                    workspace / PRODUCTION_DIRECTORY_NAME,
-                    compute_theory=cast(bool | None, policy),
-                )
-                with no_sampling():
+                serial = api.sample(spec.manifest.plan(), indices=spec.indices, workers=1)
+                with (
+                    no_sampling(),
+                    patch("rmtpy.sampling.draw", side_effect=AssertionError),
+                    patch("rmtpy.families.resonances.solve", side_effect=AssertionError),
+                ):
                     destination = merge_production(workspace)
-                    restored = Simulation.load(destination)
+                    saved = api.load(destination.name, store=spec.directory)
                 self.assertFalse(workspace.exists())
-                self.assertEqual(restored.realizs, 4)
+                self.assertEqual(saved.plan, spec.manifest.plan())
                 self.assertEqual(
-                    restored.manifest.configuration, spec.manifest.configuration
+                    saved.membership, tuple((123, 456, i) for i in range(1, 5))
                 )
-                self.assertEqual(restored.manifest.dtype, spec.manifest.dtype)
-                (sequence,) = restored.manifest.rng["sequences"]
-                self.assertEqual((sequence["seed"], sequence["stream"]), (123, 456))
-                self.assertEqual(
-                    [draw["index"] for draw in sequence["draws"]], [1, 2, 3, 4]
-                )
-                self.assertEqual(restored.execution_state, ExecutionState.COMPLETE)
-                distributed = cast(
-                    dict[str, object], restored.manifest.execution["distributed"]
-                )
-                self.assertEqual(distributed["job_id"], "offline-test")
-                self.assertEqual(distributed["total_realizs"], 4)
-                for original, loaded in zip(expected, restored, strict=True):
-                    self.assertEqual(loaded.realizs, 4)
-                    for field in cast(AttrsFields, attrs.fields(type(original))):
-                        np.testing.assert_array_equal(
-                            cast(object, getattr(loaded, field.name)),
-                            cast(object, getattr(original, field.name)),
-                        )
+                self.assertTrue(saved.valid.all())
+                for receipt in saved.receipts:
+                    self.assertEqual(
+                        json.loads(receipt.attempt)["job_id"], "offline-test"
+                    )
+                compare_rows(saved, serial)
+                if family == "transmission":
+                    np.testing.assert_array_equal(saved.amplitudes, serial.amplitudes)
+                if family == "delays":
+                    np.testing.assert_array_equal(saved.packed, serial.packed)
+                    self.assertEqual(len(saved.rows), 4)
 
     def test_rank_environment_and_exclusive_claims_precede_sampling(self) -> None:
         with tempfile.TemporaryDirectory() as root:
@@ -726,29 +651,17 @@ class DistributedRuntimeTests(unittest.TestCase):
                 elif damage == "extra":
                     (workspace / PRODUCTION_DIRECTORY_NAME / "unexpected").mkdir()
                 else:
-                    manifest_path = destinations[0] / MANIFEST_FILE_NAME
-                    manifest = json_mapping(manifest_path.read_text())
+                    receipt_path = destinations[0] / COMPLETE_MARKER
+                    receipt = json_mapping(receipt_path.read_text())
                     if damage == "configuration":
-                        parameters = cast(
-                            dict[str, object],
-                            cast(dict[str, object], manifest["configuration"])[
-                                "parameters"
-                            ],
-                        )
-                        parameters["energies"] = [1.0, 2.0]
+                        receipt["plan"] = "other"
                     elif damage == "seed":
-                        manifest["rng"]["sequences"][0]["seed"] = 7
+                        receipt["rows"][0]["index"] = 7
                     elif damage == "dtype":
-                        manifest["dtype"] = {"real": "float32", "complex": "complex64"}
+                        receipt["layout"]["packed"]["dtype"] = "float32"
                     else:
-                        parameters = cast(
-                            dict[str, object],
-                            cast(dict[str, object], manifest["configuration"])[
-                                "parameters"
-                            ],
-                        )
-                        parameters["realizs"] = 1
-                    _ = manifest_path.write_text(json.dumps(manifest))
+                        receipt["count"] = 1
+                    receipt_path.write_text(json.dumps(receipt))
                 with self.assertRaises(ValueError):
                     _ = merge_production(workspace)
                 self.assertTrue(workspace.exists())
@@ -766,7 +679,7 @@ class DistributedRuntimeTests(unittest.TestCase):
             ).unlink()
             with (
                 patch.object(
-                    Simulation, "aggregate", side_effect=AssertionError("Early merge")
+                    api, "save", side_effect=AssertionError("Early merge")
                 ) as aggregate,
                 self.assertRaisesRegex(ValueError, "rank 1 did not complete"),
             ):
@@ -784,8 +697,8 @@ class DistributedRuntimeTests(unittest.TestCase):
                 _ = run_ranks(workspace)
                 with (
                     patch.object(
-                        spec.manifest.simulation_class,
-                        "_save" if stage == "save" else stage,
+                        api,
+                        stage,
                         side_effect=RuntimeError(stage),
                     ),
                     self.assertRaises(RuntimeError),
@@ -793,7 +706,7 @@ class DistributedRuntimeTests(unittest.TestCase):
                     _ = merge_production(workspace)
                 self.assertTrue(workspace.exists())
                 self.assertEqual(
-                    len(tuple((directory / "results").rglob(MANIFEST_FILE_NAME))),
+                    len(tuple((directory / "results" / "objects").glob("*/packed.npy"))),
                     int(stage == "plot"),
                 )
 
@@ -802,20 +715,27 @@ class DistributedRuntimeTests(unittest.TestCase):
             directory = Path(root)
             spec = create_spec(
                 directory / "results",
-                family="time-delay-statistics",
+                family="delays",
                 plot=True,
                 max_degree=0,
             )
             overlay = {"store": str(directory / "spectral"), "estimates": ["a" * 64]}
-            spec = attrs.evolve(spec, plot_arguments={"spectral_overlay": overlay})
+            spec = attrs.evolve(
+                spec, plot_arguments=spec.plot_arguments | dict(overlay=overlay)
+            )
             workspace = prepare_workspace(directory / "workspace", spec)
             _ = run_ranks(workspace)
             with (
-                patch.object(TimeDelayStatisticsSimulation, "plot") as plot,
+                patch.object(api, "plot") as plot,
                 no_sampling(),
             ):
                 destination = merge_production(workspace)
-            plot.assert_called_once_with(destination, spectral_overlay=overlay)
+            plot.assert_called_once()
+            self.assertEqual(plot.call_args.kwargs["overlay"], overlay)
+            self.assertNotIn(
+                "overlay",
+                api.load(destination.name, store=spec.directory).plan.contact_record,
+            )
 
     def test_unmarked_workspace_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as root:
@@ -861,38 +781,26 @@ class SweepConfigurationTests(unittest.TestCase):
                 ScientificSpec.from_json(sweep.to_json()).manifest.plan(),
                 sweep.manifest.plan(),
             )
-        for family, args in (
-            (
-                "time-delay-statistics",
-                dict(
-                    energies=[0.0],
-                    raw_log_delay_range=[-3, 3],
-                    delay_num_bins=40,
-                ),
+        settings = SIMULATION_ARGUMENTS["delays"] | dict(
+            multipliers=[10.0, 1.0, 0.1],
+            histogram=dict(
+                observable="proper", edges=np.geomspace(1.0e-3, 1.0e3, 41).tolist()
             ),
-        ):
-            spec = ScientificSpec.create(
-                simulation=family,
-                ensemble=dict(name="GUE", N=8, seed=4, max_degree=0),
-                compound=dict(Nf=1, v=0.8),
-                simulation_arguments=dict(coupling_multipliers=[10, 1, 0.1], **args),
-                realizs=6,
-                tasks=2,
-                plot=False,
-            )
-            simulation = spec.manifest.create_simulation()
-            self.assertEqual(simulation.realizs, 6)
-            assert isinstance(simulation, CouplingSweepSimulation)
-            self.assertEqual(tuple(simulation.results), (10, 1, 0.1))
-            if family == "time-delay-statistics":
-                self.assertFalse(hasattr(simulation, "raw_linear_delay_range"))
-                self.assertFalse(hasattr(simulation, "unfolded_linear_delay_range"))
-            self.assertNotIn(
-                "coupling_multipliers",
-                manifest_section(
-                    spec.manifest.configuration, "parameters", "compound", "parameters"
-                ),
-            )
+        )
+        spec = ScientificSpec.create(
+            simulation="delays",
+            ensemble=dict(name="GUE", N=8, seed=4, max_degree=0),
+            simulation_arguments=settings,
+            realizs=6,
+            tasks=2,
+            plot=False,
+        )
+        restored = ScientificSpec.from_json(spec.to_json())
+        self.assertEqual(restored.total_realizs, 6)
+        self.assertEqual(restored.manifest.plan().multipliers, (10.0, 1.0, 0.1))
+        self.assertEqual(restored.plot_arguments, settings["histogram"])
+        self.assertNotIn("histogram", restored.manifest.measurements)
+        self.assertNotIn("multipliers", restored.manifest.measurements["contacts"])
 
 
 if __name__ == "__main__":

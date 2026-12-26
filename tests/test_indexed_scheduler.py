@@ -8,8 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 from rmtpy import api
-from rmtpy.simulations import Simulation
 from slurm.cluster import SlurmConfig
 from slurm.configuration import ScientificSpec
 from slurm.runtime import (
@@ -76,7 +77,7 @@ def generated_job(spec: ScientificSpec, *, job_id: str = "offline-v02") -> Path:
         return Path(result.stdout.strip().splitlines()[-1])
 
 
-def fixture(directory, family="time-delay-statistics", **request):
+def fixture(directory, family="delays", **request):
     settings = {
         "spectra": {},
         "widths": dict(
@@ -101,7 +102,13 @@ def fixture(directory, family="time-delay-statistics", **request):
             directions=[[0, 1]],
             multipliers=[0.25, 0.7],
         ),
-        "time-delay-statistics": {"energies": [-0.25, 0.0, 0.25]},
+        "delays": dict(
+            fields=["packed"],
+            coordinate="raw",
+            contacts=(np.eye(8, 2) * 0.7).tolist(),
+            multipliers=[1.0],
+            energies=[-0.25, 0.0, 0.25],
+        ),
         "transmission": dict(
             fields=["amplitudes"],
             coordinate="raw",
@@ -122,17 +129,6 @@ def fixture(directory, family="time-delay-statistics", **request):
     return ScientificSpec.create(
         simulation=family,
         ensemble={"name": "GOE", "N": 8, "max_degree": 0, "seed": 231, "stream": 0},
-        compound=None
-        if family
-        in (
-            "spectra",
-            "widths",
-            "resonances",
-            "transmission",
-            "enhancement",
-            "correlations",
-        )
-        else {"Nf": 1, "v": 0.7},
         simulation_arguments=settings[family],
         directory=directory,
         plot=False,
@@ -148,7 +144,7 @@ class GeneratedSchedulerTests(unittest.TestCase):
             "resonances": [[1, 2], [3, 4]],
             "widths": [[1, 2], [3, 4]],
             "correlations": [[1, 2], [3, 4]],
-            "time-delay-statistics": [[1, 2], [3, 4]],
+            "delays": [[1, 2], [3, 4]],
             "transmission": [[1, 2], [3, 4]],
         }
         for family, layout in layouts.items():
@@ -158,78 +154,44 @@ class GeneratedSchedulerTests(unittest.TestCase):
                     Path(root) / "output", family, realizs=total, tasks=len(layout)
                 )
                 destination = generated_job(spec)
-                if family in (
-                    "spectra",
-                    "widths",
-                    "resonances",
-                    "transmission",
-                    "enhancement",
-                    "correlations",
-                ):
-                    run = api.load(destination.name, store=spec.directory)
-                    self.assertEqual(run.plan, spec.manifest.plan())
-                    self.assertEqual([list(r.indices) for r in run.receipts], layout)
-                    self.assertEqual(
-                        [[row.index for row in r.observations] for r in run.receipts],
-                        layout,
-                    )
-                    self.assertEqual(
-                        [len(r.observations) for r in run.receipts],
-                        list(map(len, layout)),
-                    )
-                    serial = api.sample(
-                        spec.manifest.plan(), indices=spec.indices, workers=1
-                    )
-                    if family == "resonances":
-                        from tests.test_state_workers import compare_rows
+                run = api.load(destination.name, store=spec.directory)
+                self.assertEqual(run.plan, spec.manifest.plan())
+                self.assertEqual([list(r.indices) for r in run.receipts], layout)
+                self.assertEqual(
+                    [[row.index for row in r.observations] for r in run.receipts],
+                    layout,
+                )
+                self.assertEqual(
+                    [len(r.observations) for r in run.receipts],
+                    list(map(len, layout)),
+                )
+                serial = api.sample(spec.manifest.plan(), indices=spec.indices, workers=1)
+                if family == "resonances":
+                    from tests.test_state_workers import compare_rows
 
-                        compare_rows(run, serial)
-                        self.assertEqual(len(run.rows), total)
-                        self.assertTrue(all(row.valid for row in run.rows))
-                        self.assertEqual(
-                            [bool(r.observations) for r in run.receipts],
-                            list(map(bool, layout)),
-                        )
-                    if family in ("transmission", "enhancement", "correlations"):
-                        import numpy as np
-
-                        np.testing.assert_array_equal(run.amplitudes, serial.amplitudes)
-                    if family == "widths":
-                        import numpy as np
-
-                        np.testing.assert_array_equal(run.intensity, serial.intensity)
-                    self.assertEqual(run.membership, serial.membership)
+                    compare_rows(run, serial)
+                    self.assertEqual(len(run.rows), total)
+                    self.assertTrue(all(row.valid for row in run.rows))
                     self.assertEqual(
-                        [r.fingerprint for r in run.rows],
-                        [r.fingerprint for r in serial.rows],
+                        [bool(r.observations) for r in run.receipts],
+                        list(map(bool, layout)),
                     )
-                    continue
-                restored = Simulation.load(destination)
+                if family in ("transmission", "enhancement", "correlations"):
+                    import numpy as np
+
+                    np.testing.assert_array_equal(run.amplitudes, serial.amplitudes)
+                if family == "widths":
+                    import numpy as np
+
+                    np.testing.assert_array_equal(run.intensity, serial.intensity)
+                self.assertEqual(run.membership, serial.membership)
                 self.assertEqual(
-                    restored.manifest.configuration, spec.manifest.configuration
+                    [r.fingerprint for r in run.rows],
+                    [r.fingerprint for r in serial.rows],
                 )
-                self.assertEqual(restored.realizs, total)
-                distributed = restored.manifest.execution["distributed"]
-                receipts = distributed["receipts"]
-                self.assertEqual([item["assigned"] for item in receipts], layout)
-                self.assertEqual([item["observed"] for item in receipts], layout)
-                self.assertEqual(
-                    [item["count"] for item in receipts], list(map(len, layout))
-                )
-                self.assertEqual(
-                    [bool(item["payloads"]) for item in receipts], list(map(bool, layout))
-                )
-                (sequence,) = restored.manifest.rng["sequences"]
-                self.assertEqual(
-                    [draw["index"] for draw in sequence["draws"]],
-                    list(range(1, total + 1)),
-                )
-                self.assertTrue(all(data.realizs == total for data in restored))
-                serial = spec.create_simulation()
-                serial.execute()
-                self.assertEqual(
-                    sequence["draws"], serial.manifest.rng["sequences"][0]["draws"]
-                )
+                if family == "delays":
+                    np.testing.assert_array_equal(run.packed, serial.packed)
+                    self.assertTrue(all(row.valid for row in run.rows))
 
     def test_large_words_and_sparse_assignments(self):
         with tempfile.TemporaryDirectory() as root:
@@ -270,9 +232,8 @@ class SchedulerValidationTests(unittest.TestCase):
         for rank in range(self.spec.tasks):
             with patch.dict(os.environ, SLURM_PROCID=str(rank), SLURM_NTASKS="3"):
                 if rank == 2:
-                    with patch.object(
-                        ScientificSpec,
-                        "create_simulation",
+                    with patch(
+                        "rmtpy.sampling.draw",
                         side_effect=AssertionError("Empty rank simulated"),
                     ):
                         outputs.append(run_production_rank(self.workspace))
@@ -283,9 +244,7 @@ class SchedulerValidationTests(unittest.TestCase):
     def reject(self):
         with (
             self.assertRaises(ValueError),
-            patch.object(
-                Simulation, "aggregate", side_effect=AssertionError("Early merge")
-            ),
+            patch.object(api, "save", side_effect=AssertionError("Early merge")),
         ):
             merge_production(self.workspace)
         self.assertTrue(self.workspace.is_dir())
@@ -295,16 +254,19 @@ class SchedulerValidationTests(unittest.TestCase):
         with patch.dict(os.environ, SLURM_JOB_ID="irrelevant", SLURM_NTASKS="999"):
             destination = run_local(self.spec, workspace=self.workspace)
         self.assertFalse(self.workspace.exists())
-        restored = Simulation.load(destination)
-        distributed = restored.manifest.execution["distributed"]
-        self.assertEqual(distributed["scheduler"], "local")
-        self.assertIsNone(distributed["job_id"])
-        self.assertEqual(
-            [r["assigned"] for r in distributed["receipts"]], [[7], [29], []]
+        restored = api.load(destination.name, store=self.spec.directory)
+        for r in restored.receipts:
+            self.assertEqual(json.loads(r.attempt)["scheduler"], "local")
+            self.assertIsNone(json.loads(r.attempt)["job_id"])
+        self.assertEqual([r.indices for r in restored.receipts], [(7,), (29,), ()])
+        serial = api.sample(
+            self.spec.manifest.plan(), indices=self.spec.indices, workers=1
         )
-        serial = self.spec.create_simulation()
-        serial.execute()
-        self.assertEqual(restored.manifest.rng, serial.manifest.rng)
+        self.assertEqual(restored.membership, serial.membership)
+        np.testing.assert_array_equal(restored.packed, serial.packed)
+        self.assertEqual(
+            [r.fingerprint for r in restored.rows], [r.fingerprint for r in serial.rows]
+        )
 
     def test_reject_invalid_requests_before_drawing(self):
         for request in (
@@ -367,13 +329,20 @@ class SchedulerValidationTests(unittest.TestCase):
                 self.reject()
         second.write_bytes(original)
         self.assertTrue((self.workspace / "merge-errors.log").is_file())
-        self.assertEqual(Simulation.load(merge_production(self.workspace)).realizs, 2)
+        self.assertEqual(
+            len(
+                api.load(
+                    merge_production(self.workspace).name, store=self.spec.directory
+                ).rows
+            ),
+            2,
+        )
 
     def test_foreign_payload_preserves_work(self):
         left, right, _ = self.workers()
         original = next(
             p
-            for p in left.rglob("*.npz")
+            for p in left.rglob("*.npy")
             if p.read_bytes() != (right / p.relative_to(left)).read_bytes()
         )
         foreign = right / original.relative_to(left)
@@ -383,26 +352,28 @@ class SchedulerValidationTests(unittest.TestCase):
 
     def test_failed_reopen_prevents_publication_and_cleanup(self):
         self.workers()
-        original = Simulation.load
-
-        def fail_staging(directory):
-            if Path(directory).is_relative_to(self.spec.directory):
-                raise ValueError("Unreadable aggregate")
-            return original(directory)
-
         with (
-            patch.object(Simulation, "load", side_effect=fail_staging),
+            patch(
+                "rmtpy.store._read_object", side_effect=ValueError("Unreadable aggregate")
+            ),
             self.assertRaisesRegex(ValueError, "Unreadable aggregate"),
         ):
             merge_production(self.workspace)
-        self.assertFalse(list(Path(self.spec.directory).rglob("manifest.json")))
+        self.assertFalse(
+            list((Path(self.spec.directory) / "objects").rglob("manifest.json"))
+        )
         self.assertTrue(self.workspace.exists())
-        self.assertEqual(Simulation.load(merge_production(self.workspace)).realizs, 2)
+        self.assertEqual(
+            len(
+                api.load(
+                    merge_production(self.workspace).name, store=self.spec.directory
+                ).rows
+            ),
+            2,
+        )
 
     def test_solver_failure_retains_status_and_assignment(self):
         import numpy as np
-
-        from rmtpy.solves import SolveError
 
         prepare_workspace(self.workspace, self.spec)
         with (
@@ -410,41 +381,40 @@ class SchedulerValidationTests(unittest.TestCase):
             patch(
                 "rmtpy.solves.dsyev", return_value=(np.arange(8.0), np.eye(8), 17)
             ) as solver,
-            self.assertRaises(SolveError),
         ):
             run_production_rank(self.workspace)
         solver.assert_called_once()
         directory = self.workspace / PRODUCTION_DIRECTORY_NAME / "job_1_outputs"
-        failure = json.loads((directory / "failure.json").read_text())
-        self.assertEqual(failure["assigned"], [29])
-        (attempt,) = failure["evidence"]["failures"]
+        receipt = json.loads((directory / COMPLETE_MARKER).read_text())
+        self.assertEqual(receipt["assigned"], [29])
+
+        (attempt,) = receipt["failures"]
         self.assertEqual(attempt["index"], 29)
         self.assertEqual(attempt["status"], 17)
         self.assertEqual(attempt["reason"], "solver_status")
-        self.assertFalse((directory / COMPLETE_MARKER).exists())
+        self.assertTrue((directory / COMPLETE_MARKER).exists())
         self.reject()
 
     def test_measurement_and_environment_checked_before_sampling(self):
         prepare_workspace(self.workspace, self.spec)
-        other = fixture(self.root / "other", tasks=1, realizs=1).create_simulation()
-        other.manifest.rng["measurement"] = "foreign"
+        other = fixture(
+            self.root / "other", "resonances", tasks=1, realizs=1
+        ).manifest.plan()
         with (
             patch.dict(os.environ, SLURM_PROCID="1", SLURM_NTASKS="3"),
-            patch.object(ScientificSpec, "create_simulation", return_value=other),
-            patch.object(
-                Simulation, "execute", side_effect=AssertionError("Unexpected sampling")
+            patch.object(type(self.spec.manifest), "plan", return_value=other),
+            patch(
+                "rmtpy.sampling.draw", side_effect=AssertionError("Unexpected sampling")
             ),
-            self.assertRaisesRegex(ValueError, "measurement"),
+            self.assertRaisesRegex(ValueError, "plan"),
         ):
             run_production_rank(self.workspace)
         with (
             patch.dict(
                 os.environ, SLURM_PROCID="0", SLURM_NTASKS="3", OMP_NUM_THREADS="999"
             ),
-            patch.object(
-                ScientificSpec,
-                "create_simulation",
-                side_effect=AssertionError("Unexpected sampling"),
+            patch(
+                "rmtpy.sampling.draw", side_effect=AssertionError("Unexpected sampling")
             ),
             self.assertRaisesRegex(ValueError, "environment"),
         ):
@@ -477,7 +447,7 @@ class SchedulerValidationTests(unittest.TestCase):
         destination = merge_production(self.workspace)
         path = destination / "manifest.json"
         manifest = json.loads(path.read_text())
-        manifest["execution"]["distributed"]["receipts"][0]["observed"] = [29]
+        manifest["receipts"][0]["indices"] = [29]
         path.write_text(json.dumps(manifest))
         with self.assertRaises(ValueError):
-            Simulation.load(destination)
+            api.load(destination.name, store=self.spec.directory)

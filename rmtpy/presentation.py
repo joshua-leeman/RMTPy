@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from .records import (
+    DelayResult,
     Estimate,
     Prediction,
     ResonanceResult,
@@ -43,6 +44,7 @@ def plot(
     | StateResult
     | WidthResult
     | ResonanceResult
+    | DelayResult
     | TransmissionResult
     | SweepResult,
     *,
@@ -51,6 +53,7 @@ def plot(
         | StateResult
         | WidthResult
         | ResonanceResult
+        | DelayResult
         | TransmissionResult
         | SweepResult
     ],
@@ -58,6 +61,20 @@ def plot(
     quantity=None,
     **settings,
 ) -> tuple:
+    if isinstance(estimate, DelayResult):
+        from . import delay_plots
+
+        comparisons = tuple(predictions)
+        if quantity is not None or len(comparisons) > 1 or estimate.kind != "delays":
+            raise ValueError(
+                "Select a numerical delay view and at most one saved prediction"
+            )
+        return delay_plots.plot(
+            estimate,
+            axes=axes,
+            prediction=comparisons[0] if comparisons else None,
+            **settings,
+        )
     if isinstance(estimate, SweepResult):
         from . import sweep_plots
 
@@ -183,6 +200,7 @@ def export(
     | StateResult
     | WidthResult
     | ResonanceResult
+    | DelayResult
     | TransmissionResult
     | SweepResult,
     *,
@@ -196,7 +214,9 @@ def export(
         return export_display(result, destination, **settings)
     if settings:
         raise ValueError("Extra options apply only to display export")
-    if isinstance(result, ResonanceResult | TransmissionResult | SweepResult):
+    if isinstance(
+        result, DelayResult | ResonanceResult | TransmissionResult | SweepResult
+    ):
         from . import pole_plots
 
         return pole_plots.export(result, selection, destination)

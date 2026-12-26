@@ -37,6 +37,17 @@ class Generation:
 
 
 @dataclass(frozen=True)
+class FixedGeneration(Generation):
+    matrix_hex: str
+
+    @cached_property
+    def matrix(self):
+        return np.frombuffer(bytes.fromhex(self.matrix_hex), dtype="<c16").reshape(
+            self.dimension, self.dimension
+        )
+
+
+@dataclass(frozen=True)
 class SYKGeneration(Generation):
     q: int
     is_even_parity: bool
@@ -171,7 +182,7 @@ def matrix_fingerprint(matrix: np.ndarray) -> str:
             or not np.array_equal(lower[1:], matrix[column, column + 1 :].conj())
         ):
             raise ValueError("Expected a finite Hermitian matrix")
-        digest.update(lower.astype(dtype, copy=False))
+        digest.update(np.ascontiguousarray(lower, dtype=dtype))
     return digest.hexdigest()
 
 
@@ -193,6 +204,21 @@ def draw(
     dimension, radius = generation.dimension, generation.radius
     precision = np.dtype(generation.precision)
     law = generation.law
+    if isinstance(generation, FixedGeneration):
+        if (
+            index != 1
+            or frame
+            or out is not None
+            or sequence.master_seed
+            or sequence.stream
+        ):
+            raise ValueError(
+                "A supplied Hamiltonian has one observation and no random stream"
+            )
+        matrix = generation.matrix.copy(order="F")
+        return Draw(
+            sequence, index, sequence.key(index, 1), matrix_fingerprint(matrix), matrix
+        )
     if law == "Poisson":
         key = sequence.key(index, 3)
         frame_key = sequence.key(index, 4)
@@ -308,5 +334,7 @@ def check_input(draw: Draw, plan) -> None:
         or not matrix.flags.owndata
         or not matrix.flags.writeable
         or matrix_fingerprint(matrix) != fingerprint
+        or isinstance(generation, FixedGeneration)
+        and not np.array_equal(matrix, generation.matrix)
     ):
         raise ValueError(f"Missing or changed {law} input")

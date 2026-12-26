@@ -3,17 +3,12 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from matplotlib import pyplot as plt
 
-from rmtpy import solves
+from rmtpy import api, solves
 from rmtpy.compounds import CompoundEnsemble
 from rmtpy.ensembles import GUE, MATRIX_BUILDERS
-from rmtpy.simulations import TimeDelayStatisticsSimulation
-from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
-    TimeDelayHistogramPlot,
-)
-from rmtpy.simulations.time_delay_statistics.time_delay_statistics_simulation import (
-    to_delay_energies,
-)
+from tests import delay_views as delay
 
 GAMMA = 2.0**-25
 STRENGTH = 2.0**-12
@@ -167,7 +162,7 @@ class EnergyTests(unittest.TestCase):
         self.assertEqual(direct.diagnostics[0].equations[0].precision, "complex128")
         for values in (np.array([z]), np.array([2**53 + 1])):
             with self.assertRaises(ValueError):
-                to_delay_energies(values)
+                delay.plan(energies=values)
             with self.assertRaises(ValueError):
                 solves.open_response(np.diag(levels), W, energies=values, delay=True)
             with self.assertRaises(ValueError):
@@ -179,9 +174,7 @@ class EnergyTests(unittest.TestCase):
         compound = translated_compound()
         energies = 1 + GAMMA * np.array([1, -1, 0])
         workspace = compound.channel_workspace(energies)
-        simulation = TimeDelayStatisticsSimulation(
-            compound=compound, energies=energies, realizs=1, coupling_multipliers=(1.0,)
-        )
+        spec = delay.plan(source=compound.ensemble, contacts=compound, energies=energies)
         with patch.dict(MATRIX_BUILDERS, GUE=identity):
             pair = next(
                 compound.channel_stream(
@@ -193,14 +186,13 @@ class EnergyTests(unittest.TestCase):
             np.testing.assert_array_equal(
                 S, np.array([-1j, 1j, -1])[:, None, None] * np.eye(4)
             )
-            simulation.execute()
+            sample = api.sample(spec, indices=[1], workers=1)
         with tempfile.TemporaryDirectory() as directory:
-            saved = TimeDelayStatisticsSimulation.load(simulation.save(directory))
-            np.testing.assert_array_equal(saved.energies, energies)
-            for i, histogram in enumerate(saved.results[1.0].raw_buffers):
-                self.assertEqual(histogram.energy, energies[i])
-                self.assertEqual(histogram.energy_index, i)
-                self.assertEqual(histogram.mean_time_delay, (1, 1, 2)[i] / GAMMA)
-                plot = TimeDelayHistogramPlot(data=histogram, context=saved.manifest)
-                plot.set_derived_attributes()
-                self.assertIn(f"$E = {energies[i]}$", plot.axes.title)
+            run = api.save(sample, store=directory)
+            saved = delay.reopen(run, delay.estimate(run))
+            np.testing.assert_array_equal(saved.times, energies)
+            for i, E in enumerate(energies):
+                self.assertEqual(saved.values["mean"][0, i], (1, 1, 2)[i] / GAMMA)
+                fig = delay.figure(saved, slot=i)
+                self.assertIn(f"$E = {E}$", fig.axes[0].get_title())
+                plt.close(fig)

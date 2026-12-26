@@ -10,7 +10,6 @@ from typing import cast
 
 import attrs
 import numpy as np
-from scipy.special import jn_zeros
 
 from .. import contacts, solves
 from ..conversion import (
@@ -30,10 +29,8 @@ from ..ensembles.many_body_ensemble import (
 )
 from ..ensembles.poisson_ensemble import PoissonEnsemble
 from ..naming import build_hashed_id, format_fixed_decimal, number_token, to_path
-from ..universal import time_delay_pdf
 
 type ComplexHamiltonian = np.ndarray[tuple[int, int], np.dtype[np.complexfloating]]
-type TimeDelays = np.ndarray[tuple[int, int], np.dtype[np.floating]]
 type MatrixFloatFunction = np.ndarray[tuple[int, int, int], np.dtype[np.complexfloating]]
 type CompoundFields = list[attrs.Attribute[object]]
 type CouplingInput = int | float | Sequence[int | float] | np.ndarray
@@ -537,36 +534,6 @@ class CompoundEnsemble:
             derivative=True,
         ):
             yield solves.wigner_smith(reaction, workspace=workspace), reaction.levels
-
-    def time_delays_stream(
-        self,
-        indices: Sequence[int],
-        *,
-        observe: Callable[[Draw], None] | None = None,
-        energies: np.ndarray[tuple[int], np.dtype[np.floating]],
-    ) -> Iterator[tuple[TimeDelays, RealEigenvalues]]:
-        for delay_matrix, eigenvalues in self.wigner_smith_matrix_stream(
-            indices, energies=energies, observe=observe
-        ):
-            delays = np.linalg.eigvalsh(delay_matrix)
-            if not np.isfinite(delays).all() or np.any(np.diff(delays, axis=-1) < 0):
-                raise np.linalg.LinAlgError("Invalid delay spectrum")
-            yield delays, eigenvalues
-
-    def time_delay_pdf(
-        self,
-        times: np.ndarray[tuple[int], np.dtype[np.floating]],
-        /,
-    ) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-        global_mean_spacing = 2 * self.ensemble.spectral_radius / self.ensemble.dimension
-        j_1_1 = cast(float, jn_zeros(1, 1)[0])
-        heisenberg_time = 2 * j_1_1 / global_mean_spacing
-
-        return time_delay_pdf(
-            times,
-            num_open_channels=self.num_open_channels,
-            heisenberg_time=heisenberg_time,
-        )
 
     def _add_width_matrix(self, hamiltonian: ComplexHermitianMatrix) -> None:
         diag_indices = (self._basis_contact_indices, self._basis_contact_indices)

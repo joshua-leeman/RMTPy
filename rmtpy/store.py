@@ -12,10 +12,12 @@ from uuid import uuid4
 
 import numpy as np
 
-from .draws import Generation, Sequence, SYKGeneration
+from .draws import FixedGeneration, Generation, Sequence, SYKGeneration
 from .records import (
     Allocation,
     AmplitudePlan,
+    DelayPlan,
+    DelayResult,
     Estimate,
     Observation,
     Plan,
@@ -92,7 +94,10 @@ def _solver(plan):
     solver = (
         ("ssyev" if single else "dsyev") if real else ("cheev" if single else "zheev")
     )
-    return solver + "-lower-" + ("vectors" if plan.experiment != "spectra" else "values")
+    vectors = plan.experiment != "spectra" and not (
+        isinstance(plan, DelayPlan) and plan.route == "open"
+    )
+    return solver + "-lower-" + ("vectors" if vectors else "values")
 
 
 def _run_record(data: StagedSample):
@@ -115,6 +120,9 @@ def _run_record(data: StagedSample):
         arrays["intensity"] = data.intensity
     if isinstance(data.plan, ResonancePlan):
         arrays["poles"] = data.poles
+        arrays["evidence"] = np.stack([row.evidence for row in data.rows])
+    if isinstance(data.plan, DelayPlan):
+        arrays["packed"] = data.packed
         arrays["evidence"] = np.stack([row.evidence for row in data.rows])
     if isinstance(data.plan, AmplitudePlan):
         arrays["amplitudes"] = data.amplitudes
@@ -209,6 +217,27 @@ def _run_record(data: StagedSample):
                 j // generation.multiplicity for j in range(generation.dimension)
             ),
         )
+    if isinstance(data.plan, DelayPlan):
+        from .families.delays import EQUATIONS, EVIDENCE, REASONS, ROUTES
+
+        valid = arrays["evidence"][..., 0] == 0
+        manifest.update(
+            probes=data.plan.energies,
+            probe_unit=generation.energy_unit,
+            route=data.plan.route,
+            absorption=0.0,
+            contact_digest=sha256(data.plan.contact_record.encode()).hexdigest(),
+            evidence=EVIDENCE,
+            reasons=REASONS,
+            routes=ROUTES,
+            equations=EQUATIONS,
+            valid="draw eigensystem and projection; point valid iff reason=0",
+            attempted_points=valid.size,
+            retained_points=valid.sum(axis=0).tolist(),
+            packing="real diagonal then upper pairs (real,imaginary) in lexicographic order",
+            convention="B=mW, L=EI-H+iBB†/2, Q=X†X",
+            basis=data.plan.contacts.labels,
+        )
     if isinstance(data.plan, AmplitudePlan):
         from .families.transmission import EVIDENCE, REASONS, ROUTES
 
@@ -242,7 +271,9 @@ def _result_record(result: Result):
     manifest = dict(
         schema="indexed-v3",
         kind=result.kind,
-        family="sweep"
+        family="delays"
+        if isinstance(result, DelayResult)
+        else "sweep"
         if isinstance(result, SweepResult)
         else "transmission"
         if isinstance(result, TransmissionResult)
@@ -273,7 +304,9 @@ def _result_record(result: Result):
         failed=result.failed,
         excluded=result.excluded,
     )
-    if isinstance(result, ResonanceResult | TransmissionResult | SweepResult):
+    if isinstance(
+        result, DelayResult | ResonanceResult | TransmissionResult | SweepResult
+    ):
         manifest["precision"] = "per-field"
     return manifest, result.payload
 
@@ -352,12 +385,17 @@ def _check_parent(run: Run, result: Result) -> None:
         result.parent_id != run.id
         or result.generation != run.plan.generation
         or result.membership != run.membership
+        or isinstance(result, DelayResult) != isinstance(run.plan, DelayPlan)
         or isinstance(result, SweepResult) != isinstance(run.plan, SweepPlan)
         or isinstance(result, TransmissionResult)
         != isinstance(run.plan, TransmissionPlan)
         or isinstance(result, ResonanceResult) != isinstance(run.plan, ResonancePlan)
     ):
         raise ValueError("Incompatible numerical parent or draw membership")
+    if isinstance(result, DelayResult):
+        from .delay_results import check_parent
+
+        check_parent(run, result)
     if isinstance(result, ResonanceResult) and "opening" in result.details:
         from .families.resonances import opening
 
@@ -426,7 +464,7 @@ def _check_parent(run: Run, result: Result) -> None:
 
 
 def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict:
-    if manifest.get("family") in ("resonances", "transmission", "sweep"):
+    if manifest.get("family") in ("delays", "resonances", "transmission", "sweep"):
         details = manifest["details"]
         axes = details.get("axes", {}).get(
             name, tuple(f"axis{i}" for i in range(array.ndim))
@@ -442,7 +480,7 @@ def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict
                     )
                     if manifest["family"] == "sweep"
                     else "energy"
-                    if manifest["family"] == "transmission"
+                    if manifest["family"] in ("transmission", "delays")
                     else "time",
                 ),
                 manifest["time_unit"],
@@ -466,6 +504,18 @@ def _file_record(name: str, array: np.ndarray, payload: bytes, manifest) -> dict
             "slot" if name == "amplitudes" else "diagnostic",
         )
         unit = "1" if name == "amplitudes" else "per-field"
+    elif (
+        manifest["kind"] == "run"
+        and manifest["method"] == "delays"
+        and name in ("packed", "evidence")
+    ):
+        axes = (
+            "draw",
+            "multiplier",
+            "energy",
+            "component" if name == "packed" else "diagnostic",
+        )
+        unit = "1/E" if name == "packed" else "per-field"
     elif manifest["kind"] == "run" and name == "poles":
         axes, unit = ("draw", "opening", "pole"), "E"
     elif manifest["kind"] == "run" and name == "evidence":
@@ -546,6 +596,8 @@ def _read_object(directory, object_id):
         roles = {"energies", "index", "sequence", "valid"}
         if manifest["method"] == "widths":
             roles.add("intensity")
+        if manifest["method"] == "delays":
+            roles.update(("packed", "evidence"))
         if manifest["method"] == "resonances":
             roles.update(("poles", "evidence"))
         if manifest["method"] in ("transmission", "correlations", "enhancement"):
@@ -575,7 +627,7 @@ def _read_object(directory, object_id):
         expected = {"index": "<u8", "sequence": "<u4", "valid": "|u1"}.get(name, "<f8")
         if manifest.get("family") == "widths" and name == "counts":
             expected = "<i8"
-        if manifest.get("family") in ("resonances", "transmission", "sweep"):
+        if manifest.get("family") in ("delays", "resonances", "transmission", "sweep"):
             expected = record["dtype"]
         elif manifest["kind"] == "run" and name in ("poles", "amplitudes"):
             expected = "<c16"
@@ -590,7 +642,9 @@ def _read_object(directory, object_id):
 def _allocation(fields) -> Allocation:
     plan = fields["plan"]
     sequence = plan["sequence"]
-    kind = SYKGeneration if sequence["generation"]["law"] == "SYK" else Generation
+    kind = {"SYK": SYKGeneration, "fixed": FixedGeneration}.get(
+        sequence["generation"]["law"], Generation
+    )
     generation = kind(**sequence["generation"])
     bound = Sequence(**(sequence | {"generation": generation}))
     plan_type = Plan
@@ -599,6 +653,9 @@ def _allocation(fields) -> Allocation:
         plan = plan | {
             name: tuple(plan[name]) for name in ("states", "channels", "multipliers")
         }
+    if plan["experiment"] == "delays":
+        plan_type = DelayPlan
+        plan = plan | {key: tuple(plan[key]) for key in ("energies", "multipliers")}
     if plan["experiment"] == "resonances":
         plan_type = ResonancePlan
         plan = plan | {"multipliers": tuple(plan["multipliers"])}
@@ -646,6 +703,7 @@ def _receipt(fields, arrays) -> Receipt:
                 "intensity",
                 "amplitudes",
                 "poles",
+                "packed",
                 "evidence",
             )
             if name in arrays
@@ -726,9 +784,16 @@ def _load(object_id: str, store: Path, ancestors: frozenset[str]):
                 method=manifest["method"],
                 kind=manifest["kind"],
             )
-        elif manifest["family"] in ("states", "resonances", "transmission", "sweep"):
+        elif manifest["family"] in (
+            "states",
+            "delays",
+            "resonances",
+            "transmission",
+            "sweep",
+        ):
             result = {
                 "states": StateResult,
+                "delays": DelayResult,
                 "resonances": ResonanceResult,
                 "transmission": TransmissionResult,
                 "sweep": SweepResult,

@@ -434,22 +434,19 @@ Its comparison curve is $`2\pi D\rho_0(E)/C`$ from the closed reference
 density; it is not computed from the ensemble-averaged open density.
 Exactly zero-width poles are omitted from the scattering contribution.
 
-Time-delay simulations also report a transmission-rescaled quantity called
-the **collision time** in the API:
+The transmission-rescaled quantity is available as `adjusted`.
 
 ```math
 \tau_j^{\mathrm{coll}}=
 \frac{\tau_j}{\sum_a |u_{aj}|^2T_a^{\mathrm{th}}}.
 ```
 
-The denominator uses deterministic theoretical transmissions and the delay
-mode's channel weights. For equal coupling amplitudes, the implementation
-instead divides every delay by the arithmetic mean of the theoretical
-transmissions and avoids computing delay eigenvectors. This agrees with the
-mode-resolved expression when all channel transmissions coincide; equal
-amplitudes alone need not ensure that equivalence for arbitrary contacts.
+The denominator uses channel transmissions and the delay mode's channel
+weights. The explicit mean-transmission approximation agrees with this
+expression when all channel transmissions coincide. Equal amplitudes alone
+need not ensure that equivalence for arbitrary contacts.
 The plotted reference scales are $`t_H/C`$ for proper delays and
-$`t_{\mathrm W}`$ for collision times.
+$`t_{\mathrm W}`$ for adjusted times.
 
 Delay unfolding uses a finite-interval energy map. For an inverse-time
 interval $`\Delta`$ centered at $`E`$,
@@ -461,8 +458,7 @@ interval $`\Delta`$ centered at $`E`$,
 
 Locally, $`\widetilde\tau\simeq d(E)\tau`$. Finite positive delays and
 finite positive transformed intervals contribute to unfolded histograms.
-Collision times are formed before this transformation and have raw and
-weight-unfolded outputs; proper delays also have variate-unfolded outputs.
+Adjusted times are formed before this transformation.
 
 The compact-support delay reference is the many-channel expression in
 Eq. (16) of [Sommers, Savin, and Sokolov](https://arxiv.org/abs/cond-mat/0105164),
@@ -729,11 +725,9 @@ A useful dimensionless strength label is
 It labels the opening amplitude relative to the spectral scale; transmission
 is calculated separately from the scattering matrix.
 
-Compounds provide `effective_hamiltonian_stream()`, `resonances_stream()`,
-`resonance_real_parts_stream()`, and `partial_widths_stream()`. Energy-dependent
+Compounds provide `effective_hamiltonian_stream()` and `partial_widths_stream()`. Energy-dependent
 methods include `reaction_matrix_stream()`, `reaction_matrix_pair_stream()`,
-`scattering_matrix_stream()`, `wigner_smith_matrix_stream()`, and
-`time_delays_stream()`.
+`scattering_matrix_stream()` and `wigner_smith_matrix_stream()`.
 
 ## Working examples
 
@@ -745,8 +739,10 @@ channels formed from states with two complex fermions:
 ```python
 import numpy as np
 
+from rmtpy import api
 from rmtpy.compounds import SYKCompoundEnsemble
 from rmtpy.ensembles import SYK
+from rmtpy.families.delays import unpack
 
 ensemble = SYK(
     q=4,
@@ -763,13 +759,27 @@ compound = SYKCompoundEnsemble(
     ensemble=ensemble,
     num_free_complex_fermions=2,
 )
-poles = next(compound.resonances_stream(indices=(2,))).copy()
+pole_plan = api.plan(
+    ensemble,
+    "resonances",
+    sequence=ensemble.sequence,
+    measurements=dict(fields=("poles",), coordinate="raw", contacts=compound,
+                      multipliers=(1.0,)),
+)
+poles = api.sample(pole_plan, indices=(2,), workers=1).rows[0].poles[0]
 centers, widths = poles.real, -2 * poles.imag
 
-delays, paired_levels = next(
-    compound.time_delays_stream(indices=(3,), energies=np.array([0.0]))
+delay_plan = api.plan(
+    ensemble,
+    "delays",
+    sequence=ensemble.sequence,
+    measurements=dict(fields=("packed",), coordinate="raw", contacts=compound,
+                      energies=[0.0], multipliers=(1.0,)),
 )
-delays, paired_levels = delays.copy(), paired_levels.copy()
+draw = api.sample(delay_plan, indices=(3,), workers=1).rows[0]
+
+delays = np.linalg.eigvalsh(unpack(draw.packed[0]))
+paired_levels = draw.energies
 print(compound.num_open_channels, poles.shape)  # 6, (8,)
 print(delays.shape)                            # (1, 6)
 ```
@@ -834,7 +844,7 @@ load and plot helpers.
 | `"spectra"` | ensemble, sequence, indices | Complete levels, count maps, spacings, coefficients and powers |
 | `ResonanceStatisticsSimulation` | `compound`, `realizs` | Pole centers, widths, complex histogram, center form factors, Wigner delay and its correlations |
 | `PartialWidthsStatisticsSimulation` | `compound`, `width_indices`, `realizs` | Mean-scaled partial and total closed-state widths |
-| `TimeDelayStatisticsSimulation` | `compound`, `energies`, `realizs` | Proper-delay and collision-time histograms across a coupling sweep |
+| `delays` | Contact, energies, multipliers, draw indices | Packed Wigner–Smith matrices, proper delays and adjusted times |
 | `TransmissionCoefficientsSimulation` | `compound`, `channel_indices`, `correlation_indices`, `realizs` | Channel transmissions, all-channel Weisskopf estimate, zero-separation correlations |
 | `ScatteringCorrelationsSimulation` | `compound`, `correlation_indices`, `epsilon_over_gamma_w`, `realizs` | Complex correlations and cross-section fluctuation diagnostics, with optional absorption |
 | `ElasticEnhancementFactorSimulation` | `compound`, `realizs` | Connected-variance ratios at $`E=0`$ across an opening scan |
@@ -844,11 +854,11 @@ A partial-width selector `(state, channel)` chooses $`\gamma_{na}`$;
 `(state,)` chooses $`\gamma_n`$. Selectors must be unique and in range.
 Resonances expose `raw_buffers`, `wgt_unfolded_buffers` and tuples of
 `var_unfolded_buffers`. Elastic enhancement holds its complete scan in `data`.
-The three scattering sweep families use the result mapping described next.
+Transmission and scattering correlations use the result mapping described next.
 
 ### Coupling sweeps
 
-Transmission, scattering correlations, and time-delay simulations accept
+Transmission and scattering correlations accept
 `coupling_multipliers`, defaulting to `(0.1, 1.0, 10.0)`. A multiplier $`m`$
 replaces $`W`$ by $`mW`$, so squared-coupling terms scale as $`m^2`$.
 The baseline `compound.couplings` remains the input profile. Supply a positive
@@ -868,73 +878,61 @@ order. Its values expose:
 | --- | --- |
 | Transmission | `transmission_data`, `weisskopf_data`, `correlation_data` |
 | Scattering correlations | `data` |
-| Time delay | `raw_buffers`, `wgt_unfolded_buffers`, `var_unfolded_buffers`, `raw_collision_buffers`, `wgt_unfolded_collision_buffers` |
 
-For example:
+`delays` uses an indexed plan.
 
 ```python
-from rmtpy.compounds import CompoundEnsemble
-from rmtpy.ensembles import GOE
-from rmtpy.simulations import TimeDelayStatisticsSimulation
+import numpy as np
 
-simulation = TimeDelayStatisticsSimulation(
-    compound=CompoundEnsemble(
-        ensemble=GOE(num_majoranas=8, max_spectral_polynomial_degree=0, seed=11),
-        num_open_channels=2,
+from rmtpy import api
+from rmtpy.ensembles import GOE
+
+source = GOE(num_majoranas=8, max_spectral_polynomial_degree=0, seed=11)
+spec = api.plan(
+    source,
+    "delays",
+    sequence=source.sequence,
+    measurements=dict(
+        fields=("packed",),
+        coordinate="raw",
+        contacts=np.eye(source.dimension, 2),
+        energies=[0.0],
+        multipliers=(0.1, 1.0, 10.0),
     ),
-    energies=[0.0],
-    realizs=16,
-    coupling_multipliers=(0.1, 1.0, 10.0),
-    raw_log_delay_range=(-3.0, 3.0),
-    unfolded_log_delay_range=(-4.0, 2.0),
-    delay_num_bins=160,
 )
-simulation.execute()
-histogram = simulation.results[0.1].raw_buffers.time_delays[0]
-print(histogram.mean_time_delay)
+sample = api.sample(spec, indices=range(1, 17), workers=1)
+run = api.save(sample, store="outputs/delays")
+histogram = api.estimate(
+    run,
+    statistic=dict(kind="delays", observable="proper", edges=np.geomspace(0.001, 1000, 161)),
+    uncertainty="delete_draw",
+)
+print(histogram.values["mean"])
 ```
 
 Execution metadata separates sampling and reference calculations. Transmission
 and scattering-correlation runs record `monte_carlo_seconds`,
 `transmission_theory_seconds_by_multiplier`, and `theory_seconds_by_multiplier`.
-Time-delay runs record `monte_carlo_seconds` and `weisskopf_theory_seconds`.
 
 ### Delay histograms and overlays
 
-`energies` is copied into a contiguous, read-only `float64` array. Scalar or
-one-dimensional input must be finite, nonempty, and free of duplicates.
-The logarithmic histogram ranges are bounds on $`\log_D(\tau/s)`$, where
-$`s`$ is the histogram's saved `scale`:
-
-| Parameter | Default | Bin scale $`s`$ |
-| --- | --- | --- |
-| `raw_log_delay_range` | `(-0.5, 1.5)` | $`j_{1,1}/E_0`$, where $`j_{1,1}`$ is the first positive zero of $`J_1`$ |
-| `unfolded_log_delay_range` | `(-1.5, 0.5)` | $`2\pi`$ in unfolded units |
-| `delay_num_bins` | `100` | Number of logarithmically spaced bins |
-
-The PDF is normalized by all samples, so its integral over the saved bins
-is the captured probability. `sample_count`, `underflow`, `overflow`, and
-`rejected_count` retain the missing fractions, including invalid unfolded
-samples. Bins include their lower edge and exclude their upper edge.
-`mean_time_delay` averages all accepted samples, including those outside the
-bin range. Tail counters retain mass, but resolving tail structure requires
-rerunning with a wider range.
+`edges` specifies positive increasing bin boundaries. Bins include their
+lower edge. The final bin also includes its upper edge. The mean includes
+retained underflow and overflow. Wider bins can be evaluated on the saved run.
 
 Each figure has a linear-density upper panel and logarithmic-density lower
 panel sharing a logarithmic time axis. Both show the same bins and reference
-curves. Solid markers show the sample means; dashed markers show the
-proper-delay or collision-time reference. Raw density ordinates and numerical
-marker labels use $`t_0=N_m s`$; unfolded labels use $`t_0=s=2\pi`$.
+curves. Solid markers show the sample means. Dashed markers show the
+proper-delay or adjusted-time reference. `scale` sets the time unit on the plot.
 Unfolded markers undergo the same finite-interval transformation as samples, with valid
 realization-dependent references averaged for variate fits. The reference PDF
 is resolved up to its support edges and is not extended into the measured tails.
 `ylim` and `log_ylim` set upper- and lower-panel density limits in density units.
 
-Pass `spectral_overlay={"store": str(store), "estimates": ids}` to the
-delay plotting helper. Select complete powers from one matching run for the
-raw and ensemble coordinates and each fitted degree. A positive part of
-each curve must overlap the displayed delay range. The overlay uses separate
-logarithmic right axes.
+Pass `overlay={"store": str(store), "estimates": ids}` to `api.plot`.
+Select complete powers from one matching run for the requested coordinates.
+A positive part of each curve must overlap the displayed delay range.
+The overlay uses separate logarithmic right axes.
 
 ### Transmission predictions
 
@@ -1233,12 +1231,8 @@ effects or discrepancies with universal theoretical references.
 The independent sampling unit is the Hamiltonian realization. Levels, channels,
 probe energies, and coupling strengths obtained from one draw are correlated
 measurements. The form-factor, scattering, pole-width, and Wigner-delay
-uncertainty summaries group contributions by realization. The errors printed
-with delay-histogram means are an exception: they divide the sample standard
-deviation of all accepted individual delays by the square root of their count.
-They do not account for correlations among delay modes from the same
-Hamiltonian, and should not be interpreted as realization-based Monte Carlo
-standard errors.
+uncertainty summaries group contributions by realization. Delay histogram
+means use whole-realization deletions, including accepted tails.
 
 For indexed power use `ordinary_se` and `connected_se` from whole-draw
 deletions. The pole calculation retains its own window delta method.
@@ -1408,10 +1402,6 @@ Transmission plots use the fixed vertical range (0.0, 1.25), with major ticks
 from 0.0 to 1.2 in steps of 0.2. Positive-only Wigner delay, linear Weisskopf,
 and enhancement plots start at zero; negative central estimates retain signed
 views. Uncertainty tails do not move a positive-only baseline below zero.
-Unfolded delay/collision plots use $`\tau/\tau_0`$. Their mean legends
-include the individual-delay error described under [standard errors](#standard-errors),
-including accepted underflow/overflow samples. Computing it requires a saved
-centered second moment; older delay/collision archives must be rerun.
 
 Form-factor ordinates use the range $`D^{-2.2}`$ to $`D^{0.2}`$, with major
 ticks at $`D^{-2}`$, $`D^{-1}`$, and 1. Spacing plots display the normalized
@@ -1570,10 +1560,6 @@ sbatch --mail-user="$RMTPY_SLURM_MAIL_USER" \
 Mappings accept JSON or Python-literal syntax. Ensemble aliases are `N`
 for `num_majoranas`, `J` for `interaction_strength`, `max_degree` for
 `max_spectral_polynomial_degree`, and `parity` for `is_even_parity`.
-Compound aliases are `Nf` for `num_free_complex_fermions` and `v` for
-`couplings`; the appropriate compound class is inferred when `name` is
-omitted. Compound simulations require exactly one channel selector, such
-as `--compound "{'num_open_channels': 3}"`.
 
 Supply family options through `--simulation-args`:
 
@@ -1582,7 +1568,7 @@ Supply family options through `--simulation-args`:
 | `spectra` | Complete indexed levels. Plotting requires `times` and accepts `coordinate`, `degree` and `window` |
 | `resonance-statistics` | Optional window fraction, width support/bin count, center energy, separation grids, jackknife count, and theory controls |
 | `partial-widths-statistics` | `width_indices`, e.g. `[[0, 0], [0]]` |
-| `time-delay-statistics` | `energies`; optional sweep, delay ranges/bin count, and spectral overlay directory |
+| `delays` | `fields=["packed"]`, raw coordinate, contacts, multipliers and energies. Plot with a histogram containing an observable and positive edges |
 | `transmission-coefficients` | `channel_indices`, `correlation_indices`; optional sweep, theory controls, and resonance manifest |
 | `scattering-correlations` | `correlation_indices`, `epsilon_over_gamma_w`; optional sweep, center energy, absorption, inelastic selections, grids, jackknife count, and theory controls |
 | `elastic-enhancement-factor` | Optional channel pairs, coupling and theory scans, `ericson_t`, jackknife count, and theory controls |
@@ -1646,10 +1632,8 @@ counters and normalization before interpreting a truncated distribution.
 Closed level and spacing histograms normalize over eligible values by default.
 Use `conditional=True` to normalize over captured values. Closed-state width
 PDFs normalize over captured counts.
-Coefficient histograms retain underflow and overflow for additive aggregation;
-delay histograms additionally distinguish rejected values and normalize by
-all samples. A wider plot axis cannot recover samples omitted by the saved
-histogram support.
+Coefficient histograms retain underflow and overflow for additive aggregation.
+Delay histograms retain tails and separate unresolved entries.
 
 For fixed scientific inputs, the seed, stream and global index determine
 the draw independently of worker allocation. NumPy, SciPy, Numba, and BLAS/LAPACK versions can affect
@@ -1668,7 +1652,7 @@ rmtpy/
 ├── density.py       # reference and fitted densities, CDFs, interpolation
 ├── fermions.py      # sparse Majorana and complex-fermion algebra
 ├── polynomials.py   # Chebyshev, Legendre, and q-Hermite systems
-├── universal.py     # spacing, width, form-factor, delay, and CDO references
+├── universal.py     # spacing, width, form-factor, and CDO references
 ├── grids.py         # numerical supports and grids
 ├── conversion.py    # structured physical-source conversion
 ├── serialization.py # JSON and NumPy archive encoding

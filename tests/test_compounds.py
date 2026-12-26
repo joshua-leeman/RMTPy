@@ -200,7 +200,7 @@ class CompoundTests(unittest.TestCase):
                 q, _ = next(
                     compound().wigner_smith_matrix_stream((1,), energies=energies)
                 )
-                delays, _ = next(compound().time_delays_stream((1,), energies=energies))
+                delays = np.linalg.eigvalsh(q)
                 np.testing.assert_allclose(q, q.conj().transpose(0, 2, 1), atol=1e-11)
                 self.assertTrue(np.all(delays > 0))
                 for quantity, measured, expected in (

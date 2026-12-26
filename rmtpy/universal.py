@@ -1,4 +1,3 @@
-import math
 from typing import cast
 
 import numpy as np
@@ -41,54 +40,6 @@ def porter_thomas_distribution(
     real_dof = num_open_channels if dyson_index == 1 else 2 * num_open_channels
     coeff = cast(int, (real_dof / 2) ** (real_dof / 2) / gamma(real_dof / 2))
     return coeff * widths ** (real_dof / 2 - 1) * np.exp(-real_dof * widths / 2)
-
-
-def time_delay_pdf(
-    times: np.ndarray[tuple[int], np.dtype[np.floating]],
-    /,
-    *,
-    num_open_channels: int,
-    heisenberg_time: float,
-    transmission: float = 1.0,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    if not np.isfinite(transmission) or not 0.0 < transmission <= 1.0:
-        raise ValueError("Transmission must be finite and in (0, 1].")
-    if transmission != 1.0:
-        g = np.longdouble(2) / transmission - 1
-        s = np.asarray(times, dtype=np.float64) * num_open_channels / heisenberg_time
-        x = s.astype(np.longdouble)
-
-        discriminant = (
-            -(x**4)
-            + 6 * g * x**3
-            + (11 - 12 * g**2) * x**2
-            + 8 * g * (g**2 - 1) * x
-            + 1
-            - g**2
-        )
-        pdf = np.zeros_like(s)
-        inside = np.flatnonzero(np.isfinite(s) & (s > 0) & (discriminant > 0))
-        for index in inside:
-            roots = np.roots([1.0, float(2 * g - x[index]), 1.0, s[index]])
-            pdf[index] = (
-                float(np.max(roots.imag))
-                / (np.pi * s[index] ** 2)
-                * num_open_channels
-                / heisenberg_time
-            )
-        return pdf
-
-    taus = times / heisenberg_time
-    tau_plus = (3 + math.sqrt(8)) / num_open_channels
-    tau_minus = (3 - math.sqrt(8)) / num_open_channels
-
-    pdf = np.zeros_like(times, dtype=np.result_type(times.dtype, np.float64))
-
-    support = (tau_minus < taus) & (taus < tau_plus)
-    radicand = (tau_plus - taus[support]) * (taus[support] - tau_minus)
-    pdf[support] = np.sqrt(radicand) / (2 * np.pi * taus[support] ** 2 * heisenberg_time)
-
-    return pdf
 
 
 def cdo_depolarization_coefficient(*, dimension: int, dyson_index: int) -> float:

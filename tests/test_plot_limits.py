@@ -13,29 +13,15 @@ from matplotlib.text import Text
 from rmtpy import api, universal
 from rmtpy._plotting import _pad_ylim, _set_tick_aligned_ylim
 from rmtpy.ensembles import GOE, SYK, Poisson
-from rmtpy.simulations import (
-    TimeDelayStatisticsSimulation,
-)
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.plot_axes import ConfigurableAxes, PlotAxes
 from rmtpy.simulations.resonance_statistics.resonance_spacing_histogram import (
     ResonanceSpacingHistogramPlot,
 )
-from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
-    TimeDelayHistogramPlot,
-    UnfoldedTimeDelayHistogramPlot,
-)
+from tests import delay_views as delay
 from tests.resonance_support import estimate as pole_estimate
 from tests.resonance_support import figure_examples, saved
-from tests.scattering_support import mock_references
-from tests.support import (
-    FAMILIES,
-    PlotTestCase,
-    build_simulation,
-    no_references,
-    no_sampling,
-)
-from tests.test_time_delay_weisskopf import saved_overlay
+from tests.support import PlotTestCase, no_sampling
 
 
 class PlotLimitTests(PlotTestCase):
@@ -98,18 +84,13 @@ class PlotLimitTests(PlotTestCase):
             with patch.object(Figure, "savefig", new=save):
                 finish(plot, path)
 
-        for family in FAMILIES:
-            with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
-                simulation = build_simulation(family, max_degree=1)
-                with mock_references():
-                    simulation.execute()
-                directory = simulation.save(root)
-                with (
-                    no_sampling(),
-                    no_references(),
-                    patch.object(Plot, "finish_plot", new=inspect_output),
-                ):
-                    simulation.plot(directory)
+        with tempfile.TemporaryDirectory() as root:
+            fig = delay.figure(delay.estimate(delay.saved(root)))
+            self.draw(fig)
+            self.assertAlmostEqual(
+                fig.axes[0].get_position().height, fig.axes[1].get_position().height
+            )
+            plt.close(fig)
 
         with (
             tempfile.TemporaryDirectory() as root,
@@ -293,64 +274,22 @@ class PlotLimitTests(PlotTestCase):
             self.assertGreaterEqual(axis.get_ylim()[1], max(line.get_ydata()))
 
     def test_form_factor_overlay_retains_fixed_logarithmic_window(self) -> None:
-        delays = build_simulation("delays", max_degree=1)
-        assert isinstance(delays, TimeDelayStatisticsSimulation)
-        delays.execute()
         with tempfile.TemporaryDirectory() as root:
-            overlay = saved_overlay(root, delays.compound.ensemble)
-            for buffers in (
-                delays.results[1.0].raw_buffers,
-                delays.results[1.0].wgt_unfolded_buffers,
-                *delays.results[1.0].var_unfolded_buffers,
-            ):
-                data = buffers.time_delays[0]
-                cls = (
-                    TimeDelayHistogramPlot
-                    if data.unfolding == "raw"
-                    else UnfoldedTimeDelayHistogramPlot
-                )
+            source = GOE(num_majoranas=8, seed=202)
+            run = delay.saved(root, source=source)
+            overlay = delay.saved_overlay(root, source)
+            for coord, degree in (("raw", None), ("ensemble", None), ("fit", 1)):
+                result = delay.estimate(run, coordinate=coord, degree=degree)
                 for uncertainty in (True, False):
-                    plot = cls(
-                        data=data,
-                        context=delays.manifest,
-                        spectral_form_factors=overlay,
-                        show_uncertainty=uncertainty,
-                    )
-
-                    def save(
-                        figure: Figure,
-                        path: str | Path,
-                        *,
-                        plot: TimeDelayHistogramPlot = plot,
-                        **_options: object,
-                    ) -> None:
-                        self.draw(figure)
+                    fig = delay.figure(result, overlay=overlay, uncertainty=uncertainty)
+                    self.draw(fig)
+                    self.assertEqual(len(fig.axes), 4)
+                    for ax in fig.axes[2:]:
                         np.testing.assert_allclose(
-                            np.log(plot.form_factors_ax.get_ylim())
-                            / np.log(plot.ensemble.dimension),
-                            (-2.2, 0.2),
+                            np.log(ax.get_ylim()) / np.log(source.dimension), [-2.2, 0.2]
                         )
-                        np.testing.assert_allclose(
-                            plot.log_form_factors_ax.get_ylim(),
-                            plot.form_factors_ax.get_ylim(),
-                        )
-                        self.assert_balanced(plot.ax, nonnegative=True)
-                        self.assert_balanced(plot.log_ax)
-                        self.assert_balanced(plot.form_factors_ax)
-                        self.assert_balanced(plot.log_form_factors_ax)
-                        for axis in (plot.log_ax, plot.log_form_factors_ax):
-                            self.assertEqual(len(axis.xaxis.get_minorticklocs()), 0)
-                            self.assertEqual(len(axis.yaxis.get_minorticklocs()), 0)
-                        self.assertEqual(
-                            sum(axis.get_legend() is not None for axis in figure.axes), 2
-                        )
-                        _ = Path(path).write_bytes(b"overlay inspection")
-
-                    with patch.object(Figure, "savefig", new=save):
-                        plot.plot(
-                            Path(root)
-                            / f"{data.unfolding}-{data.polynomial_degree}-{uncertainty}"
-                        )
+                        self.assertEqual(bool(ax.collections), uncertainty)
+                    plt.close(fig)
 
     def test_form_factor_window_is_independent_of_extrema_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as root:

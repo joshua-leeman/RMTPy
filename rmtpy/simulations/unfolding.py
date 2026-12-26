@@ -55,31 +55,6 @@ def unfold_widths(
     )
 
 
-def unfold_time_delays(
-    time_delays: np.ndarray[tuple[int], np.dtype[np.floating]],
-    *,
-    energy: float,
-    cdf: FloatFunction,
-    dimension: int,
-) -> np.ndarray[tuple[int], np.dtype[np.floating]]:
-    valid_time_delays = time_delays[np.isfinite(time_delays) & (time_delays > 0.0)]
-    if valid_time_delays.size == 0:
-        return valid_time_delays
-
-    reciprocal_widths = np.reciprocal(valid_time_delays)
-    unfolded_widths = unfold_widths(
-        reciprocal_widths,
-        centers=np.full_like(reciprocal_widths, energy),
-        cdf=cdf,
-        dimension=dimension,
-    )
-    valid_unfolded_widths = unfolded_widths[
-        np.isfinite(unfolded_widths) & (unfolded_widths > 0.0)
-    ]
-
-    return np.reciprocal(valid_unfolded_widths)
-
-
 @attrs.frozen(kw_only=True, eq=False, weakref_slot=False)
 class TruncatedPolynomialCDFFactory:
     density: DensityModel = attrs.field(

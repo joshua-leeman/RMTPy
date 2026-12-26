@@ -35,6 +35,10 @@ def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSamp
 
 def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
     _verify_run(run)
+    if run.plan.experiment == "delays":
+        from . import delay_results
+
+        return delay_results.estimate(run, statistic=statistic, uncertainty=uncertainty)
     if run.plan.experiment in ("correlations", "enhancement"):
         from .families import correlations, enhancement
 
@@ -103,6 +107,10 @@ def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
 
 def predict(run: Run, *, model, reference: Run | None) -> Result:
     _verify_run(run)
+    if run.plan.experiment == "delays":
+        from . import delay_results
+
+        return delay_results.predict(run, model=model, reference=reference)
     if run.plan.experiment in ("correlations", "enhancement"):
         from .theory import sweep
 

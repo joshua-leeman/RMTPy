@@ -14,10 +14,6 @@ from matplotlib.ticker import FixedLocator
 from rmtpy import api
 from rmtpy._plotting import _pad_ylim, _set_tick_aligned_ylim
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, Poisson
-from rmtpy.grids import compute_bin_centers
-from rmtpy.simulations import (
-    TimeDelayStatisticsSimulation,
-)
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.resonance_statistics.resonance_coefficients_histogram import (
     ResonanceCoefficientsHistogramPlot,
@@ -25,11 +21,8 @@ from rmtpy.simulations.resonance_statistics.resonance_coefficients_histogram imp
 from rmtpy.simulations.resonance_statistics.width_histogram import (
     WidthHistogramPlot,
 )
-from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
-    TimeDelayHistogramPlot,
-    UnfoldedTimeDelayHistogramPlot,
-)
-from tests.support import PlotTestCase, build_simulation
+from tests import delay_views as delay
+from tests.support import PlotTestCase
 
 
 def save_stub(_figure: Figure, destination: str | Path, **_options: object) -> None:
@@ -204,44 +197,24 @@ class PlottingEditTests(PlotTestCase):
             self.assertNotIn(r"\log_{10}", plot.axes.xlabel)
 
     def test_delay_density_ticks_use_the_horizontal_time_scale(self):
-        simulation = build_simulation("delays", max_degree=0)
-        assert isinstance(simulation, TimeDelayStatisticsSimulation)
-        result = simulation.results[1.0]
-        for buffers in (result.raw_buffers, result.wgt_unfolded_buffers):
-            data = buffers.time_delays[0]
-            data.add_histogram_contribution(compute_bin_centers(data.bins)[::7])
-            data.compute_statistics()
-            density = data.histogram.copy()
-            raw = data.unfolding == "raw"
-            cls = TimeDelayHistogramPlot if raw else UnfoldedTimeDelayHistogramPlot
-            plot = cls(data=data, context=simulation.manifest)
-            with patch.object(Plot, "finish_plot"):
-                plot.plot("unused")
-            # Read the displayed numbers independently of the tick generator.
-            labels = np.array(
-                [float(label.strip("$")) for label in plot.axes.ytick_labels]
-            )
-            scale = data.scale * (
-                simulation.compound.ensemble.num_majoranas if raw else 1
-            )
-            np.testing.assert_allclose(labels, np.array(plot.axes.yticks) * scale)
-            np.testing.assert_allclose(
-                [cast(Rectangle, bar).get_height() for bar in plot.ax.patches],
-                density,
-            )
-            np.testing.assert_array_equal(data.histogram, density)
-            self.assertFalse(plot.ax.texts)
-            self.assertEqual(plot.legend.labels[0], "MC")
-            self.assertIn("$E =", plot.axes.title)
-            self.assertTrue(plot.pdf_legend.startswith(r"Eq.\ (16)"))
-            # Caller bounds retain their original physical density units.
-            custom = cls(data=data, context=simulation.manifest, ylim=(0.01, 0.3))
-            with (
-                tempfile.TemporaryDirectory() as root,
-                patch.object(Figure, "savefig", new=save_stub),
-            ):
-                custom.plot(root)
-            np.testing.assert_array_equal(custom.ax.get_ylim(), (0.01, 0.3))
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root)
+            for coord, scale in (("raw", 8.0), ("ensemble", 2 * np.pi)):
+                result = delay.estimate(run, coordinate=coord)
+                fig = delay.figure(result, scale=scale)
+                top, bottom = fig.axes
+                fig.canvas.draw()
+                np.testing.assert_allclose(
+                    [p.get_height() for p in top.patches],
+                    result.values["density"][0, 0] * scale,
+                )
+                np.testing.assert_allclose(
+                    [p.get_x() for p in top.patches], result.values["edges"][:-1] / scale
+                )
+                self.assertEqual(top.get_ylabel(), bottom.get_ylabel())
+                self.assertIn("_0", top.get_ylabel())
+                self.assertEqual(top.get_ylim()[0], 0)
+                plt.close(fig)
 
     def test_survival_asymptotes_follow_only_validated_symmetry_classes(self):
         for ensemble in (

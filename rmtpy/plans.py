@@ -9,10 +9,18 @@ from pathlib import Path
 import numpy as np
 import psutil
 
-from .draws import Generation, Sequence, SYKGeneration, unsigned
+from .draws import (
+    FixedGeneration,
+    Generation,
+    Sequence,
+    SYKGeneration,
+    matrix_fingerprint,
+    unsigned,
+)
 from .records import (
     AmplitudePlan,
     ContactPlan,
+    DelayPlan,
     Plan,
     ResonancePlan,
     SweepPlan,
@@ -148,10 +156,41 @@ def _generation(
     )
 
 
+def _fixed(matrix):
+    from .families.resonances import coordinates
+
+    H = coordinates(matrix, hamiltonian=True)
+    if H.ndim != 2 or not len(H) or H.shape[0] != H.shape[1]:
+        raise ValueError("Require a square Hermitian matrix")
+    H = np.asarray(H, dtype="<c16")
+    matrix_fingerprint(H)
+    return FixedGeneration(
+        law="fixed",
+        frame=None,
+        num_majoranas=0,
+        dimension=len(H),
+        sector="supplied",
+        basis="canonical",
+        multiplicity=1,
+        radius=float(np.max(abs(H))),
+        energy_unit="E",
+        precision="float64",
+        generator="supplied",
+        distribution="deterministic",
+        ordering="physical",
+        sampler_version=1,
+        transform_version=1,
+        format_version=1,
+        matrix_hex=H.tobytes().hex(),
+    )
+
+
 def validate_generation(generation: Generation) -> None:
     if not isinstance(generation, Generation):
         raise TypeError("A generation specification is required")
-    if isinstance(generation, SYKGeneration):
+    if isinstance(generation, FixedGeneration):
+        expected = _fixed(generation.matrix)
+    elif isinstance(generation, SYKGeneration):
         expected = generation_for(generation.model)
     else:
         expected = _generation(
@@ -204,6 +243,11 @@ def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
         work += 8 * matrix + 96 * d * plan.contacts.channels + 4 * record_bytes
         receipts += (workers + 1) * record_bytes
         inference += 6 * count * plan.row_bytes
+    if isinstance(plan, DelayPlan):
+        tile = min(plan.tile, len(plan.energies))
+        channels = plan.contacts.channels
+        work += 512 * tile * channels**2 + 128 * d * channels
+        inference += 1024 * count * math.prod(plan.packed_shape)
     if isinstance(plan, AmplitudePlan):
         channels = plan.contacts.channels
         tile = min(plan.tile, len(plan.energies))
@@ -237,6 +281,14 @@ def validate_plan(plan: Plan) -> None:
     if not isinstance(plan, Plan) or not isinstance(plan.sequence, Sequence):
         raise TypeError("A plan with a bound sequence is required")
     validate_generation(plan.generation)
+    if isinstance(plan.generation, FixedGeneration) and (
+        not isinstance(plan, DelayPlan)
+        or plan.sequence.master_seed
+        or plan.sequence.stream
+    ):
+        raise ValueError(
+            "A supplied matrix requires a single fixed delay calculation with Sequence(0)"
+        )
     if (
         plan.coordinate != "raw"
         or type(plan.times) is not tuple
@@ -252,7 +304,7 @@ def validate_plan(plan: Plan) -> None:
             plan.initial is not None
             or plan.times
             or plan.evolution != "native"
-            or (plan.tile != 128 and not isinstance(plan, AmplitudePlan))
+            or (plan.tile != 128 and not isinstance(plan, AmplitudePlan | DelayPlan))
             or plan.contact_record != _contact_record(plan.contacts)
         ):
             raise ValueError("Invalid physical contact request")
@@ -263,7 +315,21 @@ def validate_plan(plan: Plan) -> None:
         ):
             raise ValueError("Specify finite real amplitude multipliers")
         validate_multipliers(plan.contacts, plan.multipliers)
-    if isinstance(plan, SweepPlan):
+    if isinstance(plan, DelayPlan):
+        if (
+            plan.experiment != "delays"
+            or plan.fields != ("packed",)
+            or plan.route not in ("auto", "open")
+            or plan.route == "open"
+            and plan.fixed_matrix is None
+            or type(plan.energies) is not tuple
+            or not plan.energies
+            or any(type(x) is not float or not math.isfinite(x) for x in plan.energies)
+        ):
+            raise ValueError(
+                "Require real lossless delay probes. Explicit open solves need a supplied matrix"
+            )
+    elif isinstance(plan, SweepPlan):
         from . import probes
 
         if (
@@ -436,7 +502,9 @@ def plan(
 ) -> Plan:
     if not isinstance(sequence, Sequence):
         raise TypeError("An explicit sequence is required")
-    if isinstance(ensemble, Mapping):
+    if experiment == "delays" and isinstance(ensemble, np.ndarray):
+        generation = _fixed(ensemble)
+    elif isinstance(ensemble, Mapping):
         generation = _generation(**ensemble)
     elif isinstance(ensemble, Generation):
         generation = ensemble
@@ -448,6 +516,7 @@ def plan(
     optional = set()
     settings = {}
     if experiment in (
+        "delays",
         "widths",
         "resonances",
         "transmission",
@@ -472,6 +541,9 @@ def plan(
         )
         if _prepared_id is not None:
             required.add("binding")
+    if experiment == "delays":
+        required.add("energies")
+        optional.update(("tile", "route"))
     if experiment == "transmission":
         required.add("energies")
         optional.update(("pairs", "columns", "tile"))
@@ -493,6 +565,7 @@ def plan(
             evolution=measurements.get("evolution", "native"),
         )
     if experiment in (
+        "delays",
         "widths",
         "resonances",
         "transmission",
@@ -533,6 +606,19 @@ def plan(
                     measurements,
                 )
             )
+        if experiment == "delays":
+            from .families.resonances import coordinates
+
+            probes = coordinates(measurements["energies"])
+            if probes.ndim != 1 or any(
+                isinstance(x, (bool, np.bool_)) for x in measurements["energies"]
+            ):
+                raise ValueError("Expected real energies in physical order")
+            settings.update(
+                energies=tuple(map(float, probes)),
+                tile=measurements.get("tile", 128),
+                route=measurements.get("route", "auto"),
+            )
         if experiment == "transmission":
             from .families.resonances import coordinates
 
@@ -556,6 +642,7 @@ def plan(
                 totals=measurements["totals"],
             )
     plan_type = {
+        "delays": DelayPlan,
         "widths": WidthPlan,
         "resonances": ResonancePlan,
         "transmission": TransmissionPlan,

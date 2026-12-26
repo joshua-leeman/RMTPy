@@ -11,16 +11,15 @@ from unittest.mock import patch
 import attrs
 import numpy as np
 
+from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.conversion import RMT_CONVERTER, SourceDict
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, Poisson
 from rmtpy.ensembles.many_body_ensemble import ManyBodyEnsemble
 from rmtpy.fermions import MajoranaFermionBasis
 from rmtpy.serialization import json_value, unwrap_json_value
-from rmtpy.simulations import (
-    TimeDelayStatisticsSimulation,
-)
 from slurm.configuration import ScientificSpec
+from tests import delay_views as delay
 
 
 def compound_cases() -> tuple[tuple[type[CompoundEnsemble], ManyBodyEnsemble], ...]:
@@ -317,23 +316,26 @@ class ChannelSelectionTests(unittest.TestCase):
                     couplings=0.7,
                     symmetry_preserving_contacts=False,
                 )
-                simulation = TimeDelayStatisticsSimulation(
-                    compound=compound,
-                    realizs=2,
+                spec = delay.plan(
+                    source=ensemble,
+                    contacts=compound,
+                    multipliers=(0.5, 1.0),
                     energies=[0.13],
-                    coupling_multipliers=(0.5, 1.0),
                 )
-                scaled = simulation.effective_compound(0.5)
-                self.assertIsNone(scaled.num_free_complex_fermions)
-                self.assertEqual(scaled.num_open_channels, 3)
-                np.testing.assert_allclose(scaled.couplings, 0.35)
-                simulation.execute()
+                np.testing.assert_allclose(
+                    spec.contacts.norms * spec.multipliers[0], 0.35
+                )
+                self.assertIsNone(compound.num_free_complex_fermions)
                 with tempfile.TemporaryDirectory() as root:
-                    directory = simulation.save(root)
-                    restored = TimeDelayStatisticsSimulation.load(directory)
-                self.assertEqual(restored.manifest, simulation.manifest)
-                self.assertIsNone(restored.compound.num_free_complex_fermions)
-                self.assertEqual(restored.compound.num_open_channels, 3)
+                    run = api.save(
+                        api.sample(spec, indices=[1, 2], workers=1), store=root
+                    )
+                    restored = api.load(run.id, store=root)
+                self.assertEqual(restored.plan, spec)
+                self.assertEqual(restored.plan.contacts.channels, 3)
+                np.testing.assert_array_equal(
+                    restored.plan.contacts.matrix, spec.contacts.matrix
+                )
 
     def test_plot_labels_use_the_active_selector(self) -> None:
         for selector, label in (
@@ -364,24 +366,24 @@ class ChannelSelectionTests(unittest.TestCase):
             }
             if name == "SYK":
                 ensemble.update(q=4, parity=True)
+            settings = dict(
+                fields=["packed"], coordinate="raw", multipliers=[1.0], energies=[0.13]
+            )
             create_spec = partial(
                 ScientificSpec.create,
-                simulation="time-delay-statistics",
+                simulation="delays",
                 ensemble=ensemble,
-                simulation_arguments={"energies": [0.13]},
                 realizs=1,
                 tasks=1,
+                plot=False,
             )
             with self.subTest(name=name):
-                spec = create_spec(compound={"num_open_channels": 3})
-                simulation = spec.manifest.create_simulation()
-                self.assertIsInstance(simulation, TimeDelayStatisticsSimulation)
-                assert isinstance(simulation, TimeDelayStatisticsSimulation)
-                self.assertEqual(simulation.compound.num_open_channels, 3)
-                self.assertIsNone(simulation.compound.num_free_complex_fermions)
+                spec = create_spec(
+                    simulation_arguments=settings | dict(contacts=np.eye(8, 3))
+                )
+                self.assertEqual(spec.manifest.plan().contacts.channels, 3)
                 for selectors in (None, {}, {"Nf": 2, "num_open_channels": 6}):
-                    with (
-                        self.subTest(selectors=selectors),
-                        self.assertRaisesRegex(ValueError, "exactly one"),
-                    ):
-                        create_spec(compound=selectors)
+                    with self.assertRaises((TypeError, ValueError)):
+                        create_spec(
+                            simulation_arguments=settings | dict(contacts=selectors)
+                        )

@@ -16,7 +16,6 @@ class SlurmArguments(argparse.Namespace):
     profile_file: Path | None = None
     simulation: str = ""
     ensemble: str = ""
-    compound: str | None = None
     simulation_args: str = "{}"
     realizs: int | None = None
     indices: list[int] | None = None
@@ -69,18 +68,9 @@ def build_parser(profile: ClusterProfile = GENERIC_PROFILE) -> argparse.Argument
         help="JSON or Python mapping, e.g. \"{'name':'SYK','q':4,'N':32,'seed':231,'stream':0}\".",
     )
     _ = parser.add_argument(
-        "--compound",
-        "-comp",
-        help=(
-            "Compound mapping with either num_free_complex_fermions (Nf) or "
-            "num_open_channels; required for compound simulations. "
-            "Type is inferred when `name` is omitted."
-        ),
-    )
-    _ = parser.add_argument(
         "--simulation-args",
         default="{}",
-        help="For states supply fields, coordinate, initial and physical times, optionally tile and evolution. For widths supply raw fields, contacts, states, channels, multipliers, totals and a histogram for plotting. For transmission supply amplitudes in fields, raw coordinate, contacts, multipliers, energies and optionally pairs and columns. For correlations or enhancement supply amplitudes in fields, raw coordinate, contacts, multipliers and ordered pairs or directions. Gaps use units width, spacing or energy. Select a placement law for nonzero width-scaled gaps. For resonances supply poles in fields, raw coordinate, contacts, multipliers and a power grid for plotting.",
+        help="For states supply fields, coordinate, initial and physical times, optionally tile and evolution. For widths supply raw fields, contacts, states, channels, multipliers, totals and a histogram for plotting. For delays supply packed in fields, raw coordinate, contacts, multipliers, energies and optionally tile. To plot supply a histogram with observable and positive edges. For transmission supply amplitudes in fields, raw coordinate, contacts, multipliers, energies and optionally pairs and columns. For correlations or enhancement supply amplitudes in fields, raw coordinate, contacts, multipliers and ordered pairs or directions. Gaps use units width, spacing or energy. Select a placement law for nonzero width-scaled gaps. For resonances supply poles in fields, raw coordinate, contacts, multipliers and a power grid for plotting.",
     )
     request = parser.add_mutually_exclusive_group(required=True)
     _ = request.add_argument(
@@ -191,11 +181,6 @@ def generate_from_arguments(
     profile: ClusterProfile = GENERIC_PROFILE,
 ) -> Path:
     ensemble_mapping = parse_mapping(arguments.ensemble, label="Ensemble input")
-    compound_mapping = (
-        None
-        if arguments.compound is None
-        else parse_mapping(arguments.compound, label="Compound input")
-    )
     simulation_arguments = parse_mapping(
         arguments.simulation_args,
         label="Simulation arguments",
@@ -226,7 +211,6 @@ def generate_from_arguments(
     scientific = ScientificSpec.create(
         simulation=arguments.simulation,
         ensemble=ensemble_mapping,
-        compound=compound_mapping,
         simulation_arguments=simulation_arguments,
         realizs=arguments.realizs,
         indices=arguments.indices,

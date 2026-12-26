@@ -1,21 +1,16 @@
+import tempfile
 import unittest
-from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
 from rmtpy import api
-from rmtpy.simulations.enums import ExecutionState
-from rmtpy.simulations.time_delay_statistics import TimeDelayStatisticsSimulation
+from tests import delay_views as delay
 from tests.resonance_support import estimate, saved
 from tests.scattering_support import mock_references
 from tests.support import (
-    FAMILIES,
-    as_energy_argument,
     build_compound,
-    build_simulation,
-    simulation_ensemble,
 )
 from tests.test_transmission_measurement import experiment
 
@@ -34,6 +29,15 @@ class SimulationWorkflowTests(unittest.TestCase):
         ):
             draws = []
             for family_name, measurements in (
+                (
+                    "delays",
+                    dict(
+                        fields=("packed",),
+                        contacts=np.eye(8, 2),
+                        energies=[-0.25, 0.25],
+                        multipliers=[1.0],
+                    ),
+                ),
                 (
                     "resonances",
                     dict(fields=("poles",), contacts=np.eye(8, 2), multipliers=(1.0,)),
@@ -80,75 +84,25 @@ class SimulationWorkflowTests(unittest.TestCase):
             self.assertEqual(draws[0], draws[3])
             self.assertEqual(draws[0], draws[4])
             self.assertEqual(len(set(draws[0])), 3)
-        for family in FAMILIES:
-            for source in ("GOE", "SYK"):
-                with self.subTest(family=family, source=source):
-                    simulation = build_simulation(family, source=source)
-                    ensemble = simulation_ensemble(simulation)
-                    sequence = deepcopy(ensemble.sequence)
-                    self.assertEqual(simulation.execution_state, ExecutionState.NEW)
-                    simulation.execute()
-                    self.assertEqual(simulation.execution_state, ExecutionState.COMPLETE)
-                    self.assertEqual(ensemble.sequence, sequence)
-                    (record,) = simulation.manifest.rng["sequences"]
-                    self.assertEqual(record["seed"], sequence.master_seed)
-                    self.assertEqual(record["stream"], sequence.stream)
-                    self.assertEqual(
-                        [draw["index"] for draw in record["draws"]], [1, 2, 3]
-                    )
-                    self.assertEqual(
-                        len({draw["fingerprint"] for draw in record["draws"]}), 3
-                    )
-                    self.assertTrue(all(data.realizs == 3 for data in simulation))
-                    if isinstance(
-                        simulation,
-                        (TimeDelayStatisticsSimulation,),
-                    ):
-                        self.assertEqual(
-                            tuple(
-                                buffers.polynomial_degree
-                                for buffers in (
-                                    simulation.results[1.0]
-                                    if isinstance(
-                                        simulation, TimeDelayStatisticsSimulation
-                                    )
-                                    else simulation
-                                ).var_unfolded_buffers
-                            ),
-                            (1, 2),
-                        )
-                        self.assertEqual(
-                            {data.unfolding for data in simulation},
-                            {"raw", "weight", "variate"},
-                        )
-                    with self.assertRaises(RuntimeError):
-                        simulation.execute()
+            self.assertEqual(draws[0], draws[5])
 
     def test_lifecycle_rejects_unexecuted_and_failed_workflows(self) -> None:
-        for family in FAMILIES:
-            with self.subTest(family=family):
-                simulation = build_simulation(family, max_degree=0)
-                with self.assertRaises(RuntimeError):
-                    _ = simulation.save()
-                with self.assertRaises(RuntimeError):
-                    simulation.plot(Path("unused"))
-                with (
-                    patch.object(
-                        type(simulation),
-                        "_execute",
-                        side_effect=RuntimeError("sampling failed"),
-                    ),
-                    self.assertRaises(RuntimeError),
-                ):
-                    simulation.execute()
-                self.assertEqual(simulation.execution_state, ExecutionState.FAILED)
-                for action in (
-                    simulation.execute,
-                    simulation.save,
-                    lambda current=simulation: current.plot(Path("unused")),
-                ):
-                    with self.assertRaises(RuntimeError):
-                        _ = action()
+        spec = delay.plan()
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(TypeError):
+                api.save(spec, store=root)
+            with (
+                patch(
+                    "rmtpy.families.delays.measure",
+                    side_effect=RuntimeError("measurement"),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                api.sample(spec, indices=[1], workers=1)
+            self.assertFalse(list(Path(root).iterdir()))
+            sample = api.sample(spec, indices=[1], workers=1)
+            with self.assertRaises((TypeError, ValueError)):
+                delay.estimate(sample)
 
     def test_degree_zero_and_window_fractions_control_buffers(self) -> None:
         import tempfile
@@ -218,22 +172,19 @@ class SimulationWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             api.sample(ordered, indices=[], workers=1)
         energies = np.array([-0.25, 0.25])
-        delays = TimeDelayStatisticsSimulation(
-            coupling_multipliers=(1.0,), compound=compound, energies=energies, realizs=1
+        delays = delay.plan(
+            source=compound.ensemble, contacts=compound, energies=energies
         )
         energies[0] = -1.0
         np.testing.assert_array_equal(delays.energies, [-0.25, 0.25])
-        for invalid in ((), ((0.0, 0.1),), (np.nan,), (np.inf,), (0.1, 0.1)):
+        repeated = delay.plan(energies=[0.1, 0.1])
+        sampled = api.sample(repeated, indices=[1], workers=1)
+        np.testing.assert_array_equal(sampled.packed[:, :, 0], sampled.packed[:, :, 1])
+        for invalid in ((), ((0.1, 0.2),), (np.nan,), (np.inf,)):
             with self.subTest(energies=invalid), self.assertRaises(ValueError):
-                _ = TimeDelayStatisticsSimulation(
-                    coupling_multipliers=(1.0,),
-                    compound=compound,
-                    energies=as_energy_argument(invalid),
-                    realizs=1,
-                )
-        for family in FAMILIES:
-            with self.subTest(family=family), self.assertRaises(ValueError):
-                _ = build_simulation(family, realizs=0)
+                delay.plan(energies=invalid)
+        with self.assertRaises(ValueError):
+            api.sample(delays, indices=[], workers=1)
 
     def test_malformed_scattering_stream_fails_execution(self) -> None:
         compound = build_compound()

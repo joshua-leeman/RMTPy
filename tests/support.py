@@ -4,7 +4,7 @@ import unittest
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 from unittest.mock import patch
 
 import attrs
@@ -14,12 +14,9 @@ from matplotlib import pyplot as plt
 from matplotlib.container import ErrorbarContainer
 from matplotlib.lines import Line2D
 
-from rmtpy.compounds import CompoundEnsemble, SYKCompoundEnsemble
+from rmtpy.compounds import CompoundEnsemble
 from rmtpy.conversion import AttrsFields
 from rmtpy.ensembles import GOE, SYK, ManyBodyEnsemble
-from rmtpy.simulations import (
-    TimeDelayStatisticsSimulation,
-)
 from rmtpy.simulations.base_data import Data
 
 type ArchiveArray = np.ndarray[tuple[int, ...], np.dtype[np.generic]]
@@ -34,12 +31,6 @@ type RealCurve = np.ndarray[tuple[int], np.dtype[np.floating]]
 type NumericArray = np.ndarray[
     tuple[int, ...], np.dtype[np.integer | np.floating | np.complexfloating]
 ]
-
-
-type StatisticsSimulation = TimeDelayStatisticsSimulation
-type SimulationFamily = Literal["delays"]
-
-FAMILIES: tuple[SimulationFamily, ...] = ("delays",)
 
 
 def assert_errorbar(value: object) -> ErrorbarContainer:
@@ -68,55 +59,6 @@ def build_compound(*, max_degree: int = 0, seed: int = 123) -> CompoundEnsemble:
         ensemble=build_ensemble(max_degree=max_degree, seed=seed),
         couplings=np.array([0.75, 1.25]),
     )
-
-
-def build_simulation(
-    family: SimulationFamily,
-    *,
-    source: Literal["GOE", "SYK"] = "GOE",
-    seed: int = 123,
-    realizs: int = 3,
-    max_degree: int = 2,
-    dtype: str = "complex128",
-    coupling_multipliers: tuple[float, ...] = (1.0,),
-) -> StatisticsSimulation:
-    ensemble = (
-        SYK(
-            num_majoranas=8,
-            q=4,
-            seed=seed,
-            dtype=dtype,
-            is_even_parity=True,
-            max_spectral_polynomial_degree=max_degree,
-        )
-        if source == "SYK"
-        else GOE(
-            num_majoranas=8,
-            seed=seed,
-            dtype=dtype,
-            max_spectral_polynomial_degree=max_degree,
-        )
-    )
-    compound = (
-        SYKCompoundEnsemble(
-            ensemble=ensemble,
-            num_free_complex_fermions=2,
-        )
-        if isinstance(ensemble, SYK)
-        else CompoundEnsemble(num_free_complex_fermions=1, ensemble=ensemble)
-    )
-    if family == "delays":
-        return TimeDelayStatisticsSimulation(
-            coupling_multipliers=coupling_multipliers,
-            compound=compound,
-            energies=np.array([-0.25, 0.25]),
-            realizs=realizs,
-        )
-    raise ValueError(f"Unknown simulation {family}")
-
-
-def simulation_ensemble(simulation: StatisticsSimulation) -> GOE | SYK:
-    return cast(GOE | SYK, simulation._rmg)
 
 
 def assert_data_equal(test: unittest.TestCase, original: Data, restored: Data) -> None:
@@ -236,18 +178,6 @@ def histogram_counts(
     return counts
 
 
-def assert_observed_draws(test, simulation, observed):
-    (sequence,) = simulation.manifest.rng["sequences"]
-    test.assertEqual(simulation.manifest.rng["failures"], [])
-    test.assertEqual(
-        [
-            (row["index"], tuple(row["key"]), row["fingerprint"])
-            for row in sequence["draws"]
-        ],
-        [(draw.index, draw.key, draw.fingerprint) for draw in observed],
-    )
-
-
 def inject_stream(owner, method, *, return_value):
     original = getattr(owner, method)
 
@@ -282,28 +212,6 @@ def fake_scattering_stream(*, return_value):
             solves,
             "amplitudes",
             side_effect=lambda reaction, **_: reaction,
-        ),
-    ):
-        yield stream
-
-
-@contextmanager
-def fake_delay_stream(*, return_value):
-    from types import SimpleNamespace
-
-    from rmtpy import solves
-
-    pairs = (
-        SimpleNamespace(delays=delays, levels=levels) for delays, levels in return_value
-    )
-    with (
-        patch.object(CompoundEnsemble, "channel_stream", return_value=pairs) as stream,
-        patch.object(
-            solves,
-            "wigner_smith",
-            side_effect=lambda reaction, **_: np.array(
-                [np.diag(row) for row in reaction.delays]
-            ),
         ),
     ):
         yield stream

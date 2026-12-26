@@ -2,7 +2,6 @@
 
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import attrs
@@ -12,108 +11,48 @@ from matplotlib import pyplot as plt
 from rmtpy import api
 from rmtpy.compounds import CompoundEnsemble, PoissonCompoundEnsemble, SYKCompoundEnsemble
 from rmtpy.ensembles import GOE, GSE, GUE, SYK, BdGC, BdGD, Poisson
-from rmtpy.naming import format_fixed_decimal
-from rmtpy.simulations.base_data import Data
+from rmtpy.naming import format_fixed_decimal, format_number
 from rmtpy.simulations.base_plot import Plot
 from rmtpy.simulations.resonance_statistics.resonance_histogram import (
     ResonanceHistogramPlot,
 )
 from rmtpy.simulations.resonance_statistics.wigner_time_delay import WignerTimeDelayPlot
-from rmtpy.simulations.time_delay_statistics.time_delay_histogram import (
-    TimeDelayHistogram,
-    TimeDelayHistogramPlot,
-    UnfoldedTimeDelayHistogramPlot,
-)
-from tests.support import PlotTestCase, build_simulation
+from tests import delay_views as delay
+from tests.support import PlotTestCase
 from tests.test_partial_widths_statistics import estimate, width_plan
-
-
-def delay_histogram() -> TimeDelayHistogram:
-    return TimeDelayHistogram(
-        support=(0.0, 2.0),
-        log_base=10.0,
-        num_bins=4,
-        scale=1.0,
-        energy=0.0,
-        energy_index=0,
-    )
 
 
 class DelayMeanErrorTests(unittest.TestCase):
     def test_accepted_samples_include_tails_and_merge_with_unequal_counts(self):
-        groups = (np.array([-2.0, 0.0]), np.array([4.0, 8.0, 1000.0]))
-        first, second = delay_histogram(), delay_histogram()
-        self.assertIsNone(first.mean_time_delay_standard_error)
-        first.add_histogram_contribution(groups[0])
-        second.add_histogram_contribution(groups[1], rejected_count=7)
-        first.add_data_contribution(second)
-        first.add_histogram_contribution(np.empty(0), rejected_count=2)
-        values = np.concatenate(groups)
-        assert first.mean_time_delay is not None
-        assert first.mean_time_delay_standard_error is not None
-        self.assertAlmostEqual(first.mean_time_delay, float(np.mean(values)))
-        self.assertAlmostEqual(
-            first.mean_time_delay_standard_error,
-            float(np.std(values, ddof=1) / np.sqrt(values.size)),
-        )
-        self.assertAlmostEqual(
-            first.time_delay_m2, float(np.sum((values - values.mean()) ** 2))
-        )
-        first.compute_statistics()
-        first.reset_statistics()
-        first._validate_accumulators()
-        self.assertEqual(first.sample_count - first.rejected_count, 5)
-        self.assertEqual((first.underflow, first.overflow), (2, 1))
+        data = delay.distribution([[0.2, 0.0, np.nan], [4.0, 8.0, 1000.0]])
+        self.assertAlmostEqual(data["mean"].item(), 1012.2 / 5)
+        self.assertAlmostEqual(data["mean_se"].item(), abs(0.1 - 1012.0 / 3) / 2)
+        np.testing.assert_array_equal(data["counts"].ravel(), [2, 2, 0, 1])
+        self.assertEqual(data["draw_retained"].sum(), 5)
 
     def test_centered_moment_handles_large_offsets_and_singletons(self):
-        values = 1e8 + np.array([-2.0, 0.0, 3.0, 7.0, 12.0])
-        individual, batch = delay_histogram(), delay_histogram()
-        for value in values:
-            individual.add_histogram_contribution(np.array([value]))
-        batch.add_histogram_contribution(values)
-        expected = float(np.std(values, ddof=1) / np.sqrt(values.size))
-        assert individual.mean_time_delay_standard_error is not None
-        assert batch.mean_time_delay_standard_error is not None
-        self.assertAlmostEqual(individual.mean_time_delay_standard_error, expected)
-        self.assertAlmostEqual(batch.mean_time_delay_standard_error, expected)
-        rounded = np.array([1e8, 1e8 + 16, 1e8 + 48], dtype=np.float32)
-        single_precision = delay_histogram()
-        single_precision.add_histogram_contribution(rounded)
-        assert single_precision.mean_time_delay_standard_error is not None
-        self.assertAlmostEqual(
-            single_precision.mean_time_delay_standard_error,
-            float(np.std(rounded.astype(np.float64), ddof=1) / np.sqrt(rounded.size)),
-        )
-        singleton = delay_histogram()
-        singleton.add_histogram_contribution(np.array([2.0]))
-        self.assertIsNone(singleton.mean_time_delay_standard_error)
-        singleton.add_histogram_contribution(np.array([2.0]))
-        self.assertEqual(singleton.mean_time_delay_standard_error, 0.0)
+        for values in (
+            1.0e8 + np.array([-2.0, 0.0, 3.0, 7.0, 12.0]),
+            np.array([1.0e8, 1.0e8 + 16, 1.0e8 + 48], np.float32),
+        ):
+            expected = np.std(values.astype(float), ddof=1) / np.sqrt(values.size)
+            self.assertAlmostEqual(delay.distribution(values)["mean_se"].item(), expected)
+            self.assertTrue(np.isnan(delay.distribution([values])["mean_se"].item()))
+        self.assertEqual(delay.distribution([2.0, 2.0])["mean_se"].item(), 0.0)
 
     def test_save_load_restore_and_strict_rejection_of_legacy_archives(self):
-        data = delay_histogram()
-        data.add_histogram_contribution(np.array([1.0, 3.0, 1000.0]))
-        data.compute_statistics()
         with tempfile.TemporaryDirectory() as root:
-            data.save(directory=root)
-            path = Path(root) / data.to_path
-            loaded = TimeDelayHistogram.load(path)
-            restored = delay_histogram()
-            restored.restore(loaded)
-            self.assertEqual(restored.time_delay_m2, data.time_delay_m2)
-            self.assertEqual(
-                restored.mean_time_delay_standard_error,
-                data.mean_time_delay_standard_error,
+            run = delay.saved(root)
+            hist = delay.estimate(run)
+            restored = delay.reopen(run, hist)
+            for name, array in hist.values.items():
+                np.testing.assert_array_equal(restored.values[name], array)
+            np.savez(
+                run.store / "objects" / restored.id / "old.npz",
+                counts=hist.values["counts"],
             )
-            with np.load(path, allow_pickle=False) as archive:
-                payload = {
-                    name: archive[name]
-                    for name in archive.files
-                    if name != "time_delay_m2"
-                }
-            np.savez_compressed(path, **payload)
-            with self.assertRaisesRegex(ValueError, "rerun the simulation"):
-                Data.load(path)
+            with self.assertRaises(ValueError):
+                api.load(restored.id, store=root)
 
 
 class PlotNotationTests(PlotTestCase):
@@ -274,29 +213,24 @@ class PlotNotationTests(PlotTestCase):
                 plt.close(figure)
 
     def test_delay_mean_legends_scale_errors_and_use_result_couplings(self):
-        simulation = build_simulation(
-            "delays", max_degree=0, coupling_multipliers=(0.1, 1.0, 10.0)
-        )
-        for data in simulation:
-            assert isinstance(data, TimeDelayHistogram)
-            values = data.scale * np.array([1.15, 3.15])
-            data.add_histogram_contribution(values)
-            cls = (
-                TimeDelayHistogramPlot
-                if data.unfolding == "raw"
-                else UnfoldedTimeDelayHistogramPlot
-            )
-            plot = cls(data=data, context=simulation.manifest, show_uncertainty=False)
-            plot.set_derived_attributes()
-            self.assertEqual(plot.legend.labels[0], "MC")
-            self.assertIn(f", {plot.compound.coupling_alpha:.2f}]", plot.axes.title)
-            symbol = "t" if data.unfolding == "raw" else r"\tau"
-            self.assertIn(rf"\overline{{{symbol}}} / {symbol}_0", plot.legend.labels[-1])
-            expected_values = (
-                r"0.26875 \pm 0.12500" if data.unfolding == "raw" else r"2.15 \pm 1.00"
-            )
-            self.assertIn(rf"= {expected_values}$", plot.legend.labels[-1])
-            self.assertEqual(plot.monte_carlo_label("custom samples"), "custom samples")
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root, multipliers=(1.0, 2.0))
+            for coord in ("raw", "ensemble"):
+                result = delay.estimate(run, coordinate=coord)
+                for i, m in enumerate(run.plan.multipliers):
+                    fig = delay.figure(result, strength=i, scale=8.0)
+                    top = fig.axes[0]
+                    self.assertIn(f"m = {m:g}", top.get_title())
+                    mean, se = (
+                        format_number(result.values[key][i, 0] / 8)
+                        for key in ("mean", "mean_se")
+                    )
+                    self.assertIn(rf"= {mean} \pm {se}$", top.lines[-1].get_label())
+                    self.assertIn(
+                        top.lines[-1].get_label(),
+                        [text.get_text() for text in top.get_legend().get_texts()],
+                    )
+                    plt.close(fig)
 
     def test_wigner_reference_has_a_distinct_color(self):
         from tests.resonance_support import plot_data

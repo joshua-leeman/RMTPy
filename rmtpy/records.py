@@ -163,6 +163,53 @@ class ContactPlan(Plan):
 
 
 @dataclass(frozen=True, kw_only=True)
+class DelayPlan(ContactPlan):
+    energies: tuple[float, ...]
+    route: str
+
+    @property
+    def fixed_matrix(self):
+        from .draws import FixedGeneration
+
+        if isinstance(self.generation, FixedGeneration):
+            return self.generation.matrix
+        return None
+
+    @property
+    def packed_shape(self):
+        return len(self.multipliers), len(self.energies), self.contacts.channels**2
+
+    @property
+    def evidence_shape(self):
+        from .families.delays import EVIDENCE
+
+        return *self.packed_shape[:-1], len(EVIDENCE)
+
+    @property
+    def row_bytes(self):
+        return super().row_bytes + 8 * (
+            math.prod(self.packed_shape) + math.prod(self.evidence_shape)
+        )
+
+    @property
+    def measurement_id(self):
+        return digest(
+            dict(
+                method="wigner-smith-v1",
+                spectrum=super().measurement_id,
+                contacts=self.contact_record,
+                multipliers=self.multipliers,
+                energies=self.energies,
+                route=self.route,
+                convention="B=mW, L=EI-H+iBB†/2, Q=X†X",
+                time_unit="1/E",
+                absorption=0.0,
+                hbar=1,
+            )
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class AmplitudePlan(ContactPlan):
     @property
     def evidence_shape(self):
@@ -380,6 +427,7 @@ class Observation:
     amplitudes: np.ndarray | None = None
     poles: np.ndarray | None = None
     evidence: np.ndarray | None = None
+    packed: np.ndarray | None = None
 
     @property
     def valid(self) -> bool:
@@ -394,6 +442,7 @@ class Observation:
             "intensity",
             "amplitudes",
             "poles",
+            "packed",
             "evidence",
         ):
             values = getattr(self, name)
@@ -459,6 +508,12 @@ class StagedSample:
         if self.plan.experiment != "states":
             raise ValueError("A spectrum does not contain a state evolution")
         return readonly(np.stack([row.populations for row in self.rows]))
+
+    @property
+    def packed(self) -> np.ndarray:
+        if not isinstance(self.plan, DelayPlan):
+            raise ValueError("No Wigner–Smith matrices in this measurement")
+        return readonly(np.stack([row.packed for row in self.rows]))
 
     @property
     def amplitudes(self) -> np.ndarray:
@@ -650,6 +705,22 @@ class SeriesResult(Result):
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
+class DelayResult(SeriesResult):
+    def point_status(self, name):
+        values = self.payload[name]
+        if name == "valid" and self.kind == "delays":
+            status = np.full(values.shape, "ok", dtype="U24")
+            for i, m, e, reason in self.details["failed_points"]:
+                status[i, m, e] = reason
+            return status
+        return np.where(
+            np.isfinite(values),
+            "ok",
+            self.details.get("reasons", {}).get(name, "unavailable"),
+        )
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
 class StateResult(SeriesResult):
     pass
 
@@ -804,6 +875,7 @@ def validate_result(result: Result) -> None:
         result,
         Estimate
         | Prediction
+        | DelayResult
         | StateResult
         | ResonanceResult
         | SweepResult
@@ -818,6 +890,10 @@ def validate_result(result: Result) -> None:
         raise ValueError("Invalid record identifier")
     if result._digest() != result.calculation_digest:
         raise ValueError("Result differs from the bound calculation")
+    if isinstance(result, DelayResult):
+        from .delay_results import validate
+
+        return validate(result)
     if isinstance(result, TransmissionResult | SweepResult):
         kinds = (
             (

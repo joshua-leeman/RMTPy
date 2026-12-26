@@ -7,6 +7,7 @@ import numpy as np
 from scipy.integrate import quad
 from scipy.special import jn_zeros
 
+from rmtpy.theory.delays import time_delay_pdf
 from rmtpy.theory.spectra import bulk_connected, full_power, gaussian_bulk
 from rmtpy.universal import (
     cdo_depolarization_parameter,
@@ -14,7 +15,6 @@ from rmtpy.universal import (
     cdo_kullback_leibler_divergence,
     cdo_trace_distance,
     porter_thomas_distribution,
-    time_delay_pdf,
     wigner_surmise,
 )
 
