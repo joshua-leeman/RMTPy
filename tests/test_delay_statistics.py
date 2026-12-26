@@ -1,9 +1,12 @@
 from dataclasses import replace
+from fractions import Fraction
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 import numpy as np
+from scipy.integrate import cumulative_trapezoid
+from scipy.interpolate import PchipInterpolator
 
 from rmtpy import api
 from rmtpy.delay_coordinates import heisenberg_time, transmissions, unfold
@@ -230,6 +233,76 @@ class SamplingErrors(TestCase):
             self.assertEqual(data["mean_se"].item(), 0.0)
 
 
+class TimeCoordinates(TestCase):
+    def test_tiny_intervals_across_and_inside_cubic_cells(self):
+        def cdf(x):
+            if x <= 0:
+                return (3 * (x + 1) ** 2 - (x + 1) ** 3) / 8
+            return (2 + 3 * x + 4 * x**2 - x**3) / 8
+
+        interpolant = PchipInterpolator([-1, 0, 1], [0, 0.25, 1])
+        times = [1, 7, 2**43, 2**52, 2**61]
+        for center in (0.0, -0.375, 0.25, 2.0**-56):
+            expected = []
+            for time in times:
+                z, half = Fraction(center), Fraction(1, 2 * time)
+                expected.append(float(1 / (7 * (cdf(z + half) - cdf(z - half)))))
+            mapped = unfold(
+                times, energies=center, cdf=interpolant, support=(-1, 1), dimension=7
+            )
+            np.testing.assert_allclose(mapped, expected, rtol=2e-14)
+
+    def test_flat_segment_with_a_rising_neighbor(self):
+        cdf = PchipInterpolator([-1, 0, 1, 2], [0, 0.5, 0.5, 1])
+        for center, time in [(0, 2**58), (0.125, np.nextafter(4.0, 0))]:
+            span = Fraction(1, 2) / Fraction(time) - Fraction(center)
+            expected = float(1 / (span**2 * (3 - span)))
+            mapped = unfold(
+                time, energies=[center, 0.5], cdf=cdf, support=(-1, 2), dimension=4
+            )
+            np.testing.assert_allclose(mapped, [expected, np.nan], rtol=2e-14)
+
+        h = 2.1
+        center = np.nextafter(h, 0)
+        span = 2 * (h - center)
+        p, q = 0.95, 0.05 / h
+        tangent = 3 * (h + 1) / ((2 * h + 1) / p + (h + 2) / q)
+        u = span / h
+        mass = u**2 * ((3 - 2 * u) * 0.05 - (1 - u) * h * tangent)
+        mapped = unfold(
+            1 / span,
+            energies=center,
+            cdf=PchipInterpolator([-1, 0, h], [0, p, 1]),
+            support=(-1, h),
+            dimension=4,
+        )
+        np.testing.assert_allclose(mapped, 1 / (4 * mass), rtol=2e-14)
+
+    def test_support_ties_and_opaque_subtraction(self):
+        cdf = PchipInterpolator([-1, 0, 1], [0, 0.5, 1])
+        options = dict(support=(-1, 1), dimension=4)
+        for center in (0, 0.5, -0.5):
+            time = 0.5 / (1 - abs(center))
+            times = [np.nextafter(time, 0), time, 2.0**52]
+            actual = unfold(times, energies=center, cdf=cdf, **options)
+            np.testing.assert_array_equal(actual, [np.nan, time / 2, 2.0**51])
+            opaque = unfold(times, energies=center, cdf=lambda x: cdf(x), **options)
+            np.testing.assert_array_equal(opaque, [np.nan, time / 2, np.nan])
+        for center in (-1, 1, 2.0**-64, -(2.0**-64)):
+            time = 2**61 if abs(center) == 1 else 0.5
+            self.assertTrue(np.isnan(unfold(time, energies=center, cdf=cdf, **options)))
+
+    def test_multiple_knots_with_large_energy_origin(self):
+        origin = 2.0**53
+        grid = origin + np.arange(-16, 17, 4)
+        cdf = PchipInterpolator(grid, np.linspace(0, 1, len(grid)))
+        times = np.array([0.0625, 1 / 3, 1, 2.0**60])
+        actual = unfold(
+            times, energies=origin + 2, cdf=cdf, support=(grid[0], grid[-1]), dimension=8
+        )
+        np.testing.assert_allclose(actual, 4 * times, rtol=2e-14)
+
+
 class StoredDelayAnalyses(TestCase):
     @classmethod
     def setUpClass(cls):
@@ -334,6 +407,55 @@ class StoredDelayAnalyses(TestCase):
         self.assertAlmostEqual(
             fixed.values["difference_se"][0, 1], physical.values["mean_se"][0, 1]
         )
+
+    def test_adjusted_long_times_on_reopened_draws(self):
+        t = 2.0**-55
+        for coordinate, degree in (("ensemble", None), ("fit", 1)):
+            with (
+                patch("rmtpy.api.sample", side_effect=AssertionError),
+                patch("rmtpy.families.delays.measure", side_effect=AssertionError),
+            ):
+                parent = api.load(self.parent.id, store=self.store)
+                analysis = estimate(
+                    parent,
+                    "adjusted",
+                    coordinate=coordinate,
+                    degree=degree,
+                    transmission=np.full((2, 3, 3), t),
+                    paired=(1, 0),
+                )
+                result = api.load(api.attach(parent, analysis), store=self.store)
+            data = result.values
+            grid = data["cdf_grid"]
+            energies = np.asarray(result.times)
+            expected = np.full_like(data["samples"], np.nan)
+            reference = np.full_like(data["draw_reference"], np.nan)
+            for i, status in enumerate(result.details["map_status"]):
+                if status != "ok":
+                    continue
+                pdf = data["cdf_weight"] * (data["coefficients"][i] @ data["cdf_basis"])
+                cdf = PchipInterpolator(grid, cumulative_trapezoid(pdf, grid, initial=0))
+                for source, target in (
+                    (data["proper"][i] / t, expected[i]),
+                    (data["physical_reference"][i, ..., None], reference[i, ..., None]),
+                ):
+                    h = 0.5 / source
+                    z = energies[:, None]
+                    self.assertLess(h.max(), np.min(abs(energies[:, None] - grid)))
+                    density = (cdf(z - h, 1) + 4 * cdf(z, 1) + cdf(z + h, 1)) / 6
+                    target[:] = source / (4 * density)
+            np.testing.assert_allclose(data["samples"], expected, rtol=2e-12)
+            np.testing.assert_allclose(data["draw_reference"], reference, rtol=2e-12)
+            common = np.isfinite(expected).all(axis=(1, 2, 3))
+            self.assertGreater(common.sum(), 1)
+            delta = (expected[common, 1] - expected[common, 0]).mean(axis=-1)
+            np.testing.assert_allclose(data["paired"], delta.mean(axis=0), rtol=2e-12)
+            np.testing.assert_allclose(
+                data["paired_se"],
+                delta.std(axis=0, ddof=1) / np.sqrt(len(delta)),
+                rtol=2e-12,
+            )
+            np.testing.assert_array_equal(data["mapping_failed"], ~np.isfinite(expected))
 
     def test_coordinate_and_payload_admission(self):
         for args in (

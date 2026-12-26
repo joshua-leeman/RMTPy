@@ -1,3 +1,4 @@
+from fractions import Fraction
 from math import isqrt
 
 import numpy as np
@@ -22,7 +23,9 @@ REASONS = (
     "cancellation",
     "negative_mode",
 )
-EQUATIONS = ("left", "right", "internal", "bordered")
+EQUATIONS = ("left", "right", "internal", "bordered", "exact_internal")
+_SENSITIVITY = 32 * np.sqrt(np.finfo(float).eps)
+_EXACT_SIZE = 16
 ATTEMPT = ("equation", "dimension", "status", "reciprocal_condition", "residual")
 EVIDENCE = (
     "reason",
@@ -42,6 +45,13 @@ EVIDENCE = (
     "packing_skew",
     *(f"{name}_{n}" for n in range(1, 4) for name in ATTEMPT),
 )
+
+
+def equation_names(evidence):
+    exact = EQUATIONS.index("exact_internal")
+    if np.any(evidence[..., EVIDENCE.index("equation_2")] == exact):
+        return EQUATIONS
+    return EQUATIONS[:exact]
 
 
 def pack(Q):
@@ -151,13 +161,107 @@ def _evidence(probe, skew, energy, coordinate_fallback):
     return record
 
 
-def _point(H, W, energy, strength, pair, work, *, coordinate_fallback=False):
-    try:
-        if pair is None:
-            direct = solves.open_response(
-                H, W, energies=[energy], delay=True, multiplier=strength
+def _real_block(matrix):
+    rational = np.vectorize(Fraction, otypes=[object])
+    real = rational(matrix.real.astype(float, copy=False))
+    imag = rational(matrix.imag.astype(float, copy=False))
+    return np.block([[real, -imag], [imag, real]])
+
+
+def _times_i(matrix):
+    real, imag = np.split(matrix, 2)
+    return np.vstack((-imag, real))
+
+
+def _exact_open(H, W, energy, strength, probe):
+    d, c = W.shape
+    B = _real_block(W) * Fraction(strength)
+    gap = Fraction(float(energy)) * np.eye(2 * d, dtype=int) - _real_block(H)
+    L = gap + _times_i(B @ B.T) / 2
+    augmented = np.hstack((L, B))
+    bound = np.full(2 * d, Fraction(1), dtype=object)
+    probe.reason = ""
+    probe.optical_residual = None
+    for k in range(2 * d):
+        pivot = k + abs(augmented[k:, k]).argmax()
+        if not augmented[pivot, k]:
+            probe.equations.append(
+                solves.Equation("exact_internal", d, k + 1, None, None, "rational")
             )
-            Q, probe = direct.gram[0], direct.diagnostics[0]
+            probe.reason = "Singular exact internal equation"
+            return None
+        augmented[[k, pivot]] = augmented[[pivot, k]]
+        bound[[k, pivot]] = bound[[pivot, k]]
+        bound[k] /= abs(augmented[k, k])
+        augmented[k] /= augmented[k, k]
+        factors = augmented[:, k].copy()
+        factors[k] = 0
+        augmented -= factors[:, None] * augmented[k]
+        bound += abs(factors) * bound[k]
+    X = augmented[:, 2 * d :]
+    rcond = float(1 / (abs(L).sum(axis=1).max() * bound.max()))
+    residual = float(not np.array_equal(L @ X, B))
+    probe.equations.append(
+        solves.Equation("exact_internal", d, 0, rcond, residual, "rational")
+    )
+    probe.open_residual = residual
+    identity = np.eye(2 * c, dtype=int)
+    S = identity - _times_i(B.T @ X)
+    probe.optical_residual = float(not np.array_equal(S.T @ S, identity))
+    if residual or probe.optical_residual:
+        probe.reason = "Failed exact open residual"
+        return None
+    gram = X.T @ X[:, :c]
+    try:
+        return gram[:c].astype(float) + 1j * gram[c:].astype(float)
+    except OverflowError:
+        probe.reason = "Delay overflow"
+        return None
+
+
+def _direct(H, W, energy, strength, *, sensitive):
+    H = H.astype(np.result_type(H, np.float64), copy=False)
+    try:
+        direct = solves.open_response(
+            H, W, energies=[energy], delay=True, multiplier=strength
+        )
+        probe = direct.diagnostics[0]
+        if probe.equations[-1].reciprocal_condition > _SENSITIVITY:
+            return direct.gram[0], probe
+    except solves.ResponseError as error:
+        probe = error.diagnostics[-1]
+        if not sensitive or len(probe.equations) != 1:
+            return None, probe
+        first = probe.equations[0]
+        if not (
+            (first.status or 0) > 0
+            or first.reciprocal_condition is not None
+            and first.reciprocal_condition <= _SENSITIVITY
+        ):
+            return None, probe
+    if max(len(H), W.channels) > _EXACT_SIZE:
+        probe.reason = probe.reason or "Unresolved internal conditioning"
+        return None, probe
+    return _exact_open(H, W.matrix, energy, strength, probe), probe
+
+
+def _point(
+    H, W, energy, strength, pair, work, *, coordinate_fallback=False, sensitive=False
+):
+    try:
+        if pair is None or sensitive:
+            Q, probe = _direct(
+                H, W, energy, strength, sensitive=sensitive or coordinate_fallback
+            )
+            if pair is not None:
+                probe.contractions = pair.contractions[0]
+                probe.fallback = (
+                    "Closed pole"
+                    if np.any(pair.energies[0] == pair.levels)
+                    else "Uncertain spectral conditioning"
+                )
+            if Q is None:
+                return np.nan, _evidence(probe, None, energy, coordinate_fallback)
         else:
             Q = solves.wigner_smith(pair, multiplier=strength, workspace=work)[0]
             probe = work.diagnostics[0]
@@ -190,6 +294,10 @@ def _measure(H, levels, projected, plan, work, packed, evidence, *, origin):
     slots = _positions(plan.energies)
     strengths = _positions(map(abs, plan.multipliers))
     probes = np.array(tuple(slots))
+    mixed = plan.generation.law != "Poisson" and (
+        np.count_nonzero(H) > np.count_nonzero(H.diagonal())
+    )
+    uncertainty = max(_SENSITIVITY, 64 * np.finfo(H.dtype).eps) * abs(levels).max()
     if origin:
         with np.errstate(over="ignore"):
             relative = probes - origin
@@ -204,6 +312,12 @@ def _measure(H, levels, projected, plan, work, packed, evidence, *, origin):
     for start in range(0, len(probes), work.shape[0]):
         tile = probes[start : start + work.shape[0]]
         coordinates = tile - origin if origin else tile
+        sensitive = np.zeros(len(tile), dtype=bool)
+        if mixed:
+            with np.errstate(over="ignore"):
+                sensitive = np.array(
+                    [abs(z - levels).min() <= uncertainty for z in coordinates]
+                )
         reaction = None
         if plan.route == "auto":
             reaction = solves.reactions(
@@ -224,7 +338,13 @@ def _measure(H, levels, projected, plan, work, packed, evidence, *, origin):
                 destination = np.ix_(rows, slots[energy])
                 pair = None if scaled is None else scaled[i : i + 1]
                 packed[destination], evidence[destination] = _point(
-                    H, plan.contacts, energy, factor, pair, work
+                    H,
+                    plan.contacts,
+                    energy,
+                    m if sensitive[i] else factor,
+                    pair,
+                    work,
+                    sensitive=sensitive[i],
                 )
 
 
@@ -308,15 +428,57 @@ def measure(draw: Draw, *, plan, workspace=None) -> Observation:
     )
 
 
+def _validate_exact(point, attempts, plan, coordinate_fallback):
+    reason, route, fallback = point[:3]
+    optical, residual = point[7:9]
+    d = plan.dimension
+    name, _, info, estimate, initial_error = attempts[0]
+    _, _, status, rcond, error = attempts[1]
+    if (
+        route != 3
+        or name != 2
+        or max(d, plan.contacts.channels) > _EXACT_SIZE
+        or plan.generation.law == "Poisson"
+        or (
+            plan.route == "auto"
+            and not coordinate_fallback
+            and fallback
+            not in (REASONS.index("conditioning"), REASONS.index("closed_pole"))
+        )
+    ):
+        raise ValueError("Invalid exact open route")
+    if info == 0:
+        if not 0 <= estimate <= _SENSITIVITY or not 0 <= initial_error <= 1:
+            raise ValueError("Missing sensitive internal equation")
+    elif not 1 <= info <= d or not np.isnan([estimate, initial_error]).all():
+        raise ValueError("Invalid initial factorization failure")
+    if status != 0:
+        if (
+            not 1 <= status <= 2 * d
+            or reason != REASONS.index("singular")
+            or not np.isnan([rcond, error, residual, optical]).all()
+        ):
+            raise ValueError("Invalid singular exact equation")
+    elif (
+        not 0 <= rcond <= 1
+        or error != residual
+        or error not in (0, 1)
+        or optical not in (0, 1)
+        or bool(error or optical) != (reason == REASONS.index("residual"))
+    ):
+        raise ValueError("Invalid exact open residual")
+
+
 def _validate_point(point, values, plan, *, coordinate_fallback):
     reason, route, fallback, _, count, skew, cancellation, optical, residual = point[:9]
     attempts = point[15:].reshape(-1, len(ATTEMPT))
+    exact = count == 2 and attempts[1, 0] == EQUATIONS.index("exact_internal")
     if (
         reason not in (0, *range(3, len(REASONS)))
         or route not in (1, 2, 3)
         or fallback not in (0, *range(3, len(REASONS)))
         or count not in (0, 1, 2, 3)
-        or (plan.route == "open" and (route != 3 or fallback or count > 1))
+        or (plan.route == "open" and (route != 3 or fallback or count > 1 and not exact))
         or (plan.route == "auto" and route != 1 and not fallback)
         or (route == 1 and fallback and not reason)
         or not np.isnan(attempts[int(count) :]).all()
@@ -331,9 +493,10 @@ def _validate_point(point, values, plan, *, coordinate_fallback):
             or not 1 <= size <= d + c
             or size != int(size)
             or (name < 2 and (size != c or name != i))
-            or (name == 2 and size != d)
+            or (name in (2, 4) and size != d)
             or (name == 3 and size < c)
-            or (name >= 2 and i != count - 1)
+            or (name >= 2 and i != count - 1 and not exact)
+            or (name == 4 and not (exact and i == 1))
             or (
                 not np.isnan(status)
                 and (not np.isfinite(status) or status != int(status))
@@ -341,9 +504,11 @@ def _validate_point(point, values, plan, *, coordinate_fallback):
         ):
             raise ValueError("Invalid delay equation")
     if coordinate_fallback and (
-        route != 3 or fallback != REASONS.index("range") or count > 1
+        route != 3 or fallback != REASONS.index("range") or count > 1 and not exact
     ):
         raise ValueError("Missing pointwise recovery of an unrepresentable shifted probe")
+    if exact:
+        _validate_exact(point, attempts, plan, coordinate_fallback)
     if plan.route == "open" or coordinate_fallback:
         if not np.isnan(point[10:14]).all():
             raise ValueError("Explicit open solve used reaction data")
@@ -366,6 +531,8 @@ def _validate_point(point, values, plan, *, coordinate_fallback):
         or not count
     ):
         raise ValueError("Invalid packed delay")
+    if exact:
+        return
     if route == 1:
         if (
             count != 2

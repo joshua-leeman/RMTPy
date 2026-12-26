@@ -1,4 +1,7 @@
+from fractions import Fraction
+
 import numpy as np
+from scipy.interpolate import PchipInterpolator
 
 from .coordinates import _minimum_polynomial
 from .density import build_cdf_interpolator_from_pdf
@@ -56,15 +59,119 @@ def heisenberg_time(plan, energies, spacing=None):
     return np.where(np.isfinite(times) & (times > 0), times, np.nan)
 
 
+def _supported(times, centers, radius, support):
+    low, high = support
+    margin = np.minimum(centers - low, high - centers)
+    inside = np.array(radius < margin)
+    for i in np.flatnonzero((radius == margin) & np.isfinite(radius)):
+        center = Fraction(float(centers.flat[i]))
+        half = Fraction(1, 2) / Fraction(float(times.flat[i]))
+        inside.flat[i] = low <= center - half and center + half <= high
+    return inside
+
+
+def _terminal_slope(cdf, distance):
+    a, b, c = cdf.c[:3, -1]
+    if len(cdf.x) == 2:
+        return c
+    previous, h = np.diff(cdf.x[-3:])
+    secant = (a * h + b) * h + c
+    prior = (cdf.c[-1, -1] - cdf.c[-1, -2]) / previous
+    if (2 * h + previous) * secant < h * prior * (1 - 32 * np.finfo(float).eps):
+        return 0.0
+    slope = (3 * a * h + 2 * b) * h + c
+    if abs(slope) < 2.0**-16 * secant:
+        width = Fraction(cdf.x[-1]) - Fraction(cdf.x[-2])
+        if (3 * Fraction(a) * width + 2 * Fraction(b)) * width + Fraction(c) == 0:
+            return 0.0
+        return np.where(distance < 2.0**-16 * h, np.nan, slope)
+    return slope
+
+
+def _cubic_mass(cdf, cell, left, right, span):
+    a, b, c = cdf.c[:3, cell]
+    derivative = (3 * a * left + 2 * b) * left + c
+    reverse = right < left
+    if reverse.any():
+        i = cell[reverse]
+        h = cdf.x[i + 1] - cdf.x[i]
+        linear = 2 * b[reverse] + 6 * a[reverse] * h
+        d = right[reverse]
+        slope = np.empty_like(h)
+        inner = i + 1 < len(cdf.x) - 1
+        slope[inner] = cdf.c[2, i[inner] + 1]
+        if not inner.all():
+            slope[~inner] = _terminal_slope(cdf, d[~inner])
+        derivative[reverse] = (3 * a[reverse] * d - linear) * d + slope
+    return span * (derivative + a * span * span / 4)
+
+
+def _partial_span(times, radius, low, high):
+    span = radius + (high - low)
+    for i in np.flatnonzero(abs(span) < radius * 2.0**-16):
+        half = Fraction(1, 2) / Fraction(float(times[i]))
+        span[i] = float(half + Fraction(float(high[i])) - Fraction(float(low[i])))
+    return span
+
+
+def _interval_mass(cdf, times, centers, radius):
+    left, right = centers - radius, centers + radius
+    if not isinstance(cdf, PchipInterpolator):
+        lower, upper = cdf(left), cdf(right)
+        mass = upper - lower
+        precision = np.sqrt(np.sqrt(np.finfo(float).eps))
+        resolved = (mass > precision * (abs(upper) + abs(lower))) & (
+            radius > precision * abs(centers)
+        )
+        return np.where(resolved, mass, np.nan)
+
+    knots = cdf.x
+    first = np.maximum(np.searchsorted(knots, left, side="left") - 1, 0)
+    last = np.minimum(np.searchsorted(knots, right, side="right") - 1, len(knots) - 2)
+    start = _partial_span(times, radius, centers, knots[first + 1])
+    end = _partial_span(times, radius, knots[last], centers)
+    move = start < 0
+    first[move] += 1
+    start[move] += knots[first[move] + 1] - knots[first[move]]
+    move = end < 0
+    last[move] -= 1
+    end[move] += knots[last[move] + 1] - knots[last[move]]
+    single = first == last
+    mass = np.empty_like(radius)
+    cell = first[single]
+    mass[single] = _cubic_mass(
+        cdf,
+        cell,
+        centers[single] - knots[cell],
+        knots[cell + 1] - centers[single],
+        2 * radius[single],
+    )
+
+    i, j = first[~single], last[~single]
+    start, end = start[~single], end[~single]
+    middle = cdf.c[-1, j] - cdf.c[-1, i + 1]
+    mass[~single] = (
+        _cubic_mass(cdf, i, knots[i + 1] - knots[i] - start / 2, start / 2, start)
+        + middle
+        + _cubic_mass(cdf, j, end / 2, knots[j + 1] - knots[j] - end / 2, end)
+    )
+    return mass
+
+
 def unfold(values, *, energies, cdf, support, dimension):
     times, centers = np.broadcast_arrays(values, energies)
     result = np.full(times.shape, np.nan)
     positive = (times > 0) & np.isfinite(times)
-    with np.errstate(over="ignore", invalid="ignore"):
-        radius = np.divide(0.5, times, where=positive, out=np.full_like(result, np.nan))
-        left, right = centers - radius, centers + radius
-    interior = (left >= support[0]) & (right <= support[1]) & (left < right)
-    width = dimension * (cdf(right[interior]) - cdf(left[interior]))
+    if isinstance(cdf, PchipInterpolator):
+        support = max(support[0], cdf.x[0]), min(support[1], cdf.x[-1])
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        radius = np.divide(
+            0.5, times, dtype=float, where=positive, out=np.full_like(result, np.nan)
+        )
+        interior = _supported(times, centers, radius, support)
+        width = dimension * _interval_mass(
+            cdf, times[interior], centers[interior], radius[interior]
+        )
     resolved = (width > 0) & np.isfinite(width)
     with np.errstate(over="ignore"):
         result[interior] = np.divide(
@@ -100,7 +207,7 @@ def map_times(run, samples, reference, *, coordinate, degree):
     for i, row in enumerate(run.rows):
         if degree is None:
             coeff[i] = 1
-            cdf = density.weight_cdf
+            cdf = density._weight_cdf_interpolator
         else:
             levels = row.energies
             if (

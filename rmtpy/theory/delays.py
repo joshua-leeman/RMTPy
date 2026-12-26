@@ -1,4 +1,5 @@
 import math
+from decimal import Decimal, localcontext
 
 import numpy as np
 from scipy.optimize import brentq
@@ -6,44 +7,64 @@ from scipy.optimize import brentq
 from ..families.resonances import coordinates
 
 
-def _discriminant(s, g):
-    return (
-        -(s**4)
-        + 6 * g * s**3
-        + (11 - 12 * g**2) * s**2
-        + 8 * g * (g**2 - 1) * s
-        + 1
-        - g**2
-    )
+def _discriminant(s, A):
+    return A**2 - 4 - 4 * A**3 * s - 27 * s**2 + 18 * A * s
 
 
-def _scaled_delay_support(transmission: float) -> tuple[float, float]:
-    if transmission == 1.0:
-        return 3 - np.sqrt(8), 3 + np.sqrt(8)
-    g = np.longdouble(2) / transmission - 1
+def _scaled_delay_support(
+    transmission: float, *, num_open_channels=1, heisenberg_time=1.0, factor=1.0
+) -> tuple[float, float]:
+    t = Decimal(float(transmission))
+    with localcontext(prec=48 - t.adjusted()):
+        g = 2 / t - 1
+        if not math.isfinite(float(g)):
+            raise ValueError("Delay support exceeds representable times")
+        width = Decimal(math.cbrt(float(g)))
+        scale = num_open_channels / Decimal(float(heisenberg_time))
+        adjustment = float(factor)
 
-    def discriminant(value: float) -> float:
-        s = np.longdouble(value)
-        return float(_discriminant(s, g))
+        def discriminant(s):
+            return float(_discriminant(s, 2 * g - s) / g**2)
 
-    absolute_tolerance = float(np.nextafter(0.0, 1.0))
-    relative_tolerance = 4 * np.finfo(float).eps
-    return (
-        brentq(
-            discriminant,
-            float(1 / (64 * g)),
-            1.0,
-            xtol=absolute_tolerance,
-            rtol=relative_tolerance,
-        ),
-        brentq(
-            discriminant,
-            1.0,
-            float(16 * g),
-            xtol=absolute_tolerance,
-            rtol=relative_tolerance,
-        ),
-    )
+        def inside(x):
+            return math.isfinite(x) and discriminant(Decimal(x * adjustment) * scale) < 0
+
+        def edge(lower, upper, coordinate, exterior):
+            root = brentq(
+                lambda v: discriminant(coordinate(Decimal(v))), lower, upper, xtol=1e-16
+            )
+            x = float(coordinate(Decimal(root)) / scale / Decimal(adjustment))
+            interior = math.inf if exterior == 0 else 0.0
+            for _ in range(16):
+                if not 0 < x < math.inf:
+                    break
+                adjacent = math.nextafter(x, interior)
+                if inside(x):
+                    x = math.nextafter(x, exterior)
+                elif inside(adjacent):
+                    return x
+                else:
+                    x = adjacent
+            raise ValueError("Could not bracket delay support in representable times")
+
+        return (
+            edge(1 / 64, 1.0, lambda v: v / g, 0.0),
+            edge(0.0, 4.0, lambda v: 2 * g + width * v, math.inf),
+        )
+
+
+def _imaginary_root(s, A, discriminant):
+    scale = max(abs(A), Decimal(10) ** ((s.adjusted() + 3) // 3), Decimal(1))
+    a = float(A / scale)
+    b = float(1 / scale**2)
+    c = float(s / scale**3)
+
+    def cubic(y):
+        return ((y - a) * y + b) * y - c
+
+    y = brentq(cubic, max(0.0, a / 2), 2.0, xtol=1e-18)
+    derivative = y * (3 * y - 2 * a) + b
+    return (-discriminant).sqrt() / (2 * Decimal(derivative) * scale**2)
 
 
 def time_delay_pdf(
@@ -65,34 +86,29 @@ def time_delay_pdf(
         raise ValueError("Expect a single time axis")
     if not np.isfinite(transmission) or not 0.0 < transmission <= 1.0:
         raise ValueError("Transmission must be finite and in (0, 1].")
-    if transmission != 1.0:
-        g = np.longdouble(2) / transmission - 1
-        s = np.asarray(times, dtype=np.float64) * num_open_channels / heisenberg_time
-        x = s.astype(np.longdouble)
-
-        discriminant = _discriminant(x, g)
-        pdf = np.zeros_like(s)
-        inside = np.flatnonzero(np.isfinite(s) & (s > 0) & (discriminant > 0))
-        for index in inside:
-            roots = np.roots([1.0, float(2 * g - x[index]), 1.0, s[index]])
-            pdf[index] = (
-                float(np.max(roots.imag))
-                / (np.pi * s[index] ** 2)
-                * num_open_channels
-                / heisenberg_time
-            )
-        return pdf
-
-    taus = times / heisenberg_time
-    tau_plus = (3 + math.sqrt(8)) / num_open_channels
-    tau_minus = (3 - math.sqrt(8)) / num_open_channels
-
-    pdf = np.zeros_like(times, dtype=np.result_type(times.dtype, np.float64))
-
-    support = (tau_minus < taus) & (taus < tau_plus)
-    radicand = (tau_plus - taus[support]) * (taus[support] - tau_minus)
-    pdf[support] = np.sqrt(radicand) / (2 * np.pi * taus[support] ** 2 * heisenberg_time)
-
+    pdf = np.zeros_like(times, dtype=np.float64)
+    evaluate = np.isfinite(times) & (times > 0)
+    if transmission == 1.0:
+        upper = 3 + math.sqrt(8)
+        lower = 1 / upper
+        with np.errstate(over="ignore", invalid="ignore"):
+            s = times.astype(float) / heisenberg_time * num_open_channels
+        near_edge = (abs(s - lower) < 1e-7) | (abs(s - upper) < 1e-7)
+        inside = (lower < s) & (s < upper) & ~near_edge
+        radicand = (upper - s[inside]) * (s[inside] - lower)
+        pdf[inside] = np.sqrt(radicand) / (2 * np.pi * s[inside]) / times[inside]
+        evaluate &= near_edge
+    t = Decimal(float(transmission))
+    with localcontext(prec=48 - t.adjusted()):
+        g = 2 / t - 1
+        scale = num_open_channels / Decimal(float(heisenberg_time))
+        for index in np.flatnonzero(evaluate):
+            s = Decimal(float(times[index])) * scale
+            A = 2 * g - s
+            discriminant = _discriminant(s, A)
+            if discriminant < 0:
+                imag = _imaginary_root(s, A, discriminant)
+                pdf[index] = float(scale * imag / (Decimal(math.pi) * s**2))
     return pdf
 
 
@@ -183,19 +199,23 @@ def predict(
     for m, e in zip(*np.nonzero(valid), strict=True):
         t_H = heisenberg[e]
         t = mean[m, e]
-        support = np.array(_scaled_delay_support(t)) * t_H / C
         for j, (density, factor) in enumerate(((proper, 1.0), (adjusted, t))):
-            bounds = support / factor
-            extent = min(bounds[0], np.diff(bounds)[0] / 4)
-            offsets = np.r_[0.0, extent * np.geomspace(1.0e-14, 0.5, 16)]
+            bounds = _scaled_delay_support(
+                t, num_open_channels=C, heisenberg_time=t_H, factor=factor
+            )
+            lower, upper = bounds
+            upper_extent = min(
+                (upper - lower) / 4, math.cbrt(upper) * math.cbrt(t_H / C / factor) ** 2
+            )
+            steps = np.geomspace(1.0e-14, 0.5, 16)
             refine = edge_x[m, e, j]
-            refine[0] = bounds[0] + offsets
-            refine[1] = bounds[1] - offsets
+            refine[:, 0] = bounds
+            refine[0, 1:] = lower + lower * steps
+            refine[1, 1:] = upper - np.maximum(math.ulp(upper), upper_extent * steps)
             grid = np.concatenate((x, refine.ravel()))
             pdf = factor * time_delay_pdf(
                 factor * grid, num_open_channels=C, heisenberg_time=t_H, transmission=t
             )
-            pdf[(grid <= bounds[0]) | (grid >= bounds[1])] = 0.0
             density[m, e] = pdf[: len(x)]
             edge_pdf[m, e, j] = pdf[len(x) :].reshape(refine.shape)
     values = dict(

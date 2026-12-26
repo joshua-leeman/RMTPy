@@ -11,7 +11,7 @@ from scipy.optimize import brentq
 from rmtpy import api
 from rmtpy.delay_coordinates import unfold
 from rmtpy.families.delay_statistics import modes
-from rmtpy.theory.delays import time_delay_pdf
+from rmtpy.theory.delays import _scaled_delay_support, time_delay_pdf
 from tests import delay_views as delay
 from tests.support import PlotTestCase, no_sampling
 
@@ -194,6 +194,63 @@ class CollisionGridTests(unittest.TestCase):
 
 
 class Equation16Tests(unittest.TestCase):
+    def test_weak_transmission_at_the_depressed_cubic_and_both_edges(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root, contacts=np.eye(8, 3), indices=[1])
+            for t in (2.0**-29, 2.0**-32, 2.0**-43):
+                g = 2 / t - 1
+                s = 2 * g
+                y = brentq(lambda u, s=s: u**3 + u - s, 0, 2 * np.cbrt(s))
+                expected = np.sqrt(1 + 0.75 * y**2) / (np.pi * s**2)
+                lower, upper = _scaled_delay_support(t)
+                self.assertGreater(upper, s)
+                probes = np.array(
+                    [
+                        np.nextafter(lower, 0),
+                        lower,
+                        np.nextafter(lower, upper),
+                        s,
+                        np.nextafter(upper, lower),
+                        upper,
+                        np.nextafter(upper, np.inf),
+                    ]
+                )
+                x = 2 * np.unique(np.r_[probes, probes / t])
+                curve = delay.prediction(
+                    run, x=x, spacing=2 * np.pi / 6, transmission=[[[t / 2, t, 1.5 * t]]]
+                )
+                values = delay.reopen(run, curve).values
+                for j, (name, factor) in enumerate((("proper", 1), ("adjusted", t))):
+                    indices = np.searchsorted(x, 2 * probes / factor)
+                    pdf = values[name][0, 0, indices]
+                    np.testing.assert_array_equal(pdf[[0, 1, 5, 6]], 0)
+                    self.assertTrue(np.all(pdf[2:5] > 0))
+                    np.testing.assert_allclose(pdf[3], expected * factor / 2, rtol=2e-13)
+                    np.testing.assert_array_equal(
+                        values["edge_x"][0, 0, j, :, 0], 2 * probes[[1, 5]] / factor
+                    )
+                    self.assertTrue(np.all(values["edge_pdf"][0, 0, j, :, 1:] > 0))
+
+    def test_moments_resolve_the_weak_transmission_upper_edge(self):
+        nodes, weights = np.polynomial.legendre.leggauss(96)
+        for t in (1.0, 0.35, 2.0**-27, 2.0**-39, 0.73 * 2.0**-44):
+            lower, upper = _scaled_delay_support(t)
+            g = 2 / t - 1
+            width = np.cbrt(g)
+            a = np.sqrt(np.log(g / lower))
+            b = np.sqrt(np.log1p((upper - g) / width))
+            u, v = a * (nodes + 1) / 2, b * (nodes + 1) / 2
+            left = lower * np.exp(u**2)
+            right = upper - width * np.expm1(v**2)
+            s = np.r_[left, right]
+            ds = np.r_[weights * a * u * left, weights * b * v * width * np.exp(v**2)]
+            pdf = time_delay_pdf(
+                s, num_open_channels=1, heisenberg_time=1, transmission=t
+            )
+            self.assertTrue(np.all(pdf > 0))
+            moments = [ds @ (pdf * s**n) for n in range(3)]
+            np.testing.assert_allclose(moments, (1, 1, 2 / t), rtol=2e-10)
+
     def test_normalization_moments_and_ideal_recovery(self):
         for transmission in (1.0, 0.33, 0.04, 0.001):
             g = 2 / transmission - 1

@@ -5,6 +5,7 @@ from unittest.mock import patch
 import numpy as np
 
 from rmtpy import api, contacts, delay_limits, solves
+from rmtpy.ensembles import GUE, Poisson
 from rmtpy.families import delays, resonances
 
 
@@ -130,6 +131,121 @@ class DelayResponseTests(unittest.TestCase):
         channel = measure(fixed(H, W, [0.0]))
         self.assertAlmostEqual(
             channel.packed.item() / ((1 + 2 / d**2) / 1.25), 1, places=13
+        )
+
+    def test_dark_weak_and_mixed_contacts_in_complex_frame(self):
+        v = np.array([2, -5, 0, 0])
+        u = np.array([5, 2, 0, 0])
+        frame = (
+            np.array([[1, 1, 1, 1], [1, 1j, -1, -1j], [1, -1, 1, -1], [1, -1j, -1, 1j]])
+            / 2
+        )
+        H = frame @ (np.outer(v, v) + np.diag([0, 0, 3, 17])) @ frame.conj().T
+        grid = np.array([-0.25, -(2.0**-34), 0, 2.0**-57, 0.25, 0])
+        for scale, route in ((2.0**-80, "auto"), (2.0**60, "open")):
+            for weak, bright in ((0, 1), (2.0**-37, 0), (-(2.0**-29), 1)):
+                W = frame @ (1j * weak * u + bright * v) * np.sqrt(scale)
+                plan = fixed(
+                    H * scale,
+                    W[:, None],
+                    grid * scale,
+                    multipliers=[-0.5, 0.5],
+                    route=route,
+                    tile=2,
+                )
+                row = measure(plan)
+                a, b = 29 * (weak / 2) ** 2, 29 * (bright / 2) ** 2
+                for j, z in enumerate(grid):
+                    if not weak and not z:
+                        self.assertEqual(
+                            row.evidence[0, j, 0], delays.REASONS.index("singular")
+                        )
+                        self.assertTrue(np.isnan(row.packed[:, j]).all())
+                        continue
+                    gap = z - 29
+                    q = (a * gap**2 + b * z**2) / (
+                        (gap * z) ** 2 + ((a * gap + b * z) / 2) ** 2
+                    )
+                    np.testing.assert_allclose(
+                        row.packed[:, j] * scale, q, rtol=1e-11, atol=0
+                    )
+
+    def test_original_matrix_recovery_keeps_both_equations(self):
+        v = np.array([1.0, 3.0])
+        H = np.outer(v, v)
+        w = v + 2.0**-27 * np.array([3.0, -1.0])
+        center = 2.0**30
+        plan = fixed(H + center * np.eye(2), w[:, None], [center])
+        row = measure(plan)
+        self.assertEqual(row.packed.item(), 4 * 2.0**54 / 10)
+        evidence = row.evidence
+        self.assertEqual(delays.equation_names(evidence), delays.EQUATIONS)
+        self.assertEqual(evidence[0, 0, 4], 2)
+        self.assertEqual(evidence[0, 0, 15], delays.EQUATIONS.index("internal"))
+        self.assertEqual(evidence[0, 0, 20], delays.EQUATIONS.index("exact_internal"))
+        for index, value in (
+            (1, 1),
+            (15, 0),
+            (18, 1),
+            (21, 1),
+            (22, 1),
+            (23, -1),
+            (24, 1),
+        ):
+            invalid = evidence.copy()
+            invalid[0, 0, index] = value
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                delays.validate(replace(row, evidence=invalid), plan)
+
+    def test_generated_single_precision_and_prescribed_levels(self):
+        for ensemble in (
+            GUE(num_majoranas=6, seed=231, dtype=np.dtype("complex64")),
+            Poisson(num_majoranas=6, seed=231, eigvec_ensemble_flag="GSE"),
+        ):
+            prescribed = isinstance(ensemble, Poisson)
+            W = np.eye(4, dtype=np.float32)
+            draw = api.draw(ensemble.sequence, index=1, frame=prescribed)
+            H = draw.matrix.astype(complex)
+            if prescribed:
+                frame = solves.eigensystem(draw.matrix.copy(order="F"), vectors=True)
+                H = (frame.vectors * draw.levels) @ frame.vectors.conj().T
+            z = float(draw.levels[0] if prescribed else np.linalg.eigvalsh(H)[0])
+            plan = api.plan(
+                ensemble,
+                "delays",
+                sequence=ensemble.sequence,
+                measurements=dict(
+                    fields=["packed"],
+                    coordinate="raw",
+                    contacts=W,
+                    multipliers=[1.0],
+                    energies=[z],
+                ),
+            )
+            with patch.object(
+                solves, "open_response", wraps=solves.open_response
+            ) as direct:
+                row = delays.measure(draw, plan=plan)
+            delays.validate(row, plan)
+            self.assertEqual(direct.call_count, 0 if prescribed else 1)
+            if prescribed:
+                np.testing.assert_array_equal(row.energies, draw.levels)
+            X = np.linalg.solve((z + 0.5j) * W.astype(complex) - H, W)
+            np.testing.assert_allclose(
+                delays.unpack(row.packed[0, 0]), X.conj().T @ X, atol=1e-12
+            )
+
+    def test_unresolved_conditioning_keeps_neighbors(self):
+        v = np.array([1.0, 3.0])
+        H = np.diag(np.arange(17.0))
+        H[:2, :2] = np.outer(v, v)
+        w = np.pad(v + 2.0**-25 * np.array([3.0, -1.0]), (0, 15))
+        row = measure(fixed(H, w[:, None], [-0.25, 0, 0.25]))
+        np.testing.assert_array_equal(
+            np.isfinite(row.packed[0, :, 0]), [True, False, True]
+        )
+        self.assertIn(
+            delays.REASONS[int(row.evidence[0, 1, 0])], ("conditioning", "singular")
         )
 
     def test_shifted_repeated_scalar_line(self):

@@ -266,3 +266,68 @@ class DelayRecords(TestCase):
                     calculation_digest=None,
                 ),
             )
+
+    def test_exact_attempt_and_failed_slot_survive_publication(self):
+        v = np.array([1.0, 3.0])
+        H = np.outer(v, v)
+        for route in ("auto", "open"):
+            for grid in ([0.25], [-(2.0**-53), 0.0, 2.0**-53, 0.0]):
+                plan = fixed(H, v[:, None], grid, route=route)
+                parent = api.save(
+                    api.sample(plan, indices=[1], workers=1), store=self.store
+                )
+                path = self.store / "objects" / parent.id / "manifest.json"
+                names = json.loads(path.read_bytes())["equations"]
+                self.assertEqual("exact_internal" in names, 0.0 in grid)
+                result = estimate(parent)
+                with (
+                    patch.object(store, "_commit", side_effect=InterruptedError),
+                    self.assertRaises(InterruptedError),
+                ):
+                    api.attach(parent, result)
+                with (
+                    patch.object(sampling, "draw", side_effect=AssertionError),
+                    patch.object(solves, "open_response", side_effect=AssertionError),
+                    patch(
+                        "rmtpy.families.delays._exact_open", side_effect=AssertionError
+                    ),
+                ):
+                    run = api.load(parent.id, store=self.store)
+                    key = api.attach(run, result)
+                    self.assertEqual(api.attach(run, result), key)
+                    saved = api.load(key, store=self.store)
+                np.testing.assert_array_equal(
+                    run.rows[0].evidence, parent.rows[0].evidence
+                )
+                valid = np.array(grid) != 0
+                self.assertEqual(saved.parent_id, run.id)
+                np.testing.assert_array_equal(saved.values["retained"][0], valid)
+                np.testing.assert_array_equal(
+                    saved.values["counts"][0].sum(axis=-1), valid
+                )
+                np.testing.assert_array_equal(np.isnan(run.packed[0, 0, :, 0]), ~valid)
+                np.testing.assert_array_equal(np.isnan(saved.values["mean"][0]), ~valid)
+                np.testing.assert_allclose(
+                    saved.values["mean"][0, valid],
+                    10 / ((np.array(grid)[valid] - 10) ** 2 + 25),
+                    rtol=1e-13,
+                    atol=0,
+                )
+                if len(grid) > 1:
+                    for point in run.rows[0].evidence[0]:
+                        self.assertEqual(point[4], 2)
+                        self.assertEqual(names[int(point[15])], "internal")
+                        self.assertEqual(names[int(point[20])], "exact_internal")
+                    self.assertEqual(saved.point_status("valid")[0, 0, 1], "singular")
+
+    def test_unrepresentable_shift_uses_the_original_nonzero_detuning(self):
+        H = np.array([[1.0, -1.0], [-1.0, 1.0]])
+        grid = [-(2.0**-58), 0.0, 2.0**-58]
+        plan = fixed(H, [[1.0], [-1.0]], grid)
+        run = api.save(api.sample(plan, indices=[1], workers=1), store=self.store)
+        result = api.load(api.attach(run, estimate(run)), store=self.store)
+        np.testing.assert_array_equal(result.values["retained"], [[1, 0, 1]])
+        np.testing.assert_allclose(
+            result.values["mean"], [[0.4, np.nan, 0.4]], rtol=1e-14
+        )
+        np.testing.assert_array_equal(run.rows[0].evidence[0, :, 3], grid)

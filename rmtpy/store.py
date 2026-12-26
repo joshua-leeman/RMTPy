@@ -218,7 +218,7 @@ def _run_record(data: StagedSample):
             ),
         )
     if isinstance(data.plan, DelayPlan):
-        from .families.delays import EQUATIONS, EVIDENCE, REASONS, ROUTES
+        from .families.delays import EVIDENCE, REASONS, ROUTES, equation_names
 
         valid = arrays["evidence"][..., 0] == 0
         manifest.update(
@@ -230,7 +230,7 @@ def _run_record(data: StagedSample):
             evidence=EVIDENCE,
             reasons=REASONS,
             routes=ROUTES,
-            equations=EQUATIONS,
+            equations=equation_names(arrays["evidence"]),
             valid="draw eigensystem and projection; point valid iff reason=0",
             attempted_points=valid.size,
             retained_points=valid.sum(axis=0).tolist(),
