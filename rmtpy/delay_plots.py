@@ -169,6 +169,14 @@ def _markers(ax, result, m, e, scale, symbol, mean_label, reference_label, uncer
         ax.axvline(mean, color="#A03F7B", label=f"{mean_label}${label}$")
 
 
+def _adjusted_errors(result, uncertainty):
+    if result.method == "adjusted" and uncertainty:
+        return (
+            f"\nOne pointwise SE where available · fixed T ({result.details['source']})"
+        )
+    return ""
+
+
 def _energy(result, m, scale, uncertainty, axes, xlim, ylim):
     from matplotlib import pyplot as plt
 
@@ -177,6 +185,7 @@ def _energy(result, m, scale, uncertainty, axes, xlim, ylim):
     x = result.times[order]
     y = result.values["mean"][m, order] / scale
     label = f"{result.method} · m = {result.details['multipliers'][m]:g}"
+    label += _adjusted_errors(result, uncertainty)
     (line,) = ax.plot(x, y, "o-", label=label)
     if uncertainty:
         _band(
@@ -263,6 +272,7 @@ def plot(
     if result.method == "adjusted":
         title += f" ({result.details['model']})"
     title += f" · {result.coordinate} · m = {result.details['multipliers'][m]:g} · $E = {result.times[e]}$"
+    title += _adjusted_errors(result, uncertainty)
     color = "#947BC4" if result.method == "adjusted" else "#E2A338"
     auto = _log_range(y if comparison is None else np.r_[y, comparison[-1]])
     top, bottom = (

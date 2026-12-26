@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -210,3 +211,34 @@ class EnhancementPlotTests(PlotTestCase):
         assert_allclose(axis.lines[0].get_xdata(), self.data.values["sum_T"] / 3)
         for line, curve in zip(axis.lines[-2:], self.curves, strict=True):
             assert_allclose(line.get_xdata(), curve.values["total"] / 3)
+
+    def test_only_vertical_enhancement_errors_are_shared(self):
+        axis = render(self.data, horizontal="transmission")
+        plugin = axis.legend_.texts[1].get_text()
+        self.assertIn("x ± SE", plugin)
+        self.assertIn("y ± shared SE (approx.)", plugin)
+        missing = render(changed(self.data, se=np.nan), horizontal="transmission")
+        label = missing.legend_.texts[1].get_text()
+        self.assertIn("without y SE", label)
+        self.assertIn("x ± SE", label)
+        self.assertNotIn("shared", label)
+
+    def test_export_identifies_shared_vertical_and_distinct_horizontal_errors(self):
+        for horizontal in ("transmission", "multiplier"):
+            path = self.root / f"{horizontal}.csv"
+            api.export(
+                self.data, selection="display", destination=path, horizontal=horizontal
+            )
+            with path.open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 2 * len(self.data.times))
+            for row in rows:
+                i = int(row["point"])
+                self.assertEqual(row["y_uncertainty"], self.data.details["uncertainty"])
+                self.assertEqual(float(row["displayed_se"]), self.data.values["se"][i, 0])
+                if horizontal == "transmission":
+                    key = "mean_T_se" if row["field"] == "F" else "mean_T_plugin_se"
+                    self.assertEqual(row["x_se_field"], key)
+                    self.assertEqual(float(row["x_se"]), self.data.values[key][i])
+                else:
+                    self.assertEqual((row["x_se_field"], row["x_se"]), ("", ""))

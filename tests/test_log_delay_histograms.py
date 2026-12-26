@@ -12,6 +12,27 @@ from tests.support import PlotTestCase, no_sampling
 
 
 class DelayLogAxesTests(PlotTestCase):
+    def test_adjusted_delay_errors_identify_fixed_transmission(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = delay.saved(root, energies=(-0.2, 0.0, 0.2))
+            for source, transmission in (
+                ("supplied", np.full((1, 3, 2), 0.5)),
+                ("semicircle", "semicircle"),
+            ):
+                data = delay.reopen(
+                    run, delay.estimate(run, "adjusted", transmission=transmission)
+                )
+                for view in ("energy", "distribution"):
+                    for show in (True, False):
+                        fig = delay.figure(data, view=view, uncertainty=show)
+                        ax = fig.axes[0]
+                        text = ax.get_title() + " ".join(
+                            item.get_text() for item in ax.legend_.texts
+                        )
+                        self.assertEqual("pointwise SE" in text, show)
+                        self.assertEqual(f"fixed T ({source})" in text, show)
+                        plt.close(fig)
+
     def test_every_variant_has_stacked_density_axes_with_optional_sff(self):
         with tempfile.TemporaryDirectory() as root:
             source = GOE(num_majoranas=8, seed=202)

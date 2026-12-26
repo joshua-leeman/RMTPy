@@ -121,6 +121,7 @@ def display(
             coordinate = "mean_T_plugin" if name != quantity else "mean_T"
             x = values[coordinate]
             result[name + "_x_se"] = values[coordinate + "_se"]
+            result[name + "_x_se_field"] = coordinate + "_se"
         raw_se = values[key][selection]
         y = scale * getattr(raw, component)
         result.update(
@@ -140,6 +141,8 @@ def display(
 def export_display(result, destination, **settings):
     data = display(result, **settings)
     labels = result.values["labels"][(slice(None), *data["selection"])]
+    enhancement = data["quantity"] == "F"
+    error_fields = ("x_se_field", "y_uncertainty") if enhancement else ()
     with Path(destination).open("x", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(
@@ -164,9 +167,16 @@ def export_display(result, destination, **settings):
                 "support",
                 "settings",
                 "parent_probe_counts",
+                *error_fields,
             )
         )
         for field in data["fields"]:
+            errors = ()
+            if enhancement:
+                errors = (
+                    data.get(field + "_x_se_field", ""),
+                    result.details["uncertainty"],
+                )
             for i, x in enumerate(data[field + "_x"]):
                 support = [
                     (key, int(label))
@@ -195,6 +205,7 @@ def export_display(result, destination, **settings):
                         json.dumps(support),
                         json.dumps(settings, allow_nan=False),
                         json.dumps(result.details["probe_counts"], sort_keys=True),
+                        *errors,
                     )
                 )
 
@@ -293,8 +304,13 @@ def _measurement(ax, data, field, show, plugin):
                 errors[axis + "err"] = np.where(ok, se, np.nan)[visible]
             if (~ok & visible).any():
                 label += f" ({(~ok & visible).sum()} without {axis} SE)"
-        if errors:
-            label += " ± shared SE" if plugin and data["quantity"] == "F" else " ± SE"
+        if data["quantity"] == "F":
+            if "xerr" in errors:
+                label += " · x ± SE"
+            if "yerr" in errors:
+                label += " · y ± shared SE (approx.)"
+        elif errors:
+            label += " ± SE"
     color = "#ab4e1a" if plugin else "black"
     artist = ax.errorbar(
         x[visible],
