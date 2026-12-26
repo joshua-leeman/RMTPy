@@ -1,11 +1,13 @@
-from . import sampling
+from . import ensemble_store, presentation, sampling
+from . import store as objects
 from .draws import Sequence, draw
+from .ensemble import ensemble
+from .ensemble_store import Comparison, EnsembleResult
 from .families import spectra
 from .plans import EXPERIMENTS, capacity, plan
-from .presentation import export, plot
 from .records import Result, Run, StagedSample
 from .sampling import sample
-from .store import _verify_run, attach, check_reference, load, pool, save
+from .store import check_reference, save
 
 __all__ = [
     "EXPERIMENTS",
@@ -14,6 +16,7 @@ __all__ = [
     "capacity",
     "draw",
     "sample",
+    "ensemble",
     "continue_sequence",
     "save",
     "load",
@@ -27,6 +30,56 @@ __all__ = [
     "coefficient_statistics",
     "export",
 ]
+
+
+def _verify_run(run):
+    if isinstance(run, EnsembleResult | Comparison):
+        raise ValueError(
+            "Per-draw observations and group moments were not retained. Request this analysis in a new run"
+        )
+    objects._verify_run(run)
+
+
+def load(id: str, *, store):
+    if isinstance(id, str) and id.startswith(("ensemble-", "comparison-")):
+        return ensemble_store.load(id, store=store)
+    return objects.load(id, store=store)
+
+
+def pool(runs):
+    pieces = tuple(runs)
+    for piece in pieces:
+        if isinstance(piece, EnsembleResult | Comparison):
+            _verify_run(piece)
+    return objects.pool(pieces)
+
+
+def attach(run, result):
+    if isinstance(run, EnsembleResult):
+        return ensemble_store.attach(run, result)
+    return objects.attach(run, result)
+
+
+def plot(estimate, *, predictions, axes, quantity=None, **settings):
+    if isinstance(estimate, EnsembleResult):
+        if quantity is not None or settings:
+            raise ValueError(
+                "Use the saved ensemble quantity. Other observables require a new run"
+            )
+        return ensemble_store.plot(estimate, predictions=predictions, axes=axes)
+    return presentation.plot(
+        estimate, predictions=predictions, axes=axes, quantity=quantity, **settings
+    )
+
+
+def export(result, *, selection, destination, **settings):
+    if isinstance(result, EnsembleResult | Comparison):
+        if settings:
+            raise ValueError("No additional settings for an ensemble result")
+        return ensemble_store.export(result, selection=selection, destination=destination)
+    return presentation.export(
+        result, selection=selection, destination=destination, **settings
+    )
 
 
 def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSample:
@@ -106,7 +159,11 @@ def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
     return spectra.estimate(run, statistic=statistic, uncertainty=uncertainty)
 
 
-def predict(run: Run, *, model, reference: Run | None) -> Result:
+def predict(
+    run: Run | EnsembleResult, *, model, reference: Run | None
+) -> Result | Comparison:
+    if isinstance(run, EnsembleResult):
+        return ensemble_store.predict(run, model=model, reference=reference)
     _verify_run(run)
     if run.plan.experiment == "delays":
         from . import delay_results
