@@ -63,8 +63,12 @@ def observation(plan, selection, row):
         reasons = tuple(transmission.REASONS[int(code)] for code in row.evidence[:, 0, 0])
         if any(reason != "ok" for reason in reasons):
             return (), reasons
-        channel, (left, right) = selection
+        channel, contrast = selection
         slot = plan.slots.index((channel, channel))
+        if contrast is None:
+            z = row.amplitudes[0, 0, slot]
+            return (TransmissionMoments.pair(z, 0j),), ()
+        left, right = contrast
         x, y = row.amplitudes[[left, right], 0, slot]
         return (TransmissionMoments.pair(x, y),), ()
 

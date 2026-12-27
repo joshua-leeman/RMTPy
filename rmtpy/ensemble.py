@@ -25,24 +25,31 @@ def _specification(plan, count, direction, groups, system, channel=None, contras
     if not isinstance(plan, TransmissionPlan) and (
         channel is not None or contrast is not None
     ):
-        raise ValueError("Channel contrast requires a transmission plan")
+        raise ValueError("Channel selection requires a transmission plan")
     if isinstance(plan, TransmissionPlan):
         if (
-            plan.multipliers != (0.5, 1.0)
-            or len(plan.energies) != 1
+            len(plan.energies) != 1
             or direction is not None
             or groups is not None
             or type(channel) is not int
             or (channel, channel) not in plan.slots
-            or type(contrast) not in (tuple, list)
-            or tuple(contrast) not in ((1, 0), (0, 1))
-            or any(type(i) is not int for i in contrast)
         ):
-            raise ValueError(
-                "Specify one energy, a diagonal channel and ordered positions for openings (0.5, 1)"
-            )
-        selection = dict(channel=channel, contrast=contrast, observable="delta_T")
-        method = "paired channel transmission, distinct Hamiltonians and plug-in, delete one Hamiltonian"
+            raise ValueError("Specify one energy and a measured diagonal channel")
+        if len(plan.multipliers) == 1:
+            if contrast is not None:
+                raise ValueError("One opening has no contrast")
+            selection = dict(channel=channel, contrast=None, observable="T")
+            method = "channel transmission, distinct Hamiltonians and plug-in, delete one Hamiltonian"
+        else:
+            if (
+                plan.multipliers != (0.5, 1.0)
+                or type(contrast) not in (tuple, list)
+                or tuple(contrast) not in ((1, 0), (0, 1))
+                or any(type(i) is not int for i in contrast)
+            ):
+                raise ValueError("Specify ordered positions for openings (0.5, 1)")
+            selection = dict(channel=channel, contrast=contrast, observable="delta_T")
+            method = "paired channel transmission, distinct Hamiltonians and plug-in, delete one Hamiltonian"
     elif isinstance(plan, DelayPlan):
         if (
             plan.generation.law == "fixed"
@@ -89,11 +96,16 @@ def _specification(plan, count, direction, groups, system, channel=None, contras
     )
 
 
-def _setting_counts(count, failures):
-    return [count - sum(reasons[i] != "ok" for _, reasons in failures) for i in (0, 1)]
+def _setting_counts(count, failures, settings):
+    return [
+        count - sum(reasons[i] != "ok" for _, reasons in failures)
+        for i in range(settings)
+    ]
 
 
-def _support(completed, groups, failures, *, paired):
+def _support(completed, groups, failures, *, channel_settings):
+    names = transmission.REASONS if channel_settings or groups else delays.REASONS
+    settings = 2 if groups else channel_settings or 1
     sizes = (
         [(completed + groups - j - 1) // groups for j in range(groups)]
         if groups
@@ -103,10 +115,9 @@ def _support(completed, groups, failures, *, paired):
     for index, reasons in failures:
         if type(index) is not int or not previous < index <= completed:
             raise ValueError("Invalid excluded index")
-        names = transmission.REASONS if paired else delays.REASONS
         if (
-            len(reasons) != (2 if paired else 1)
-            or type(reasons) is not list
+            type(reasons) is not list
+            or len(reasons) != settings
             or any(x not in names for x in reasons)
             or all(x == "ok" for x in reasons)
         ):
@@ -156,11 +167,11 @@ def validate_record(record):
         m.get("channel"),
         m.get("contrast"),
     )
-    channel_change = isinstance(plan, TransmissionPlan)
-    sizes = _support(count, groups, m["failures"], paired=channel_change or bool(groups))
+    channel_settings = len(plan.multipliers) if isinstance(plan, TransmissionPlan) else 0
+    sizes = _support(count, groups, m["failures"], channel_settings=channel_settings)
     fields = {"estimate", "se"}
-    if channel_change:
-        spec["setting_retained"] = _setting_counts(count, m["failures"])
+    if channel_settings:
+        spec["setting_retained"] = _setting_counts(count, m["failures"], channel_settings)
         fields.update(("plugin", "plugin_se"))
     elif groups:
         fields.add("plugin")
@@ -180,8 +191,9 @@ def validate_record(record):
         )
         or (v["se"] is not None and v["se"] < 0)
         or not (
-            m["status"] == transmission_moments.status(v, m["retained"])
-            if channel_change
+            m["status"]
+            == transmission_moments.status(v, m["retained"], single=channel_settings == 1)
+            if channel_settings
             else _availability(v, m["status"], sizes, bool(groups))
         )
         or any(
@@ -232,10 +244,12 @@ class Reduction:
         self.failures = []
         self.retries = []
         self.groups = spec["groups"]
-        self.channel_change = "channel" in spec
+        self.channel_settings = (
+            len(spec["plan"]["multipliers"]) if "channel" in spec else 0
+        )
         self.accumulator = (
             transmission_moments.TransmissionMoments
-            if self.channel_change
+            if self.channel_settings
             else reduction.Moment
         )
         self.moments = [(self.accumulator(),) * (6 if self.groups else 1)] * (
@@ -287,7 +301,7 @@ class Reduction:
             n,
             self.groups,
             data["failures"],
-            paired=self.channel_change or bool(self.groups),
+            channel_settings=self.channel_settings,
         )
         moments = []
         for group, size in zip(data["moments"], sizes, strict=True):
@@ -489,10 +503,13 @@ def ensemble(
         groups = 3 if groups is None else groups
     if isinstance(plan, TransmissionPlan):
         channel = 0 if channel is None else channel
-        contrast = (1, 0) if contrast is None else contrast
+        if contrast is None and plan.multipliers == (0.5, 1.0):
+            contrast = (1, 0)
     system = environment()
     spec = _specification(plan, count, direction, groups, dict(system), channel, contrast)
-    selection = (channel, tuple(contrast)) if channel is not None else direction
+    selection = direction
+    if channel is not None:
+        selection = (channel, None if contrast is None else tuple(contrast))
     for name, limit in (
         ("max_bytes", max_bytes),
         ("max_inodes", max_inodes),
@@ -539,9 +556,13 @@ def ensemble(
                 space,
                 system,
             )
-        if state.channel_change:
-            values, support = state.moments[0][0].estimates()
-            support["setting_retained"] = _setting_counts(count, state.failures)
+        if state.channel_settings:
+            values, support = state.moments[0][0].estimates(
+                single=state.channel_settings == 1
+            )
+            support["setting_retained"] = _setting_counts(
+                count, state.failures, state.channel_settings
+            )
         else:
             values, support = reduction.estimates(state.moments)
 

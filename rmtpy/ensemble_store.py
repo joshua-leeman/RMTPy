@@ -281,11 +281,23 @@ def plot(result, *, predictions, axes):
     paired = m["direction"] is not None
     quantity = "mean tr(Q)/C" if not paired else "ΔF" + "".join(map(str, m["direction"]))
     if "channel" in m:
-        a, b = m["contrast"]
         scale = m["plan"]["multipliers"]
-        quantity = f"ΔT{m['channel']} ({scale[a]:g} − {scale[b]:g})"
+        if m["observable"] == "T":
+            energy = m["plan"]["energies"][0]
+            quantity = f"T{m['channel']} (m={scale[0]}, E={energy})"
+        else:
+            a, b = m["contrast"]
+            quantity = f"ΔT{m['channel']} ({scale[a]:g} − {scale[b]:g})"
     axes.set_ylabel(f"{quantity} [{m['units']}]")
     axes.set_xticks([0], [f"{m['retained']} of {m['count']} Hamiltonians"])
+    offset = 0
+    if (
+        m.get("observable") == "T"
+        and v["estimate"] is not None
+        and v["plugin"] is not None
+    ):
+        offset = 0.2
+        axes.set_xlim(-0.5, 0.5)
     artists = []
     if v["estimate"] is not None:
         error = " ± 1 descriptive SE" if v["se"] is not None else " (SE unavailable)"
@@ -293,7 +305,9 @@ def plot(result, *, predictions, axes):
         if "channel" in m:
             name = "distinct Hamiltonians"
         artists.append(
-            axes.errorbar([0], [v["estimate"]], yerr=v["se"], fmt="o", label=name + error)
+            axes.errorbar(
+                [-offset], [v["estimate"]], yerr=v["se"], fmt="o", label=name + error
+            )
         )
     if v.get("plugin") is not None:
         if "plugin_se" in v:
@@ -304,7 +318,7 @@ def plot(result, *, predictions, axes):
             )
             artists.append(
                 axes.errorbar(
-                    [0],
+                    [offset],
                     [v["plugin"]],
                     yerr=v["plugin_se"],
                     fmt="x",
@@ -326,6 +340,8 @@ def plot(result, *, predictions, axes):
             )
         )
     if artists:
+        if m.get("observable") == "T":
+            axes.margins(y=0.3)
         axes.legend()
     return tuple(artists)
 
@@ -336,8 +352,11 @@ def export(result, *, selection, destination):
             "Only ensemble values_and_errors are retained. Other measurements require a new run"
         )
     verify(result)
+    plan = None
     if isinstance(result, Comparison):
         row = dict(id=result.id, parent_id=result.parent_id, **result.model)
+        if row.get("observable") == "T":
+            plan = load(result.parent_id, store=result.store).metadata["plan"]
     else:
         row = dict(id=result.id, **result.values)
         for field in (
@@ -361,8 +380,12 @@ def export(result, *, selection, destination):
                 "measurement_id",
             ):
                 row[field] = result.metadata[field]
-            row["multipliers"] = result.metadata["plan"]["multipliers"]
-            row["energy"] = result.metadata["plan"]["energies"][0]
+            plan = result.metadata["plan"]
+    if plan is not None:
+        row["multipliers"] = plan["multipliers"]
+        row["energy"] = plan["energies"][0]
+        if row["observable"] == "T":
+            row["energy_unit"] = plan["sequence"]["generation"]["energy_unit"]
     with Path(destination).open("x", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(row))
         writer.writeheader()
