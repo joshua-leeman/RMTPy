@@ -179,6 +179,8 @@ def _compatible(parent, model):
     selection = {"measurement_id", "units"}
     if parent.metadata.get("observable") == "survival":
         selection.update(("observable", "initial", "time", "time_unit"))
+    elif parent.metadata.get("observable") == "delta_survival":
+        selection.update(("observable", "initial", "times", "time_unit", "contrast"))
     elif parent.metadata.get("observable") == "sum_T":
         selection.update(("observable", "channels"))
     elif "channel" in parent.metadata:
@@ -287,6 +289,11 @@ def plot(result, *, predictions, axes):
     observable = m.get("observable")
     if observable == "survival":
         quantity = f"Survival (basis {m['initial']}, t={m['time']} {m['time_unit']})"
+    elif observable == "delta_survival":
+        left, right = ("AB"[i] for i in m["contrast"])
+        quantity = f"Survival P(t{left}) − P(t{right}) (basis {m['initial']})"
+        a, b = m["times"]
+        axes.set_xlabel(f"tA = {a}, tB = {b}  [{m['time_unit']}]")
     elif observable is not None:
         scale = m["plan"]["multipliers"]
         if observable == "sum_T":
@@ -342,6 +349,15 @@ def plot(result, *, predictions, axes):
         if observable == "survival" and v["estimate"] is None:
             reason = ", ".join(x.replace("_", " ") for x in m["unresolved"]) or title
             title = f"Mean unavailable · {reason}"
+        if observable == "delta_survival" and v["estimate"] is None:
+            issues = [
+                "t"
+                + "AB"[item["position"]]
+                + " "
+                + ", ".join(reason.replace("_", " ") for reason in item["reasons"])
+                for item in m["unresolved"]
+            ]
+            title = "Change unavailable · " + ("\n".join(issues) or title)
         if "outside_sum_range" in m and m["status"] != "outside_sum_range":
             title += " · outside sum range"
         axes.set_title(title)
@@ -356,7 +372,7 @@ def plot(result, *, predictions, axes):
             )
         )
     if artists:
-        if observable in ("T", "sum_T"):
+        if observable in ("T", "sum_T", "delta_survival"):
             axes.margins(y=0.3)
         axes.legend()
     return tuple(artists)
@@ -386,14 +402,19 @@ def export(result, *, selection, destination):
             "status",
         ):
             row[field] = result.metadata[field]
-        if result.metadata.get("observable") == "survival":
+        if result.metadata.get("observable") in ("survival", "delta_survival"):
+            single = result.metadata["observable"] == "survival"
             for field in (
                 "observable",
                 "initial",
-                "time",
+                "time" if single else "times",
                 "time_unit",
                 "measurement_id",
-                "coordinate",
+                *(
+                    ("coordinate",)
+                    if single
+                    else ("contrast", "coordinates", "diagnostics")
+                ),
                 "failures",
                 "unresolved",
             ):

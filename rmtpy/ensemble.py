@@ -24,11 +24,28 @@ def _specification(
     if type(count) is not int or draw_index(count) != count:
         raise ValueError("Specify a positive realization count")
     selection = {}
-    if not isinstance(plan, TransmissionPlan) and (
-        channel is not None or contrast is not None
+    change = type(observable) is str and observable == "delta_survival"
+    if (
+        not isinstance(plan, TransmissionPlan)
+        and not change
+        and (channel is not None or contrast is not None)
     ):
         raise ValueError("Channel selection requires a transmission plan")
-    if type(observable) is str and observable == "survival":
+    if change:
+        if (
+            plan.experiment != "states"
+            or len(plan.times) != 2
+            or any(x is not None for x in (direction, groups, channel))
+            or type(contrast) not in (tuple, list)
+            or any(type(i) is not int for i in contrast)
+            or tuple(contrast) not in ((1, 0), (0, 1))
+        ):
+            raise ValueError(
+                "Specify two physical times and ordered positions for a basis survival change"
+            )
+        selection = survival.specification(plan, contrast=contrast)
+        method = "paired basis survival difference, hbar=1, delete one Hamiltonian, fixed pooled complement above half per time"
+    elif type(observable) is str and observable == "survival":
         if (
             plan.experiment != "states"
             or len(plan.times) != 1
@@ -222,7 +239,7 @@ def validate_record(record):
         m.get("channel"),
         m.get("contrast"),
         observable=m.get("observable")
-        if m.get("observable") in ("sum_T", "survival")
+        if m.get("observable") in ("sum_T", "survival", "delta_survival")
         else None,
     )
     channel_settings = len(plan.multipliers) if isinstance(plan, TransmissionPlan) else 0
@@ -315,7 +332,7 @@ class Reduction:
         self.failures = []
         self.retries = []
         self.groups = spec["groups"]
-        self.states = spec.get("observable") == "survival"
+        self.states = spec.get("observable") in ("survival", "delta_survival")
         self.channel_settings = (
             len(spec["plan"]["multipliers"])
             if spec.get("observable") in ("T", "delta_T", "sum_T")
@@ -326,7 +343,12 @@ class Reduction:
             self.plan = _allocation(
                 dict(plan=spec["plan"], indices=[], workers=1, attempt="")
             ).plan
-            empty = survival.Survival()
+            self.statistic = (
+                survival.SurvivalChange
+                if spec["observable"] == "delta_survival"
+                else survival.Survival
+            )
+            empty = self.statistic()
         elif self.channels is not None:
             empty = transmission_moments.TransmissionMoments.empty_sum(self.channels)
         elif self.channel_settings:
@@ -390,9 +412,7 @@ class Reduction:
         moments = []
         for group, size in zip(data["moments"], sizes, strict=True):
             if self.states:
-                row = tuple(
-                    survival.Survival.restore(record, self.plan) for record in group
-                )
+                row = tuple(self.statistic.restore(record, self.plan) for record in group)
             elif self.channel_settings:
                 row = tuple(
                     transmission_moments.TransmissionMoments.restore(
@@ -602,6 +622,8 @@ def ensemble(
         channel = 0 if channel is None else channel
         if contrast is None and plan.multipliers == (0.5, 1.0):
             contrast = (1, 0)
+    if type(observable) is str and observable == "delta_survival" and contrast is None:
+        contrast = (1, 0)
     system = environment()
     spec = _specification(
         plan, count, direction, groups, dict(system), channel, contrast, observable
@@ -657,7 +679,9 @@ def ensemble(
                 space,
                 system,
             )
-        if state.states:
+        if spec.get("observable") == "delta_survival":
+            values, support = state.moments[0][0].estimates(plan, spec["contrast"])
+        elif state.states:
             values, support = state.moments[0][0].estimates(plan)
         elif state.channel_settings:
             values, support = state.moments[0][0].estimates(

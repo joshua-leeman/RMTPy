@@ -29,7 +29,7 @@ def _root(variance):
     return _number(significand * step) if significand else None
 
 
-def status(values, n):
+def status(values, n, *, signed=False):
     if type(n) is not int or n < 0 or values.keys() != {"estimate", "se"}:
         raise ValueError("Invalid survival support or fields")
     missing = False
@@ -37,11 +37,31 @@ def status(values, n):
         value = values[field]
         if value is None:
             missing |= n >= required
-        elif n < required or type(value) is not float or not isfinite(value) or value < 0:
+        elif (
+            n < required
+            or type(value) is not float
+            or not isfinite(value)
+            or (value < 0 and (field == "se" or not signed))
+        ):
             raise ValueError("Invalid survival estimate or deletion error")
     if missing:
         return "range"
     return ("no_support", "one_observation")[n] if n < 2 else "ok"
+
+
+def populations(vector, initial):
+    if type(initial) is not int or not 0 <= initial < len(vector):
+        raise ValueError("Invalid survival basis index")
+    p = q = Fraction()
+    for j, component in enumerate(vector):
+        probability = float(component)
+        if not isfinite(probability) or probability < 0:
+            raise ValueError("Require finite nonnegative populations")
+        if j == initial:
+            p = Fraction(probability)
+        else:
+            q += Fraction(probability)
+    return p, q
 
 
 @dataclass(frozen=True)
@@ -53,18 +73,8 @@ class SurvivalMoments:
     other_squares: Fraction = Fraction()
 
     @classmethod
-    def observation(cls, populations, initial):
-        if type(initial) is not int or not 0 <= initial < len(populations):
-            raise ValueError("Invalid survival basis index")
-        p = q = Fraction()
-        for j, component in enumerate(populations):
-            probability = float(component)
-            if not isfinite(probability) or probability < 0:
-                raise ValueError("Require finite nonnegative populations")
-            if j == initial:
-                p = Fraction(probability)
-            else:
-                q += Fraction(probability)
+    def observation(cls, vector, initial):
+        p, q = populations(vector, initial)
         return cls(1, p, p * p, q, q * q)
 
     def merge(self, other):

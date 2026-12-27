@@ -568,7 +568,11 @@ def plan(
         raise ValueError(f"Specify {sorted(required)} with options {sorted(optional)}")
     if experiment == "states":
         times = np.asarray(measurements["times"])
-        if times.ndim != 1 or times.dtype.kind not in "fiu":
+        if (
+            times.ndim != 1
+            or times.dtype.kind not in "fiu"
+            or any(isinstance(t, bool | np.bool_) for t in measurements["times"])
+        ):
             raise ValueError("Require a real physical time vector")
         settings = dict(
             initial=measurements["initial"],

@@ -5,7 +5,7 @@ from math import isfinite
 from .families import delays, enhancement, transmission
 from .inference import grouped
 from .records import TransmissionPlan
-from .survival import Survival
+from .survival import Survival, SurvivalChange
 from .transmission_moments import TransmissionMoments
 
 
@@ -63,6 +63,8 @@ def observation(plan, selection, row):
     if plan.experiment == "states":
         if not row.valid:
             return (), (row.reason,)
+        if selection == "delta_survival":
+            return (SurvivalChange.observe(row, plan),), ()
         return (Survival.observe(row, plan),), ()
 
     if isinstance(plan, TransmissionPlan):

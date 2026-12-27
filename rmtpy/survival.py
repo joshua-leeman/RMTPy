@@ -6,6 +6,7 @@ import psutil
 
 from . import evolution, plans, survival_moments
 from .families import state_statistics, states
+from .survival_change import ChangeMoments
 from .survival_moments import SurvivalMoments
 
 REASONS = (
@@ -20,11 +21,15 @@ REASONS = (
 )
 
 
-def specification(plan):
+def specification(plan, *, contrast=None):
+    selection = (
+        dict(observable="survival", time=plan.times[0])
+        if contrast is None
+        else dict(observable="delta_survival", times=plan.times, contrast=contrast)
+    )
     return dict(
-        observable="survival",
+        **selection,
         initial=plan.initial,
-        time=plan.times[0],
         time_unit="1/E",
         frame=states._frame(plan.generation),
         partner=states._partner(plan),
@@ -71,19 +76,26 @@ class Evidence:
         levels = row.energies
         paired = plan.generation.multiplicity == 2
         trace = state_statistics._trace_unresolved(row.populations[None], _epsilon(plan))
-        return cls(
+        shared = dict(
             max_abs_energy=float(abs(levels).max()),
             max_residual=float(row.residual),
-            max_norm_error=abs(float(row.norm_error[0])),
-            trace_unresolved=bool(trace[0]),
             all_common_phase=bool(levels[0] == levels[-1]),
             max_doublet_splitting=float(np.max(levels[1::2] - levels[::2]))
             if paired
             else 0.0,
-            max_leakage=float(row.leakage[0]),
             unresolved_blocks=int(
                 paired and np.any(np.diff(levels)[1::2] <= 2 * row.residual)
             ),
+        )
+
+        return tuple(
+            cls(
+                **shared,
+                max_norm_error=abs(float(norm)),
+                trace_unresolved=bool(bad),
+                max_leakage=float(leakage),
+            )
+            for norm, bad, leakage in zip(row.norm_error, trace, row.leakage, strict=True)
         )
 
     def merge(self, other):
@@ -98,7 +110,7 @@ class Evidence:
             self.unresolved_blocks + other.unresolved_blocks,
         )
 
-    def diagnostics(self, plan, count):
+    def diagnostics(self, plan, count, position=0):
         paired = plan.generation.multiplicity == 2
         if (
             type(self.trace_unresolved) is not bool
@@ -126,7 +138,10 @@ class Evidence:
                 )
             )
             or (self.all_common_phase and self.max_doublet_splitting)
-            or ((self.all_common_phase or plan.times[0] == 0) and self.trace_unresolved)
+            or (
+                (self.all_common_phase or plan.times[position] == 0)
+                and self.trace_unresolved
+            )
         ):
             raise ValueError("Invalid survival diagnostics")
         if not count:
@@ -140,7 +155,7 @@ class Evidence:
                 self.max_abs_energy,
                 self.max_doublet_splitting,
                 self.max_residual,
-                times=plan.times,
+                times=(plan.times[position],),
                 generation=plan.generation,
             )
         bad = bool(phase.pop("phase_unresolved")[0])
@@ -169,7 +184,7 @@ class Survival:
     def observe(cls, row, plan):
         return cls(
             SurvivalMoments.observation(row.populations[:, 0], plan.initial),
-            Evidence.observe(row, plan),
+            Evidence.observe(row, plan)[0],
         )
 
     def merge(self, other):
@@ -220,6 +235,8 @@ class Survival:
 
 
 def validate(plan, metadata, values, count):
+    if len(plan.times) == 2:
+        return _validate_change(plan, metadata, values, count)
     saved = metadata.get("diagnostics")
     if type(saved) is not dict:
         raise ValueError("Invalid survival evidence")
@@ -252,3 +269,129 @@ def validate(plan, metadata, values, count):
         coordinate=coordinate,
         status=status,
     )
+
+
+def _paired_diagnostics(plan, count, evidence):
+    a, b = evidence
+    if (
+        a.max_abs_energy != b.max_abs_energy
+        or a.max_residual != b.max_residual
+        or a.max_doublet_splitting != b.max_doublet_splitting
+        or a.all_common_phase != b.all_common_phase
+        or a.unresolved_blocks != b.unresolved_blocks
+    ):
+        raise ValueError("Different eigensystem diagnostics at the two times")
+    diagnostics = [item.diagnostics(plan, count, j) for j, item in enumerate(evidence)]
+    unresolved = [
+        dict(position=j, reasons=issues)
+        for j, entry in enumerate(diagnostics)
+        if (issues := reasons(entry))
+    ]
+    return dict(diagnostics=diagnostics, unresolved=unresolved)
+
+
+@dataclass(frozen=True)
+class SurvivalChange:
+    sums: ChangeMoments = ChangeMoments()
+    evidence: tuple[Evidence, Evidence] = (Evidence(), Evidence())
+
+    @property
+    def count(self):
+        return self.sums.count
+
+    @classmethod
+    def observe(cls, row, plan):
+        a, b = row.populations.T
+        return cls(
+            ChangeMoments.observation(a, b, plan.initial), Evidence.observe(row, plan)
+        )
+
+    def merge(self, other):
+        a, b = self.evidence
+        c, d = other.evidence
+        return SurvivalChange(self.sums.merge(other.sums), (a.merge(c), b.merge(d)))
+
+    def record(self):
+        return dict(sums=self.sums.record(), evidence=[asdict(x) for x in self.evidence])
+
+    @classmethod
+    def restore(cls, record, plan):
+        if (
+            type(record) is not dict
+            or record.keys() != {"sums", "evidence"}
+            or type(record["evidence"]) is not list
+            or len(record["evidence"]) != 2
+            or any(
+                type(x) is not dict or x.keys() != asdict(Evidence()).keys()
+                for x in record["evidence"]
+            )
+        ):
+            raise ValueError("Invalid paired survival checkpoint")
+        sums = ChangeMoments.restore(record["sums"])
+        evidence = tuple(Evidence(**x) for x in record["evidence"])
+        n = sums.count
+        _paired_diagnostics(plan, n, evidence)
+        allowance = 0.0
+        totals = ((sums.seed_a, sums.other_a), (sums.seed_b, sums.other_b))
+        for time, item, (seed, other) in zip(plan.times, evidence, totals, strict=True):
+            error = item.max_norm_error + 8 * plan.dimension * np.finfo(float).eps
+            if abs(seed + other - n) > n * error or (
+                not item.trace_unresolved and seed > n
+            ):
+                raise ValueError("Inconsistent survival mass")
+            if (not time or item.all_common_phase) and (seed != n or other):
+                raise ValueError("Inconsistent common-phase mass")
+            allowance += error
+        squares = sums.squares()
+        if max(squares) - min(squares) > n * allowance * (2 + 2 * allowance):
+            raise ValueError("Inconsistent squared survival differences")
+        return cls(sums, evidence)
+
+    def estimates(self, plan, contrast):
+        values, support = self.sums.estimates(contrast)
+        support.update(_paired_diagnostics(plan, self.count, self.evidence))
+        support["coordinates"] = list(self.sums.exact(contrast)[2])
+        if support["unresolved"]:
+            values = dict(estimate=None, se=None)
+            support["status"] = "unresolved"
+        return values, support
+
+
+def _validate_change(plan, metadata, values, count):
+    saved = metadata.get("diagnostics")
+    coordinates = metadata.get("coordinates")
+    options = ("direct", "complement") if count else ("unavailable",)
+    if (
+        type(saved) is not list
+        or len(saved) != 2
+        or any(type(x) is not dict for x in saved)
+        or type(coordinates) is not list
+        or len(coordinates) != 2
+        or any(x not in options for x in coordinates)
+    ):
+        raise ValueError("Invalid paired survival evidence")
+    evidence = tuple(
+        Evidence(**{k: d[k] for k in asdict(Evidence()) if k in d}) for d in saved
+    )
+    result = _paired_diagnostics(plan, count, evidence)
+    known = [
+        not t or x.all_common_phase for t, x in zip(plan.times, evidence, strict=True)
+    ]
+    if count and any(known[j] and coordinates[j] != "complement" for j in (0, 1)):
+        raise ValueError("Inconsistent origin or common-phase coordinate")
+    if result["unresolved"]:
+        if values != dict(estimate=None, se=None):
+            raise ValueError("Unresolved change must be withheld")
+        status = "unresolved"
+    else:
+        status = survival_moments.status(values, count, signed=True)
+        point = values["estimate"]
+        if point is not None and abs(point) > 1:
+            raise ValueError("Invalid survival change")
+        if (
+            count
+            and all(known)
+            and values != dict(estimate=0.0, se=0.0 if count > 1 else None)
+        ):
+            raise ValueError("Inconsistent common phase or origin")
+    return dict(result, coordinates=coordinates, status=status)
