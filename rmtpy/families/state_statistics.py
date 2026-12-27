@@ -3,6 +3,8 @@ from sys import float_info
 import numpy as np
 from scipy.special import kl_div, xlogy
 
+from ..survival_moments import SurvivalMoments
+
 
 def _complement(p, index):
     return p[:index].sum(axis=0) + p[index + 1 :].sum(axis=0)
@@ -198,6 +200,18 @@ def _trace_unresolved(rows, epsilon):
     return ((peak > 1) | (abs(total - 1) > budget)).any(axis=0)
 
 
+def _standalone_survival(values, rows, initial, trace):
+    for time in np.flatnonzero(~trace):
+        moments = SurvivalMoments()
+        for populations in rows[:, :, time]:
+            moments = moments.merge(SurvivalMoments.observation(populations, initial))
+        result, _ = moments.estimates()
+        values["populations"][initial, time] = result["estimate"]
+        values["populations_se"][initial, time] = result["se"]
+        values["populations_spread"][initial, time] = moments.spread()
+    values["survival_se"] = values["populations_se"][initial]
+
+
 def resolved_power(average):
     power, deficit = average
     coherent = deficit < 0.5
@@ -317,6 +331,8 @@ def joint_statistics(
         if len(rows) > 1
         else np.full_like(p, np.nan)
     )
+    if predict is None and powers is None:
+        _standalone_survival(values, rows, initial, trace)
     values["survival_spread"] = values["populations_spread"][initial]
     if powers is not None:
         values["power_spread"] = (

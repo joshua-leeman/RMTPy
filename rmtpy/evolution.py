@@ -20,18 +20,26 @@ def phase_diagnostics(rows, *, times, generation, levels=None):
         maximum = max(maximum, float(abs(x).max()))
         if paired:
             split = max(split, float(np.max(x[1::2] - x[::2])))
+    residual = (
+        max((row.residual for row in rows if row.residual is not None), default=None)
+        if raw
+        else None
+    )
+    return phase_bounds(maximum, split, residual, times=times, generation=generation)
+
+
+def phase_bounds(maximum, split, residual, *, times, generation):
     epsilon = float(np.finfo(generation.precision).eps)
     argument = np.abs(np.asarray(times, dtype=float))
     sensitivity = argument * (maximum * epsilon)
     evidence = dict(phase_per_relative_epsilon=sensitivity)
     half_precision = np.sqrt(epsilon)
     unresolved = sensitivity >= half_precision
-    if raw and any(row.residual is not None for row in rows):
-        residual = max(row.residual for row in rows if row.residual is not None)
+    if residual is not None:
         evidence["residual_times_time"] = argument * residual
         if generation.law != "Poisson":
             unresolved |= evidence["residual_times_time"] >= half_precision
-    if paired:
+    if generation.multiplicity == 2:
         evidence["max_split_phase"] = argument * split
         unresolved |= evidence["max_split_phase"] >= half_precision
     evidence["phase_unresolved"] = unresolved

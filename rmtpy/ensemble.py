@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from time import monotonic
 
 from . import ensemble_store as storage
-from . import plans, reduction, sampling, transmission_moments
+from . import plans, reduction, sampling, survival, transmission_moments
 from .draws import DrawError, draw_index, unsigned
 from .ensemble_store import encode, identity
 from .families import delays, transmission
@@ -17,7 +17,9 @@ from .records import DelayPlan, SweepPlan, TransmissionPlan, environment
 from .store import _allocation
 
 
-def _specification(plan, count, direction, groups, system, channel=None, contrast=None):
+def _specification(
+    plan, count, direction, groups, system, channel=None, contrast=None, observable=None
+):
     plans.validate_plan(plan)
     if type(count) is not int or draw_index(count) != count:
         raise ValueError("Specify a positive realization count")
@@ -26,7 +28,35 @@ def _specification(plan, count, direction, groups, system, channel=None, contras
         channel is not None or contrast is not None
     ):
         raise ValueError("Channel selection requires a transmission plan")
-    if isinstance(plan, TransmissionPlan):
+    if type(observable) is str and observable == "survival":
+        if (
+            plan.experiment != "states"
+            or len(plan.times) != 1
+            or direction is not None
+            or groups is not None
+            or channel is not None
+            or contrast is not None
+        ):
+            raise ValueError(
+                "Request survival alone for a basis state at one physical time"
+            )
+        selection = survival.specification(plan)
+        method = (
+            "mean basis survival, hbar=1, delete one Hamiltonian, complement above half"
+        )
+    elif observable is not None:
+        if (
+            type(observable) is not str
+            or observable != "sum_T"
+            or not isinstance(plan, TransmissionPlan)
+            or len(plan.energies) != 1
+            or len(plan.multipliers) != 1
+            or any(x is not None for x in (direction, groups, channel, contrast))
+        ):
+            raise ValueError("Request sum_T alone at one transmission setting")
+        selection = dict(observable="sum_T", channels=list(range(plan.contacts.channels)))
+        method = "sum of physical channel transmissions, distinct Hamiltonians and plug-in, delete one Hamiltonian"
+    elif isinstance(plan, TransmissionPlan):
         if (
             len(plan.energies) != 1
             or direction is not None
@@ -75,7 +105,9 @@ def _specification(plan, count, direction, groups, system, channel=None, contras
         plans.require_slots(plan, (direction,), True)
         method = "paired centered F_ab(1)-F_ab(0.5), weighted delete-group"
     else:
-        raise ValueError("Select mean delay, paired enhancement or channel transmission")
+        raise ValueError(
+            "Select mean delay, paired enhancement, channel transmission or survival"
+        )
     return json.loads(
         encode(
             dict(
@@ -103,8 +135,16 @@ def _setting_counts(count, failures, settings):
     ]
 
 
-def _support(completed, groups, failures, *, channel_settings):
-    names = transmission.REASONS if channel_settings or groups else delays.REASONS
+def _support(completed, groups, failures, *, channel_settings, states=False):
+    if type(failures) is not list:
+        raise ValueError("Invalid excluded indices")
+    names = (
+        survival.REASONS
+        if states
+        else transmission.REASONS
+        if channel_settings or groups
+        else delays.REASONS
+    )
     settings = 2 if groups else channel_settings or 1
     sizes = (
         [(completed + groups - j - 1) // groups for j in range(groups)]
@@ -125,6 +165,21 @@ def _support(completed, groups, failures, *, channel_settings):
         previous = index
         sizes[(index - 1) % len(sizes)] -= 1
     return sizes
+
+
+def _validate_retries(retries, completed, count):
+    if type(retries) is not list:
+        raise ValueError("Invalid retry list")
+    for event in retries:
+        if type(event) is not list or len(event) != 2:
+            raise ValueError("Invalid retry event")
+        stage, index = event
+        if type(index) is not int or not (
+            (stage == "draw" and 1 <= index <= min(completed + 1, count))
+            or (stage == "checkpoint" and 0 <= index <= completed)
+            or (stage == "publication" and index == completed == count)
+        ):
+            raise ValueError("Invalid retry stage or index")
 
 
 def _availability(values, status, sizes, paired):
@@ -166,10 +221,23 @@ def validate_record(record):
         m["environment"],
         m.get("channel"),
         m.get("contrast"),
+        observable=m.get("observable")
+        if m.get("observable") in ("sum_T", "survival")
+        else None,
     )
     channel_settings = len(plan.multipliers) if isinstance(plan, TransmissionPlan) else 0
-    sizes = _support(count, groups, m["failures"], channel_settings=channel_settings)
+    states = plan.experiment == "states"
+    sizes = _support(
+        count, groups, m["failures"], channel_settings=channel_settings, states=states
+    )
+    if states:
+        spec.update(survival.validate(plan, m, v, sum(sizes)))
+    _validate_retries(m["retries"], count, count)
     fields = {"estimate", "se"}
+    if spec.get("observable") == "sum_T":
+        outside = transmission_moments.outside_sum_range(v, plan.contacts.channels)
+        if outside:
+            spec["outside_sum_range"] = outside
     if channel_settings:
         spec["setting_retained"] = _setting_counts(count, m["failures"], channel_settings)
         fields.update(("plugin", "plugin_se"))
@@ -190,17 +258,19 @@ def validate_record(record):
             for x in v.values()
         )
         or (v["se"] is not None and v["se"] < 0)
-        or not (
-            m["status"]
-            == transmission_moments.status(v, m["retained"], single=channel_settings == 1)
-            if channel_settings
-            else _availability(v, m["status"], sizes, bool(groups))
-        )
-        or any(
-            stage not in ("draw", "checkpoint", "publication")
-            or type(index) is not int
-            or not int(stage == "draw") <= index <= count
-            for stage, index in m["retries"]
+        or (
+            not states
+            and not (
+                m["status"]
+                == transmission_moments.status(
+                    v,
+                    m["retained"],
+                    single=spec.get("observable") == "T",
+                    channels=len(spec["channels"]) if "channels" in spec else None,
+                )
+                if channel_settings
+                else _availability(v, m["status"], sizes, bool(groups))
+            )
         )
     ):
         raise ValueError("Invalid ensemble record")
@@ -224,7 +294,8 @@ def _measure(plan, selection, work, index, system):
     receipt = sampling._worker(plan, assignment)
     (row,) = receipt.observations
     if (
-        receipt.plan_id != plan.id
+        receipt.worker != assignment.worker
+        or receipt.plan_id != plan.id
         or receipt.attempt != work
         or receipt.indices != (index,)
         or row.index != index
@@ -244,17 +315,25 @@ class Reduction:
         self.failures = []
         self.retries = []
         self.groups = spec["groups"]
+        self.states = spec.get("observable") == "survival"
         self.channel_settings = (
-            len(spec["plan"]["multipliers"]) if "channel" in spec else 0
+            len(spec["plan"]["multipliers"])
+            if spec.get("observable") in ("T", "delta_T", "sum_T")
+            else 0
         )
-        self.accumulator = (
-            transmission_moments.TransmissionMoments
-            if self.channel_settings
-            else reduction.Moment
-        )
-        self.moments = [(self.accumulator(),) * (6 if self.groups else 1)] * (
-            self.groups or 1
-        )
+        self.channels = len(spec["channels"]) if "channels" in spec else None
+        if self.states:
+            self.plan = _allocation(
+                dict(plan=spec["plan"], indices=[], workers=1, attempt="")
+            ).plan
+            empty = survival.Survival()
+        elif self.channels is not None:
+            empty = transmission_moments.TransmissionMoments.empty_sum(self.channels)
+        elif self.channel_settings:
+            empty = transmission_moments.TransmissionMoments()
+        else:
+            empty = reduction.Moment()
+        self.moments = [(empty,) * (6 if self.groups else 1)] * (self.groups or 1)
         self.last = None
 
     def accept(self, receipt):
@@ -288,24 +367,41 @@ class Reduction:
         )
 
     def restore(self, data):
+        if type(data) is not dict or data.keys() != self.snapshot().keys():
+            raise ValueError("Invalid checkpoint fields")
         n, last = data["completed"], data["last"]
         if (
             data["work"] != self.work
             or type(n) is not int
             or not 0 <= n <= self.count
             or (not n and last is not None)
-            or (n and not re.fullmatch("[0-9a-f]{64}", last))
+            or (n and (type(last) is not str or not re.fullmatch("[0-9a-f]{64}", last)))
+            or type(data["moments"]) is not list
         ):
             raise ValueError("Mismatched checkpoint")
+        _validate_retries(data["retries"], n, self.count)
         sizes = _support(
             n,
             self.groups,
             data["failures"],
             channel_settings=self.channel_settings,
+            states=self.states,
         )
         moments = []
         for group, size in zip(data["moments"], sizes, strict=True):
-            row = tuple(map(self.accumulator.restore, group))
+            if self.states:
+                row = tuple(
+                    survival.Survival.restore(record, self.plan) for record in group
+                )
+            elif self.channel_settings:
+                row = tuple(
+                    transmission_moments.TransmissionMoments.restore(
+                        record, channels=self.channels
+                    )
+                    for record in group
+                )
+            else:
+                row = tuple(map(reduction.Moment.restore, group))
             if len(row) != len(self.moments[0]) or any(x.count != size for x in row):
                 raise ValueError("Checkpoint support mismatch")
             moments.append(row)
@@ -488,6 +584,7 @@ def ensemble(
     groups=None,
     channel=None,
     contrast=None,
+    observable=None,
     workers=1,
     scratch=None,
     checkpoint_every=None,
@@ -501,13 +598,15 @@ def ensemble(
     if isinstance(plan, SweepPlan):
         direction = (0, 1) if direction is None else tuple(direction)
         groups = 3 if groups is None else groups
-    if isinstance(plan, TransmissionPlan):
+    if isinstance(plan, TransmissionPlan) and observable is None:
         channel = 0 if channel is None else channel
         if contrast is None and plan.multipliers == (0.5, 1.0):
             contrast = (1, 0)
     system = environment()
-    spec = _specification(plan, count, direction, groups, dict(system), channel, contrast)
-    selection = direction
+    spec = _specification(
+        plan, count, direction, groups, dict(system), channel, contrast, observable
+    )
+    selection = observable if observable is not None else direction
     if channel is not None:
         selection = (channel, None if contrast is None else tuple(contrast))
     for name, limit in (
@@ -545,6 +644,8 @@ def ensemble(
         if extra is not None and extra < 0:
             raise ValueError("Insufficient draw attempts in this allocation")
         if state.completed < count:
+            if state.states:
+                survival.check_memory(plan, workers)
             _collect(
                 plan,
                 selection,
@@ -556,13 +657,19 @@ def ensemble(
                 space,
                 system,
             )
-        if state.channel_settings:
+        if state.states:
+            values, support = state.moments[0][0].estimates(plan)
+        elif state.channel_settings:
             values, support = state.moments[0][0].estimates(
-                single=state.channel_settings == 1
+                single=spec["observable"] == "T"
             )
             support["setting_retained"] = _setting_counts(
                 count, state.failures, state.channel_settings
             )
+            if state.channels is not None:
+                outside = transmission_moments.outside_sum_range(values, state.channels)
+                if outside:
+                    support["outside_sum_range"] = outside
         else:
             values, support = reduction.estimates(state.moments)
 

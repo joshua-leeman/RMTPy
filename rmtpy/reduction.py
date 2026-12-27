@@ -5,6 +5,7 @@ from math import isfinite
 from .families import delays, enhancement, transmission
 from .inference import grouped
 from .records import TransmissionPlan
+from .survival import Survival
 from .transmission_moments import TransmissionMoments
 
 
@@ -59,10 +60,21 @@ def label(index, groups):
 
 
 def observation(plan, selection, row):
+    if plan.experiment == "states":
+        if not row.valid:
+            return (), (row.reason,)
+        return (Survival.observe(row, plan),), ()
+
     if isinstance(plan, TransmissionPlan):
         reasons = tuple(transmission.REASONS[int(code)] for code in row.evidence[:, 0, 0])
         if any(reason != "ok" for reason in reasons):
             return (), reasons
+        if selection == "sum_T":
+            slots = {slot: i for i, slot in enumerate(plan.slots)}
+            diagonal = (
+                row.amplitudes[0, 0, slots[a, a]] for a in range(plan.contacts.channels)
+            )
+            return (TransmissionMoments.diagonal(diagonal),), ()
         channel, contrast = selection
         slot = plan.slots.index((channel, channel))
         if contrast is None:

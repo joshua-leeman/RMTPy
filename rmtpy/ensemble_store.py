@@ -177,7 +177,11 @@ class Comparison:
 
 def _compatible(parent, model):
     selection = {"measurement_id", "units"}
-    if "channel" in parent.metadata:
+    if parent.metadata.get("observable") == "survival":
+        selection.update(("observable", "initial", "time", "time_unit"))
+    elif parent.metadata.get("observable") == "sum_T":
+        selection.update(("observable", "channels"))
+    elif "channel" in parent.metadata:
         selection.update(("observable", "channel", "contrast"))
     else:
         selection.add("direction")
@@ -280,9 +284,15 @@ def plot(result, *, predictions, axes):
     m, v = result.metadata, result.values
     paired = m["direction"] is not None
     quantity = "mean tr(Q)/C" if not paired else "ΔF" + "".join(map(str, m["direction"]))
-    if "channel" in m:
+    observable = m.get("observable")
+    if observable == "survival":
+        quantity = f"Survival (basis {m['initial']}, t={m['time']} {m['time_unit']})"
+    elif observable is not None:
         scale = m["plan"]["multipliers"]
-        if m["observable"] == "T":
+        if observable == "sum_T":
+            energy = m["plan"]["energies"][0]
+            quantity = f"TΣ (C={len(m['channels'])}, m={scale[0]}, E={energy})"
+        elif observable == "T":
             energy = m["plan"]["energies"][0]
             quantity = f"T{m['channel']} (m={scale[0]}, E={energy})"
         else:
@@ -292,7 +302,7 @@ def plot(result, *, predictions, axes):
     axes.set_xticks([0], [f"{m['retained']} of {m['count']} Hamiltonians"])
     offset = 0
     if (
-        m.get("observable") == "T"
+        observable in ("T", "sum_T")
         and v["estimate"] is not None
         and v["plugin"] is not None
     ):
@@ -302,7 +312,7 @@ def plot(result, *, predictions, axes):
     if v["estimate"] is not None:
         error = " ± 1 descriptive SE" if v["se"] is not None else " (SE unavailable)"
         name = "group-corrected" if paired else "mean"
-        if "channel" in m:
+        if observable in ("T", "sum_T", "delta_T"):
             name = "distinct Hamiltonians"
         artists.append(
             axes.errorbar(
@@ -328,7 +338,13 @@ def plot(result, *, predictions, axes):
         else:
             artists.extend(axes.plot([0], [v["plugin"]], "x", label="plug-in"))
     if m["status"] != "ok":
-        axes.set_title(m["status"].replace("_", " "))
+        title = m["status"].replace("_", " ")
+        if observable == "survival" and v["estimate"] is None:
+            reason = ", ".join(x.replace("_", " ") for x in m["unresolved"]) or title
+            title = f"Mean unavailable · {reason}"
+        if "outside_sum_range" in m and m["status"] != "outside_sum_range":
+            title += " · outside sum range"
+        axes.set_title(title)
     for prediction in predictions:
         if not isinstance(prediction, Comparison) or prediction != predict(
             result, model=prediction.model, reference=None
@@ -340,7 +356,7 @@ def plot(result, *, predictions, axes):
             )
         )
     if artists:
-        if m.get("observable") == "T":
+        if observable in ("T", "sum_T"):
             axes.margins(y=0.3)
         axes.legend()
     return tuple(artists)
@@ -355,7 +371,7 @@ def export(result, *, selection, destination):
     plan = None
     if isinstance(result, Comparison):
         row = dict(id=result.id, parent_id=result.parent_id, **result.model)
-        if row.get("observable") == "T":
+        if row.get("observable") in ("T", "sum_T"):
             plan = load(result.parent_id, store=result.store).metadata["plan"]
     else:
         row = dict(id=result.id, **result.values)
@@ -370,11 +386,29 @@ def export(result, *, selection, destination):
             "status",
         ):
             row[field] = result.metadata[field]
-        if "channel" in result.metadata:
+        if result.metadata.get("observable") == "survival":
             for field in (
                 "observable",
-                "channel",
-                "contrast",
+                "initial",
+                "time",
+                "time_unit",
+                "measurement_id",
+                "coordinate",
+                "failures",
+                "unresolved",
+            ):
+                row[field] = result.metadata[field]
+        elif "observable" in result.metadata:
+            if "outside_sum_range" in result.metadata:
+                row["outside_sum_range"] = result.metadata["outside_sum_range"]
+            selection_fields = (
+                ("channels",)
+                if result.metadata["observable"] == "sum_T"
+                else ("channel", "contrast")
+            )
+            for field in (
+                "observable",
+                *selection_fields,
                 "setting_retained",
                 "failures",
                 "measurement_id",
@@ -384,7 +418,7 @@ def export(result, *, selection, destination):
     if plan is not None:
         row["multipliers"] = plan["multipliers"]
         row["energy"] = plan["energies"][0]
-        if row["observable"] == "T":
+        if row["observable"] in ("T", "sum_T"):
             row["energy_unit"] = plan["sequence"]["generation"]["energy_unit"]
     with Path(destination).open("x", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(row))
