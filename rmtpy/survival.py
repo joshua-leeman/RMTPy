@@ -43,12 +43,11 @@ def specification(plan, *, contrast=None):
     )
 
 
-def check_memory(plan, workers):
+def check_memory(plan, workers, *, half_available=None):
+    if half_available is None:
+        half_available = psutil.virtual_memory().available // 2
     costs = plans.capacity(plan, workers=workers, count=workers)
-    if (
-        costs["workers"] + costs["receipts"] + costs["staging"]
-        > psutil.virtual_memory().available // 2
-    ):
+    if costs["workers"] + costs["receipts"] + costs["staging"] > half_available:
         raise MemoryError("State measurements exceed half of available local memory")
 
 

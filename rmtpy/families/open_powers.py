@@ -51,7 +51,19 @@ def _coordinate(generation, coordinate, degree, affine):
 
 def mapped(run, opening_index, *, coordinate="raw", degree=None, affine=None):
     generation = run.plan.generation
-    unit, scale, count = _coordinate(generation, coordinate, degree, affine)
+    prepared = _coordinate(generation, coordinate, degree, affine)
+    return _map(
+        (opening(row, opening_index) for row in run.rows),
+        generation,
+        prepared,
+        coordinate,
+        degree,
+        affine,
+    )
+
+
+def _map(solutions, generation, prepared, coordinate, degree, affine):
+    unit, scale, count = prepared
     details = dict(
         coordinate=coordinate,
         unit=unit,
@@ -73,8 +85,7 @@ def mapped(run, opening_index, *, coordinate="raw", degree=None, affine=None):
             nodes=len(count.grid),
         )
     levels = {}
-    for i, row in enumerate(run.rows):
-        solution = opening(row, opening_index)
+    for i, solution in enumerate(solutions):
         details["maps"].append(None)
         if not solution.valid:
             details["excluded"].append(solution.reason)
@@ -224,6 +235,13 @@ def _view(solutions, levels, details, times, window, precision):
     return View(levels, widths, windows, arguments, g, details)
 
 
+@dataclass(frozen=True)
+class WindowPair(PairedPower):
+    loss: np.ndarray
+    multiplicity: int
+    plateau_count: int
+
+
 def _reduce(view, positions, tile, single=None):
     windows = None if view.windows is None else [view.windows[i] for i in positions]
     if windows is not None and not any(w.weights.any() for w in windows):
@@ -239,13 +257,40 @@ def _reduce(view, positions, tile, single=None):
         )
         for i in positions
     ]
-    return paired_power(
+    result = paired_power(
         rows,
         dimension=len(view.levels[positions[0]]),
         windows=windows,
         multiplicity=view.multiplicity,
         single=single,
     )
+    if windows is None:
+        return result
+    d = len(view.levels[positions[0]])
+    factors, diagonal, _ = common_weights(windows)
+    if all(w.pivot is None and w.weights.sum() <= 1 for w in windows):
+        result.values["ordinary"][0] = 1 / (d * view.multiplicity)
+        changes = result.changes["ordinary"][:, 0]
+        changes[np.isfinite(changes)] = 0
+        result.values["ordinary_se"][0] = deletion_error(changes)
+    core = windows[0].core
+    if windows[0].pivot is not None and all(w.core == core for w in windows):
+        offset = np.array([w.power_offset for w in windows])
+    else:
+        core = d
+        offset = np.array(
+            [
+                -d * w.scatter
+                if w.pivot is not None
+                else w.weights.sum() * (w.weights.sum() - d)
+                for w in windows
+            ]
+        )
+    losses = np.stack([row.deficit for row in rows]) - offset[:, None, None]
+    loss = np.sum(factors[:, None, None] ** 2 * losses, axis=0) / (
+        d * view.multiplicity * diagonal.sum()
+    )
+    return WindowPair(result.values, result.changes, loss, view.multiplicity, core)
 
 
 def _difference(current: PairedPower, first: PairedPower, name):
@@ -260,6 +305,18 @@ def _difference(current: PairedPower, first: PairedPower, name):
                 first.values["deficit"][coherent] - current.values["deficit"][coherent]
             )
             scale = np.minimum(scale, deficits)
+        elif (
+            isinstance(current, WindowPair)
+            and isinstance(first, WindowPair)
+            and current.multiplicity == first.multiplicity
+            and current.plateau_count == first.plateau_count
+        ):
+            losses = abs(current.loss) + abs(first.loss)
+            coherent = (losses < scale) & (
+                abs(difference) < np.sqrt(np.finfo(float).eps) * scale
+            )
+            difference[coherent] = (first.loss - current.loss)[coherent]
+            scale = np.where(coherent, losses, scale)
         left, right = current.values["contrast"], first.values["contrast"]
         via_centers = abs(difference[0]) + abs(left) + abs(right) < scale[1]
         difference[1, via_centers] = (difference[0] + (left - right))[via_centers]
@@ -268,7 +325,7 @@ def _difference(current: PairedPower, first: PairedPower, name):
     return difference, deletion_error(changes)
 
 
-def _curves(views, times, window, single=None):
+def _curves(views, times, window, single=None, *, tile_limit=128):
     names = [
         "ordinary",
         "ordinary_se",
@@ -291,7 +348,7 @@ def _curves(views, times, window, single=None):
     n = max(len(v.levels) for v in views)
     d = max((len(x) for v in views for x in v.levels.values()), default=0)
     available = psutil.virtual_memory().available - 512 * len(views) * len(times)
-    tile_size = min(128, available // (2048 * n + 512 * d + 1))
+    tile_size = min(128, tile_limit, available // (2048 * n + 512 * d + 1))
     if tile_size < 1:
         raise MemoryError("Insufficient memory for paired pole power")
     values = {k: np.full(shape, np.nan) for k in names}
@@ -337,11 +394,13 @@ def _curves(views, times, window, single=None):
 
 
 def point_status(result, name):
-    values = result.payload[name]
+    return _status(name, result.payload[name], result.details["openings"])
+
+
+def _status(name, values, settings):
     status = np.full(values.shape, "ok", dtype=object)
     if name == "times":
         return status
-    settings = result.details["openings"]
     paired = "difference" in name
     for s, info in enumerate(settings):
         n = len(info["paired_positions"]) if paired else info["retained"]

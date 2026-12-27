@@ -388,6 +388,9 @@ def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
             reference_ids=list(ref) if powers is not None else (),
             fixed=fixed,
             predict=prediction if law else None,
+            survival_slope=dimension / (dimension + 1)
+            if frame == "GSE" and dimension > 2
+            else None,
             compare=prediction(*_reference_power(generation, frame, t))
             if compare
             else None,
@@ -427,7 +430,7 @@ def _evaluate(run, *, law=None, reference=None, scalar=False, compare=None):
         generation=generation,
         retained=n,
         times=times,
-        method="states-" + (law or "populations") + "-v3a",
+        method="states-" + (law or "populations") + "-v3b",
         kind="prediction" if law else "estimate",
         details=details,
         values=values,

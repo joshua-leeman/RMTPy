@@ -438,8 +438,12 @@ def measure(draw: Draw, *, plan: AmplitudePlan, workspace=None) -> Observation:
     if not isinstance(plan, AmplitudePlan):
         raise ValueError("Expected a transmission plan")
     check_input(draw, plan)
-    scale = float(np.abs(draw.matrix).max())
     solved = solves.eigensystem(draw.matrix.copy(order="F"), vectors=True)
+    return _observation(draw, plan, workspace, solved)
+
+
+def _observation(draw, plan, workspace, solved):
+    scale = float(np.abs(draw.matrix).max())
     amplitudes = np.full(plan.amplitude_shape, complex(np.nan, np.nan))
     evidence = np.full(plan.evidence_shape, np.nan)
     levels = np.full(plan.dimension, np.nan)

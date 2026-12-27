@@ -101,6 +101,12 @@ def _summary(aa, bb, ab, *, groups):
     data = grouped.support(aa, bb, ab, groups=groups)
     labels, sizes = data["labels"], data["sizes"]
     totals = list(grouped.reductions(labels, sizes, _moments, aa, bb, ab))
+    return summarize(data, totals)
+
+
+def summarize(data, totals):
+    sizes = data["sizes"]
+    groups = len(sizes)
     terms = [_ratio_terms(*row) for row in totals]
     n, _, moments = totals[0]
     x, y, square = moments[-3:]

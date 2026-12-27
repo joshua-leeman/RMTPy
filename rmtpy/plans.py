@@ -282,9 +282,24 @@ def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
     )
 
 
-def validate_capacity(plan: Plan, *, workers: int, count: int, store=None) -> None:
+def available_memory(max_memory):
+    if max_memory is not None and (type(max_memory) is not int or max_memory < 0):
+        raise ValueError("Specify a nonnegative available memory budget")
+    try:
+        available = psutil.virtual_memory().available
+    except OSError, NotImplementedError:
+        available = None
+    budgets = [x for x in (max_memory, available) if x is not None]
+    if not budgets:
+        raise MemoryError("Unknown available memory, specify max_memory")
+    return min(budgets)
+
+
+def validate_capacity(
+    plan: Plan, *, workers: int, count: int, store=None, max_memory=None
+) -> None:
     costs = capacity(plan, workers=workers, count=count)
-    if sum(costs.values()) - costs["storage"] > psutil.virtual_memory().available:
+    if sum(costs.values()) - costs["storage"] > available_memory(max_memory):
         raise MemoryError("Sampling, staging and inference exceed available local memory")
     if store is not None:
         directory = Path(store).resolve()
@@ -515,6 +530,7 @@ def plan(
     *,
     sequence: Sequence,
     measurements: Mapping,
+    max_memory: int | None = None,
     _prepared_id: str | None = None,
 ) -> Plan:
     if experiment not in EXPERIMENTS:
@@ -661,5 +677,5 @@ def plan(
     validate_plan(spec)
     if _prepared_id is not None and spec.id != _prepared_id:
         raise ValueError("Physical preparation or selection changed")
-    validate_capacity(spec, workers=1, count=1)
+    validate_capacity(spec, workers=1, count=1, max_memory=max_memory)
     return spec

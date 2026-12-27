@@ -5,6 +5,7 @@ from math import isfinite
 from .families import delays, enhancement, transmission
 from .inference import grouped
 from .records import TransmissionPlan
+from .spectral_power import OrdinaryPower
 from .survival import Survival, SurvivalChange
 from .transmission_moments import TransmissionMoments
 
@@ -60,6 +61,11 @@ def label(index, groups):
 
 
 def observation(plan, selection, row):
+    if plan.experiment == "spectra":
+        if not row.valid:
+            return (), (row.reason,)
+        return (OrdinaryPower.observe(row, plan, selection),), ()
+
     if plan.experiment == "states":
         if not row.valid:
             return (), (row.reason,)

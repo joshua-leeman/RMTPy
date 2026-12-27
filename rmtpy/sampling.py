@@ -35,6 +35,7 @@ class Assignment:
     worker: int
     indices: tuple[int, ...]
     attempt: str
+    coupled: str | None = None
 
 
 def ordered_indices(indices) -> tuple[int, ...]:
@@ -125,7 +126,9 @@ def _checksum(receipt: Receipt) -> str:
 
 def _worker(plan: Plan, assignment: Assignment) -> Receipt:
     work = None
-    if plan.experiment == "delays":
+    if assignment.coupled:
+        from .delay_adjustment import measure_pair
+    elif plan.experiment == "delays":
         from .families.delays import measure, workspace
 
         work = workspace(plan) if assignment.indices else None
@@ -146,11 +149,11 @@ def _worker(plan: Plan, assignment: Assignment) -> Receipt:
     start = perf_counter_ns()
     observations = []
     for index in assignment.indices:
-        observations.append(
-            measure(
-                draw(plan.sequence, index=index, frame=frame), plan=plan, workspace=work
-            )
-        )
+        sample = draw(plan.sequence, index=index, frame=frame)
+        if assignment.coupled:
+            observations.extend(measure_pair(plan, assignment.coupled, sample))
+        else:
+            observations.append(measure(sample, plan=plan, workspace=work))
     receipt = Receipt(
         worker=assignment.worker,
         indices=assignment.indices,

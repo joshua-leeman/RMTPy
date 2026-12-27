@@ -69,8 +69,10 @@ def _equal_energy(prediction, energies, pairs, settings, values, details):
         details["axes"][name] = ["branch", "energy", "pair"]
 
 
-def predict(run, *, law, opening, energies=None, zero_gap=False, **accuracy):
-    plan = run.plan
+def calculate(
+    plan, *, law, opening, energies=None, zero_gap=False, pairs=None, **accuracy
+):
+    pairs = plan.pairs if pairs is None else tuple(map(tuple, pairs))
     if type(opening) is not int or not 0 <= opening < len(plan.multipliers):
         raise ValueError("Select a physical opening by position")
     if type(zero_gap) is not bool or (accuracy and not zero_gap):
@@ -122,7 +124,7 @@ def predict(run, *, law, opening, energies=None, zero_gap=False, **accuracy):
         reference_model=law,
         contact_digest=digest(plan.contacts.record),
         labels=plan.contacts.labels,
-        pairs=plan.pairs,
+        pairs=pairs,
         level_count=plan.dimension,
         multiplicity=plan.generation.multiplicity,
         spacing_reference="ensemble weight pdf at each probe",
@@ -148,7 +150,17 @@ def predict(run, *, law, opening, energies=None, zero_gap=False, **accuracy):
         ),
     )
     if zero_gap:
-        _equal_energy(theory, probes, plan.pairs, defaults | accuracy, values, details)
+        _equal_energy(theory, probes, pairs, defaults | accuracy, values, details)
+    return values, details, probes
+
+
+def predict(run, *, law, opening, energies=None, zero_gap=False, **accuracy):
+    plan = run.plan
+    if "pairs" in accuracy:
+        raise ValueError("Use measured channel pairs")
+    values, details, probes = calculate(
+        plan, law=law, opening=opening, energies=energies, zero_gap=zero_gap, **accuracy
+    )
     return TransmissionResult(
         parent_id=run.id,
         membership=run.membership,

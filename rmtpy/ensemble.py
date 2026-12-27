@@ -4,13 +4,28 @@ import multiprocessing
 import os
 import re
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager, nullcontext
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from time import monotonic
+from time import monotonic, perf_counter
 
+from . import (
+    ensemble_grid,
+    ensemble_recovery,
+    ensemble_resources,
+    plans,
+    reduction,
+    sampling,
+    spectral_power,
+    survival,
+    transmission_moments,
+)
 from . import ensemble_store as storage
-from . import plans, reduction, sampling, survival, transmission_moments
+from . import precision as precision_requests
 from .draws import DrawError, draw_index, unsigned
+from .ensemble_recovery import read_checkpoint as _read_checkpoint
+from .ensemble_recovery import workspace as _workspace
 from .ensemble_store import encode, identity
 from .families import delays, transmission
 from .records import DelayPlan, SweepPlan, TransmissionPlan, environment
@@ -18,7 +33,15 @@ from .store import _allocation
 
 
 def _specification(
-    plan, count, direction, groups, system, channel=None, contrast=None, observable=None
+    plan,
+    count,
+    direction,
+    groups,
+    system,
+    channel=None,
+    contrast=None,
+    observable=None,
+    time=None,
 ):
     plans.validate_plan(plan)
     if type(count) is not int or draw_index(count) != count:
@@ -31,7 +54,30 @@ def _specification(
         and (channel is not None or contrast is not None)
     ):
         raise ValueError("Channel selection requires a transmission plan")
-    if change:
+    ordinary = type(observable) is str and observable == "ordinary"
+    if time is not None and not ordinary:
+        raise ValueError("Only complete ordinary power takes a separate physical time")
+    if ordinary:
+        if (
+            plan.experiment != "spectra"
+            or type(time) not in (int, float)
+            or not math.isfinite(time)
+            or any(x is not None for x in (direction, groups, channel, contrast))
+        ):
+            raise ValueError(
+                "Request complete ordinary power at one finite physical time"
+            )
+        selection = dict(
+            observable=observable,
+            time=float(time),
+            time_unit="1/E",
+            coordinate="raw",
+            window=None,
+        )
+        method = (
+            "mean squared complete trace divided by D², hbar=1, delete one Hamiltonian"
+        )
+    elif change:
         if (
             plan.experiment != "states"
             or len(plan.times) != 2
@@ -152,11 +198,15 @@ def _setting_counts(count, failures, settings):
     ]
 
 
-def _support(completed, groups, failures, *, channel_settings, states=False):
+def _support(
+    completed, groups, failures, *, channel_settings, states=False, spectra=False
+):
     if type(failures) is not list:
         raise ValueError("Invalid excluded indices")
     names = (
-        survival.REASONS
+        spectral_power.REASONS
+        if spectra
+        else survival.REASONS
         if states
         else transmission.REASONS
         if channel_settings or groups
@@ -193,6 +243,7 @@ def _validate_retries(retries, completed, count):
         stage, index = event
         if type(index) is not int or not (
             (stage == "draw" and 1 <= index <= min(completed + 1, count))
+            or (stage == "worker" and 1 <= index <= count)
             or (stage == "checkpoint" and 0 <= index <= completed)
             or (stage == "publication" and index == completed == count)
         ):
@@ -226,6 +277,21 @@ def _availability(values, status, sizes, paired):
 
 
 def validate_record(record):
+    if "precision" in record["metadata"]:
+        m = record["metadata"].copy()
+        details = m.pop("precision")
+        validate_record(dict(record, metadata=m))
+        if type(details) is not dict:
+            raise ValueError("Invalid precision report")
+        v = record["values"]
+        request = precision_requests.prepare(
+            ensemble_grid.restore_plan(m), m, details.get("request"), v
+        )
+        if encode(details) != encode(precision_requests.report(m, v, request)):
+            raise ValueError("Inconsistent precision evidence")
+        return
+    if record["metadata"].get("version") == 2:
+        return ensemble_grid.validate(record)
     m, v = record["metadata"], record["values"]
     plan = _allocation(dict(plan=m["plan"], indices=[], workers=1, attempt="")).plan
     groups, count = m["groups"], m["count"]
@@ -239,18 +305,28 @@ def validate_record(record):
         m.get("channel"),
         m.get("contrast"),
         observable=m.get("observable")
-        if m.get("observable") in ("sum_T", "survival", "delta_survival")
+        if m.get("observable") in ("sum_T", "survival", "delta_survival", "ordinary")
         else None,
+        time=m.get("time") if m.get("observable") == "ordinary" else None,
     )
     channel_settings = len(plan.multipliers) if isinstance(plan, TransmissionPlan) else 0
     states = plan.experiment == "states"
+    spectra = plan.experiment == "spectra"
     sizes = _support(
-        count, groups, m["failures"], channel_settings=channel_settings, states=states
+        count,
+        groups,
+        m["failures"],
+        channel_settings=channel_settings,
+        states=states,
+        spectra=spectra,
     )
     if states:
         spec.update(survival.validate(plan, m, v, sum(sizes)))
     _validate_retries(m["retries"], count, count)
     fields = {"estimate", "se"}
+    if spectra:
+        fields.add("deficit")
+        spec.update(spectral_power.validate(plan, m, v, sum(sizes)))
     if spec.get("observable") == "sum_T":
         outside = transmission_moments.outside_sum_range(v, plan.contacts.channels)
         if outside:
@@ -277,6 +353,7 @@ def validate_record(record):
         or (v["se"] is not None and v["se"] < 0)
         or (
             not states
+            and not spectra
             and not (
                 m["status"]
                 == transmission_moments.status(
@@ -302,14 +379,33 @@ class Contribution:
 
     def digest(self):
         return identity(
-            [self.work, self.index, [x.record() for x in self.slots], self.reasons]
+            [
+                self.work,
+                self.index,
+                [
+                    x.single_record()
+                    if isinstance(x, transmission_moments.TransmissionMoments)
+                    else x.record()
+                    for x in self.slots
+                ],
+                self.reasons,
+            ]
         )
 
 
 def _measure(plan, selection, work, index, system):
-    assignment = sampling.Assignment(0, (index,), work)
+    if threads := os.environ.get("RMTPY_ENSEMBLE_THREADS"):
+        from .ensemble_execution import ensure_threads
+
+        ensure_threads(int(threads))
+    coupled = None
+    if plan.experiment == "delays" and isinstance(selection, dict):
+        coupled = ensemble_grid.family(plan).role(selection, index)
+    assignment = sampling.Assignment(0, (index,), work, coupled)
     receipt = sampling._worker(plan, assignment)
-    (row,) = receipt.observations
+    if len(receipt.observations) != (2 if coupled == "joint" else 1):
+        raise ValueError("Wrong number of observations in worker receipt")
+    row = receipt.observations[0]
     if (
         receipt.worker != assignment.worker
         or receipt.plan_id != plan.id
@@ -320,6 +416,8 @@ def _measure(plan, selection, work, index, system):
         or receipt.checksum != sampling._checksum(receipt)
     ):
         raise ValueError("Mismatched worker receipt")
+    if isinstance(selection, dict):
+        return receipt
     sampling._validate_observation(plan, row)
     return Contribution(work, index, *reduction.observation(plan, selection, row))
 
@@ -328,10 +426,12 @@ class Reduction:
     def __init__(self, spec):
         self.work = identity(spec)
         self.count = spec["count"]
+        self.waiting = {}
         self.completed = 0
         self.failures = []
         self.retries = []
         self.groups = spec["groups"]
+        self.spectra = spec.get("observable") == "ordinary"
         self.states = spec.get("observable") in ("survival", "delta_survival")
         self.channel_settings = (
             len(spec["plan"]["multipliers"])
@@ -339,12 +439,14 @@ class Reduction:
             else 0
         )
         self.channels = len(spec["channels"]) if "channels" in spec else None
-        if self.states:
+        if self.states or self.spectra:
             self.plan = _allocation(
                 dict(plan=spec["plan"], indices=[], workers=1, attempt="")
             ).plan
             self.statistic = (
-                survival.SurvivalChange
+                spectral_power.OrdinaryPower
+                if self.spectra
+                else survival.SurvivalChange
                 if spec["observable"] == "delta_survival"
                 else survival.Survival
             )
@@ -358,10 +460,29 @@ class Reduction:
         self.moments = [(empty,) * (6 if self.groups else 1)] * (self.groups or 1)
         self.last = None
 
-    def accept(self, receipt):
+    def validate(self, receipt):
         i = receipt.index
-        if receipt.work != self.work or not 1 <= i <= self.count:
+        if receipt.work != self.work or type(i) is not int or not 1 <= i <= self.count:
             raise ValueError("Foreign contribution")
+        if receipt.reasons:
+            if receipt.slots:
+                raise ValueError("Failed measurement supplied values")
+            _support(
+                i,
+                None if not self.groups else 1,
+                [[i, list(receipt.reasons)]],
+                channel_settings=self.channel_settings,
+                states=self.states,
+                spectra=self.spectra,
+            )
+        elif len(receipt.slots) != len(self.moments[0]) or any(
+            x.count != 1 for x in receipt.slots
+        ):
+            raise ValueError("One Hamiltonian per receipt")
+
+    def accept(self, receipt):
+        self.validate(receipt)
+        i = receipt.index
         signature = receipt.digest()
         if i == self.completed and self.last == signature:
             return
@@ -369,12 +490,8 @@ class Reduction:
             raise ValueError("Conflicting or out-of-order receipt")
         j = reduction.label(i, self.groups) if self.groups else 0
         if receipt.reasons:
-            if receipt.slots:
-                raise ValueError("Failed measurement supplied values")
             self.failures.append([i, list(receipt.reasons)])
         else:
-            if any(x.count != 1 for x in receipt.slots):
-                raise ValueError("One Hamiltonian per receipt")
             self.moments[j] = reduction.combine(self.moments[j], receipt.slots)
         self.completed, self.last = i, signature
 
@@ -387,6 +504,18 @@ class Reduction:
             retries=self.retries,
             moments=[[x.record() for x in group] for group in self.moments],
         )
+
+    def restore_slots(self, group):
+        if self.states or self.spectra:
+            return tuple(self.statistic.restore(record, self.plan) for record in group)
+        if self.channel_settings:
+            return tuple(
+                transmission_moments.TransmissionMoments.restore(
+                    record, channels=self.channels
+                )
+                for record in group
+            )
+        return tuple(map(reduction.Moment.restore, group))
 
     def restore(self, data):
         if type(data) is not dict or data.keys() != self.snapshot().keys():
@@ -408,20 +537,11 @@ class Reduction:
             data["failures"],
             channel_settings=self.channel_settings,
             states=self.states,
+            spectra=self.spectra,
         )
         moments = []
         for group, size in zip(data["moments"], sizes, strict=True):
-            if self.states:
-                row = tuple(self.statistic.restore(record, self.plan) for record in group)
-            elif self.channel_settings:
-                row = tuple(
-                    transmission_moments.TransmissionMoments.restore(
-                        record, channels=self.channels
-                    )
-                    for record in group
-                )
-            else:
-                row = tuple(map(reduction.Moment.restore, group))
+            row = self.restore_slots(group)
             if len(row) != len(self.moments[0]) or any(x.count != size for x in row):
                 raise ValueError("Checkpoint support mismatch")
             moments.append(row)
@@ -431,25 +551,17 @@ class Reduction:
             raise ValueError("Invalid checkpoint content")
 
 
-def _read_checkpoint(path):
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("A verified checkpoint is required")
-    envelope = json.loads(path.read_bytes())
-    if set(envelope) != {"state", "digest"} or envelope["digest"] != identity(
-        envelope["state"]
-    ):
-        raise ValueError("Checkpoint checksum mismatch")
-    return envelope["state"]
-
-
 def _checkpoint(state, space):
-    data = state.snapshot()
+    start = perf_counter()
+    data = ensemble_recovery.snapshot(state)
     path = space.work / "checkpoint.json"
     storage.write(
         path, encode(dict(state=data, digest=identity(data))), space, replace=True
     )
     if _read_checkpoint(path) != data:
         raise OSError("Checkpoint verification failed")
+    state.execution["checkpoints"] += 1
+    state.execution["checkpoint_seconds"] += perf_counter() - start
 
 
 def _retry_write(state, retries, stage, action):
@@ -464,107 +576,157 @@ def _retry_write(state, retries, stage, action):
                 raise
 
 
-@contextmanager
-def _workspace(scratch, store, state, space, resume, retries):
-    if scratch is None:
-        yield
-        return
-    import fcntl
-
-    root = storage.directory(scratch)
-    if root.is_relative_to(store) or store.is_relative_to(root) or root == root.cwd():
-        raise ValueError("Keep scratch separate from the store and working directory")
-    work = root / ("ensemble-" + state.work)
-    if not resume:
-        space.check(root, 4096, 3)
-        work.mkdir(mode=0o700)
-    if work.is_symlink() or not work.is_dir():
-        raise ValueError("Missing or unsafe recovery directory")
-    space.work = work
-    path = work / "checkpoint.json"
-    fd = os.open(work, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if resume:
-            state.restore(_read_checkpoint(path))
-        else:
-            _retry_write(state, retries, "checkpoint", lambda: _checkpoint(state, space))
-        yield
-        if _read_checkpoint(path) != state.snapshot():
-            raise ValueError("Checkpoint changed before cleanup")
-        path.unlink()
-        if not any(work.iterdir()):
-            work.rmdir()
-    finally:
-        os.close(fd)
+def checkpoint_policy(every, seconds, adaptive, scratch):
+    if every is not None:
+        every = draw_index(every)
+    if seconds is not None and (
+        type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0
+    ):
+        raise ValueError("Checkpoint seconds must be finite and positive")
+    if type(adaptive) is not bool:
+        raise ValueError("Select a boolean adaptive checkpoint policy")
+    if not scratch:
+        if every or seconds or adaptive:
+            raise ValueError("Specify an explicit scratch directory for checkpointing")
+    elif every is None and seconds is None:
+        every, seconds = 32, 30.0
+    if adaptive and (every is None or seconds is None):
+        raise ValueError("Specify count and elapsed loss limits for adaptive checkpoints")
+    return every, seconds, adaptive
 
 
-def _collect(plan, selection, state, workers, retries, extra, schedule, space, system):
-    every, seconds = schedule
-    pool = (
-        ProcessPoolExecutor(
-            max_workers=workers, mp_context=multiprocessing.get_context("spawn")
-        )
-        if workers > 1
-        else nullcontext()
-    )
+_executor = ContextVar("ensemble_executor", default=None)
+
+
+def _collect(
+    plan, selection, state, workers, retries, extra, schedule, space, system, report
+):
+    limit, seconds, adaptive = schedule
+    every = min(limit, workers) if adaptive else limit
     saved, start = state.completed, monotonic()
-    with pool as executor:
+    begin = perf_counter()
+    pool = None
+    executor = _executor.get()
+    buffered = set(state.waiting) if isinstance(state, Reduction) else set()
+
+    def preserve():
+        for index, item in state.waiting.items():
+            if ensemble_recovery.pack(item)["index"] != index:
+                raise ValueError("Mismatched draw index")
+            state.validate(item)
+        _retry_write(state, retries, "checkpoint", lambda: _checkpoint(state, space))
+        if isinstance(state, Reduction):
+            buffered.clear()
+            buffered.update(state.waiting)
+
+    with ExitStack() as pools:
         while state.completed < state.count:
             end = min(state.count, state.completed + workers)
             if every:
                 end = min(end, saved + every)
+            if buffered:
+                end = min(end, min(buffered))
             indices = range(state.completed + 1, end + 1)
-            tasks = (
-                {
-                    i: executor.submit(_measure, plan, selection, state.work, i, system)
-                    for i in indices
-                }
-                if executor
-                else {}
-            )
-            for index in indices:
-                for attempt in range(retries + 1):
+            missing = [i for i in indices if i not in state.waiting]
+            for attempt in range(retries + 1):
+                failures = {}
+                tasks = {}
+                if missing and pool is None and (workers > 1 or executor is not None):
+                    pool = pools.enter_context(
+                        executor(state)
+                        if executor is not None
+                        else ProcessPoolExecutor(
+                            max_workers=workers,
+                            mp_context=multiprocessing.get_context("spawn"),
+                        )
+                    )
+                for i in missing:
                     try:
-                        if executor:
-                            receipt = tasks[index].result()
-                        else:
-                            receipt = _measure(plan, selection, state.work, index, system)
-                        break
-                    except DrawError, OSError:
-                        state.retries.append(["draw", index])
-                        if attempt == retries or extra == 0:
-                            if space.work:
-                                _retry_write(
-                                    state,
-                                    retries,
-                                    "checkpoint",
-                                    lambda: _checkpoint(state, space),
-                                )
-                            raise
-                        if extra is not None:
-                            extra -= 1
-                        if executor:
-                            tasks[index] = executor.submit(
-                                _measure, plan, selection, state.work, index, system
+                        report["attempts"] += 1
+                        if pool:
+                            tasks[i] = pool.submit(
+                                _measure, plan, selection, state.work, i, system
                             )
-                if receipt.index != index:
-                    raise ValueError("Mismatched draw index")
-                state.accept(receipt)
+                        else:
+                            state.waiting[i] = _measure(
+                                plan, selection, state.work, i, system
+                            )
+                    except (BrokenProcessPool, DrawError, OSError) as error:
+                        failures[i] = error
+                for i, task in tasks.items():
+                    try:
+                        state.waiting[i] = task.result()
+                    except (BrokenProcessPool, DrawError, OSError) as error:
+                        failures[i] = error
+                if executor is not None and end == state.count and not failures:
+                    pools.close()
+                for i in indices:
+                    if i not in state.waiting:
+                        break
+                    receipt = state.waiting.pop(i)
+                    measured = (
+                        receipt.indices[0]
+                        if isinstance(selection, dict)
+                        else receipt.index
+                    )
+                    if measured != i:
+                        raise ValueError("Mismatched draw index")
+                    state.accept(receipt)
+                    if i in buffered and i < end:
+                        preserve()
+                if not failures:
+                    break
+                missing = sorted(failures)
+                for i in missing:
+                    state.retries.append(["worker" if workers > 1 else "draw", i])
+                exhausted = (
+                    attempt == retries or extra is not None and extra < len(missing)
+                )
+                lost = any(isinstance(e, BrokenProcessPool) for e in failures.values())
+                if space.work and (exhausted or lost):
+                    preserve()
+                if exhausted:
+                    raise failures[missing[0]]
+                if extra is not None:
+                    extra -= len(missing)
+                if lost:
+                    pools.close()
+                    pool = None
+                indices = range(state.completed + 1, end + 1)
+            if state.completed != end:
+                raise ValueError("Incomplete receipt batch")
             if space.work and (
                 end == state.count
+                or end in buffered
                 or (every and end - saved >= every)
                 or (seconds and monotonic() - start >= seconds)
             ):
+                before = perf_counter()
                 _retry_write(
                     state, retries, "checkpoint", lambda: _checkpoint(state, space)
                 )
-                saved, start = end, monotonic()
+                begin_next = perf_counter()
+                if adaptive:
+                    cost = (before - begin) / (end - saved)
+                    every = min(
+                        limit,
+                        max(
+                            workers,
+                            math.ceil(19 * (begin_next - before) / max(1e-12, cost)),
+                        ),
+                    )
+                    report["adaptive_count"] = every
+                buffered.discard(end)
+                saved, start, begin = end, monotonic(), begin_next
 
 
 def _publish_result(spec, state, space, store, values, support, retries):
     def proposal():
         metadata = dict(spec, **support, failures=state.failures, retries=state.retries)
+        if "precision" in spec:
+            metadata["precision"] = precision_requests.report(
+                metadata, values, spec["precision"]
+            )
         record = dict(metadata=metadata, values=values)
         validate_record(record)
         return encode(record)
@@ -595,6 +757,75 @@ def _publish_result(spec, state, space, store, values, support, retries):
             return replace(result, publication_events=tuple(events))
 
 
+def prepare(
+    plan,
+    *,
+    count,
+    scratch,
+    system,
+    memory=None,
+    direction=None,
+    groups=None,
+    channel=None,
+    contrast=None,
+    observable=None,
+    time=None,
+    statistic=None,
+    precision=None,
+):
+    grid = statistic is not None
+    if grid:
+        if scratch is None or any(
+            x is not None
+            for x in (time, observable, direction, groups, channel, contrast)
+        ):
+            raise ValueError(
+                "Supply explicit scratch and a self-contained grid statistic"
+            )
+        spec = ensemble_grid.specification(plan, count, statistic, dict(system))
+        selection = spec["statistic"]
+    else:
+        if isinstance(plan, SweepPlan):
+            direction = (0, 1) if direction is None else tuple(direction)
+            groups = 3 if groups is None else groups
+        if isinstance(plan, TransmissionPlan) and observable is None:
+            channel = 0 if channel is None else channel
+            if contrast is None and plan.multipliers == (0.5, 1.0):
+                contrast = (1, 0)
+        if (
+            type(observable) is str
+            and observable == "delta_survival"
+            and contrast is None
+        ):
+            contrast = (1, 0)
+        spec = _specification(
+            plan,
+            count,
+            direction,
+            groups,
+            dict(system),
+            channel,
+            contrast,
+            observable,
+            time,
+        )
+        selection = observable if observable is not None else direction
+        if spec.get("observable") == "ordinary":
+            selection = spec["time"]
+        if channel is not None:
+            selection = (channel, None if contrast is None else tuple(contrast))
+    if precision is not None:
+        if scratch is None:
+            raise ValueError("Specify explicit scratch for a precision request")
+        if grid:
+            ensemble_grid.check_memory(plan, spec, 1, memory)
+        spec["precision"] = precision_requests.prepare(
+            plan, spec, precision, memory=memory
+        )
+
+    return spec, selection
+
+
 def ensemble(
     plan,
     *,
@@ -605,6 +836,9 @@ def ensemble(
     channel=None,
     contrast=None,
     observable=None,
+    time=None,
+    statistic=None,
+    precision=None,
     workers=1,
     scratch=None,
     checkpoint_every=None,
@@ -614,23 +848,35 @@ def ensemble(
     max_bytes=None,
     max_inodes=None,
     max_attempts=None,
+    max_memory=None,
+    reserve=0.5,
+    adaptive=False,
+    retention="automatic",
 ):
-    if isinstance(plan, SweepPlan):
-        direction = (0, 1) if direction is None else tuple(direction)
-        groups = 3 if groups is None else groups
-    if isinstance(plan, TransmissionPlan) and observable is None:
-        channel = 0 if channel is None else channel
-        if contrast is None and plan.multipliers == (0.5, 1.0):
-            contrast = (1, 0)
-    if type(observable) is str and observable == "delta_survival" and contrast is None:
-        contrast = (1, 0)
     system = environment()
-    spec = _specification(
-        plan, count, direction, groups, dict(system), channel, contrast, observable
+    memory = ensemble_resources.memory_limit(max_memory, reserve)
+    spec, selection = prepare(
+        plan,
+        count=count,
+        scratch=scratch,
+        system=system,
+        memory=memory,
+        direction=direction,
+        groups=groups,
+        channel=channel,
+        contrast=contrast,
+        observable=observable,
+        time=time,
+        statistic=statistic,
+        precision=precision,
     )
-    selection = observable if observable is not None else direction
-    if channel is not None:
-        selection = (channel, None if contrast is None else tuple(contrast))
+    grid = statistic is not None
+    if (
+        retention not in ("automatic", "manual", "receipt")
+        or retention != "automatic"
+        and scratch is None
+    ):
+        raise ValueError("Choose automatic cleanup or manual retention with scratch")
     for name, limit in (
         ("max_bytes", max_bytes),
         ("max_inodes", max_inodes),
@@ -642,15 +888,10 @@ def ensemble(
     workers = min(count, unsigned(workers, bits=32, name="workers"))
     if not workers:
         raise ValueError("At least one worker is required")
-    if checkpoint_every is not None:
-        checkpoint_every = draw_index(checkpoint_every)
-    if checkpoint_seconds is not None and (
-        type(checkpoint_seconds) not in (int, float)
-        or not math.isfinite(checkpoint_seconds)
-        or checkpoint_seconds <= 0
-    ):
-        raise ValueError("Checkpoint seconds must be finite and positive")
-    if (checkpoint_every or checkpoint_seconds or resume) and scratch is None:
+    schedule = checkpoint_policy(
+        checkpoint_every, checkpoint_seconds, adaptive, scratch is not None
+    )
+    if resume and scratch is None:
         raise ValueError("Specify an explicit scratch directory for checkpointing")
     if not resume and max_attempts is not None and max_attempts < count:
         raise ValueError("Insufficient draw attempts in this allocation")
@@ -659,15 +900,68 @@ def ensemble(
     store = storage.directory(store)
     space = storage.Space(max_bytes, max_inodes)
     if not resume:
-        space.check(store, len(encode(spec)) + 256)
-    state = Reduction(spec)
-    with _workspace(scratch, store, state, space, resume, retries):
-        extra = None if max_attempts is None else max_attempts - (count - state.completed)
+        overhead = (
+            precision_requests.publication_bytes(spec["precision"])
+            if precision is not None
+            else 0
+        )
+        space.check(store, len(encode(spec)) + 256 + overhead, preflight=True)
+    if (
+        "precision" in spec
+        and 20 * precision_requests.publication_bytes(spec["precision"]) > memory
+    ):
+        raise MemoryError("Insufficient memory for the precision report")
+    if not grid and max_memory is None and reserve == 0.5:
+        active = 1 if resume else workers
+        if plan.experiment == "states":
+            survival.check_memory(plan, active, half_available=memory)
+        if plan.experiment == "spectra":
+            spectral_power.check_memory(plan, active, half_available=memory)
+    if (
+        not grid
+        and ensemble_resources.scalar_costs(plan, spec, 1 if resume else workers)[0]
+        > memory
+    ):
+        raise MemoryError("Insufficient memory for the simultaneous workers and reducer")
+    state = (
+        ensemble_grid.GridReduction(spec, plan, memory=memory)
+        if grid
+        else Reduction(spec)
+    )
+    state.execution = dict(
+        attempts=0, checkpoints=0, checkpoint_seconds=0.0, policy=schedule
+    )
+    if grid:
+        state.check_memory(1 if resume else workers)
+        if plan.experiment == "delays":
+            state.summary.bind(statistic)
+
+    def initialize():
+        _retry_write(state, retries, "checkpoint", lambda: _checkpoint(state, space))
+
+    with _workspace(
+        scratch, store, state, space, resume, retention, initialize
+    ) as finished:
+        if finished is not None:
+            state.execution.update(
+                reused=count, peak_bytes=space.peak_bytes, peak_inodes=space.peak_inodes
+            )
+            return replace(finished, execution=state.execution)
+        missing = count - state.completed - len(state.waiting)
+        state.execution["reused"] = count - missing
+        extra = None if max_attempts is None else max_attempts - missing
         if extra is not None and extra < 0:
             raise ValueError("Insufficient draw attempts in this allocation")
+        if grid and state.completed < count:
+            state.check_capacity(workers, space, store)
         if state.completed < count:
-            if state.states:
-                survival.check_memory(plan, workers)
+            if (
+                resume
+                and not grid
+                and workers > 1
+                and ensemble_resources.scalar_costs(plan, spec, workers)[0] > memory
+            ):
+                raise MemoryError("Insufficient memory for resumed workers")
             _collect(
                 plan,
                 selection,
@@ -675,11 +969,20 @@ def ensemble(
                 workers,
                 retries,
                 extra,
-                (checkpoint_every, checkpoint_seconds),
+                schedule,
                 space,
                 system,
+                state.execution,
             )
-        if spec.get("observable") == "delta_survival":
+            if grid and state.projected:
+                state.second_pass(
+                    lambda: _read_checkpoint(space.work / "checkpoint.json")
+                )
+        if grid:
+            values, support = state.estimates(store)
+        elif state.spectra:
+            values, support = state.moments[0][0].estimates(plan, spec["time"])
+        elif spec.get("observable") == "delta_survival":
             values, support = state.moments[0][0].estimates(plan, spec["contrast"])
         elif state.states:
             values, support = state.moments[0][0].estimates(plan)
@@ -697,4 +1000,7 @@ def ensemble(
         else:
             values, support = reduction.estimates(state.moments)
 
-        return _publish_result(spec, state, space, store, values, support, retries)
+        result = _publish_result(spec, state, space, store, values, support, retries)
+        space.published = result
+    state.execution.update(peak_bytes=space.peak_bytes, peak_inodes=space.peak_inodes)
+    return replace(result, execution=state.execution)

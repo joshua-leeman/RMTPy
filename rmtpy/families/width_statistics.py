@@ -1,12 +1,12 @@
 from collections import Counter
 from fractions import Fraction
-from math import fsum
 
 import numpy as np
 import psutil
 
 from ..draws import unsigned
 from ..records import WidthResult
+from ..survival_moments import _root
 from ..theory import widths
 
 
@@ -79,10 +79,7 @@ def _restore_scale(value, exponent):
 
 
 def _average(terms, n):
-    try:
-        total = fsum(terms)
-    except OverflowError:
-        total = sum(map(Fraction, terms))
+    total = sum(map(Fraction, terms), Fraction())
     average = float(total / n)
     return np.nan if total and not average else average
 
@@ -113,17 +110,11 @@ def _summary(samples, paired=None):
 
 def _deleted_means(samples):
     n = len(samples)
-    shift = n.bit_length() if samples.max() > np.finfo(float).max / n else 0
-    with np.errstate(under="ignore"):
-        values = np.ldexp(samples, -shift) if shift else samples
-        before = np.r_[0.0, np.cumsum(values[:-1])]
-        after = np.r_[np.cumsum(values[:0:-1])[::-1], 0.0]
-        averages = (before + after) / (n - 1)
-    if shift:
-        averages = _restore_scale(averages, shift)
-        largest = np.argmax(samples)
-        averages[largest] = _average(np.delete(samples, largest), n - 1)
-    return averages
+    groups = samples.reshape(n, -1)
+    sums = [sum(map(Fraction, row), Fraction()) for row in groups]
+    total = sum(sums)
+    size = (n - 1) * groups.shape[1]
+    return np.array([float((total - x) / size) for x in sums])
 
 
 def _density(counts, n, edges):
@@ -156,12 +147,41 @@ def _jackknife(deletions, shape):
     return _restore_scale(np.sqrt((n - 1) / n) * norm, exponent)
 
 
-def _density_error(deleted_counts, edges):
+def _density_error(deleted_counts, edges, per_draw=1):
     shape = (len(edges) - 1,)
     if deleted_counts is None:
         return np.full(shape, np.nan)
-    count_error = _jackknife(deleted_counts, shape)
-    return _density(count_error, len(deleted_counts) - 1, edges)
+    n = len(deleted_counts)
+    errors = []
+    for column, width in zip(deleted_counts.T, np.diff(edges), strict=True):
+        counts = list(map(int, column))
+        centered = n * sum(x * x for x in counts) - sum(counts) ** 2
+        variance = Fraction(centered, n**2 * (n - 1) * per_draw**2)
+        error = _root(variance / Fraction(width) ** 2)
+        errors.append(np.nan if error is None else error)
+    return np.array(errors)
+
+
+def _residual_error(counts, edges, predictions, per_draw=1):
+    if counts is None:
+        return np.full(len(edges) - 1, np.nan)
+    n = len(counts)
+    errors = []
+    for col, w, ref in zip(
+        counts.T,
+        np.diff(edges),
+        np.broadcast_to(predictions, counts.shape).T,
+        strict=True,
+    ):
+        if not np.isfinite(ref).all():
+            errors.append(np.nan)
+            continue
+        denominator = Fraction(w) * (n - 1) * per_draw
+        y = [int(x) / denominator - Fraction(p) for x, p in zip(col, ref, strict=True)]
+        variance = (n * sum(z * z for z in y) - sum(y) ** 2) * (n - 1) / n**2
+        error = _root(variance)
+        errors.append(np.nan if error is None else error)
+    return np.array(errors)
 
 
 def _distribution(samples, edges, scale):
@@ -306,7 +326,7 @@ def predict(run, *, model, reference):
     details["theory"] = theory
     estimate = result["values"]
     prediction = np.full(len(edges) - 1, np.nan)
-    replicas = residuals = None
+    replicas = None
     fixed = details["scale"] != "mean"
     if theory["reason"] == "ok" and (fixed or details["reason"] == "ok"):
         prediction = widths.density(edges, details["divisor"], theory)
@@ -314,7 +334,6 @@ def predict(run, *, model, reference):
             replicas = (
                 prediction[None, :] if fixed else widths.density(edges, scales, theory)
             )
-            residuals = _density(deleted, len(deleted) - 1, edges) - replicas
     prediction_error = _jackknife(replicas, prediction.shape)
     if fixed and theory["reason"] == "ok":
         prediction_error.fill(0)
@@ -322,7 +341,9 @@ def predict(run, *, model, reference):
         density=prediction,
         density_se=prediction_error,
         difference=estimate["density"] - prediction,
-        difference_se=_jackknife(residuals, prediction.shape),
+        difference_se=_residual_error(deleted, edges, replicas)
+        if replicas is not None
+        else np.full_like(prediction, np.nan),
         scale_se=estimate["scale_se"],
     )
     return WidthResult(**result, kind="prediction", method=law)

@@ -110,6 +110,10 @@ def _adjust(data, T):
 
 
 def modes(Q, *, transmission=None, incident=None, basis=None):
+    return _modes(Q, transmission=transmission, incident=incident, basis=basis)
+
+
+def _modes(Q, *, transmission=None, incident=None, basis=None, vectors=False):
     matrix = coordinates(Q, hamiltonian=True).astype(complex)
     if (
         matrix.ndim != 2
@@ -121,7 +125,7 @@ def modes(Q, *, transmission=None, incident=None, basis=None):
     T = None if transmission is None else coordinates(transmission).astype(float)
     if T is not None and (T.shape != (n,) or np.any((T < 0) | (T > 1))):
         raise ValueError("Require one probability or NaN in each physical channel")
-    vectors = (
+    vectors = vectors or (
         incident is not None
         or basis is not None
         or (T is not None and np.isfinite(T).all() and not np.all(T[0] == T))
@@ -278,7 +282,7 @@ def _incident_weights(data):
     return np.where(complete[..., None] & outcomes, probabilities, np.nan)
 
 
-def _distribution(run, data, details, *, incident, transmission, model, spacing):
+def samples(run, data, details, *, incident, transmission, model, spacing):
     plan = run.plan
     observable = details["observable"]
     adjusted = observable == "adjusted"
@@ -352,9 +356,22 @@ def _distribution(run, data, details, *, incident, transmission, model, spacing)
     details.update(mapping)
     data.update(cdf, samples=samples, sample_weight=weights, draw_reference=refs)
     data["mapping_failed"] = eligible & ~np.isfinite(samples)
+    return samples, weights, refs, source
+
+
+def _distribution(run, data, details, *, incident, transmission, model, spacing):
+    mapped, weights, refs, source = samples(
+        run,
+        data,
+        details,
+        incident=incident,
+        transmission=transmission,
+        model=model,
+        spacing=spacing,
+    )
     data.update(
         inference.distribution(
-            samples,
+            mapped,
             weights,
             data["edges"],
             refs,
@@ -363,7 +380,9 @@ def _distribution(run, data, details, *, incident, transmission, model, spacing)
             fixed=source != "measured" and details["coordinate"] != "fit",
         )
     )
-    data["rejected"] = n * samples.shape[-1] - data["draw_retained"].sum(axis=0)
+    data["rejected"] = len(run.rows) * mapped.shape[-1] - data["draw_retained"].sum(
+        axis=0
+    )
     data["retained"] = np.count_nonzero(data["draw_weight"] > 0, axis=0)
 
 

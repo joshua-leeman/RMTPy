@@ -190,8 +190,8 @@ def _bulk(values, details, *, dyson_index, accuracy):
     values["F"] = np.repeat(estimates[:, None], len(details["directions"]), axis=1)
 
 
-def predict(
-    run,
+def calculate(
+    plan,
     *,
     law,
     branch,
@@ -205,7 +205,6 @@ def predict(
 ):
     from ..plans import require_slots
 
-    plan = run.plan
     kind = plan.experiment if kind is None else kind
     enhancement = kind == "enhancement"
     if kind not in ("correlations", "enhancement") or branch not in (
@@ -332,15 +331,45 @@ def predict(
     }
     for key in values:
         units.setdefault(key, "1")
+    return values, details, strengths if enhancement else requested
+
+
+def predict(
+    run,
+    *,
+    law,
+    branch,
+    kind=None,
+    gaps=None,
+    multipliers=None,
+    pairs=None,
+    directions=None,
+    dyson_index=None,
+    **accuracy,
+):
+    plan = run.plan
+    kind = plan.experiment if kind is None else kind
+    values, details, times = calculate(
+        plan,
+        law=law,
+        branch=branch,
+        kind=kind,
+        gaps=gaps,
+        multipliers=multipliers,
+        pairs=pairs,
+        directions=directions,
+        dyson_index=dyson_index,
+        **accuracy,
+    )
     return SweepResult(
         parent_id=run.id,
         membership=run.membership,
         generation=plan.generation,
         retained=int(run.valid.sum()),
-        times=strengths if enhancement else requested,
+        times=times,
         kind=kind + "_prediction",
         method=branch,
         details=details,
         values=values,
-        time_unit="multiplier" if enhancement else plan.units,
+        time_unit="multiplier" if kind == "enhancement" else plan.units,
     )

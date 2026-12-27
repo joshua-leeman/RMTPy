@@ -189,6 +189,13 @@ class DelayPlan(ContactPlan):
         return None
 
     @property
+    def widened(self):
+        return self.generation.precision == "float32" and self.generation.law not in (
+            "Poisson",
+            "fixed",
+        )
+
+    @property
     def packed_shape(self):
         return len(self.multipliers), len(self.energies), self.contacts.channels**2
 
@@ -208,7 +215,7 @@ class DelayPlan(ContactPlan):
     def measurement_id(self):
         return digest(
             dict(
-                method="wigner-smith-v1",
+                method="wigner-smith-wide-v2" if self.widened else "wigner-smith-v1",
                 spectrum=super().measurement_id,
                 contacts=self.contact_record,
                 multipliers=self.multipliers,

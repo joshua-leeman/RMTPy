@@ -171,10 +171,10 @@ def _block_diagnostics(mapped, g, times, precision):
                 largest_split=split,
                 minimum_interblock_gap=gap,
                 unresolved=gap is not None and gap <= split,
-                split_phase=split * latest,
+                split_phase=split * latest if np.isfinite(split * latest) else None,
                 phase_per_relative_epsilon=float(np.abs(x).max())
-                * latest
-                * float(np.finfo(precision).eps),
+                * float(np.finfo(precision).eps)
+                * latest,
             )
         )
     return evidence
@@ -281,7 +281,9 @@ def _qualify_phases(rows, mapped, arguments, details, series, extra):
     )
 
 
-def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
+def estimate(
+    rows: Run, *, statistic, uncertainty: str, changes=None, tile_limit=128
+) -> Estimate:
     if (
         statistic.get("kind") != "power"
         or uncertainty != "delete_draw"
@@ -324,10 +326,19 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
         position = list(mapped).index(single)
     bytes_per_time = 768 * len(mapped) + 128 * d
     tile_size = min(
-        128, (psutil.virtual_memory().available - grid_bytes) // bytes_per_time
+        min(tile_limit, 128),
+        (psutil.virtual_memory().available - grid_bytes) // bytes_per_time,
     )
     if tile_size < 1:
         raise MemoryError("Insufficient room for spectral inference")
+    unresolved = phase_diagnostics(
+        [rows.rows[index] for index in mapped],
+        times=arguments,
+        generation=generation,
+        levels=None if coordinate == "raw" else mapped.values(),
+    )["phase_unresolved"]
+    safe_times = np.where(unresolved, 0.0, times)
+    safe_arguments = np.where(unresolved, 0.0, arguments)
     for start in range(0, len(times), tile_size):
         tile = slice(start, start + tile_size)
         amplitudes = np.empty((len(mapped), times[tile].size), dtype=np.complex128)
@@ -339,10 +350,10 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
             deficits = np.empty_like(powers)
             for i, x in enumerate(mapped.values()):
                 increments[i], _ = trace_increment(
-                    x, arguments=arguments[tile], origin=origin, window=None
+                    x, arguments=safe_arguments[tile], origin=origin, window=None
                 )
                 amplitudes[i], powers[i], deficits[i] = complete_power(
-                    x, times=times[tile], multiplicity=g
+                    x, times=safe_times[tile], multiplicity=g
                 )
             complete_rows = powers, deficits
             if mapped:
@@ -350,13 +361,18 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
         else:
             for i, x in enumerate(mapped.values()):
                 increments[i], window_deficits[i] = trace_increment(
-                    x, arguments=arguments[tile], origin=origin, window=windows[i]
+                    x, arguments=safe_arguments[tile], origin=origin, window=windows[i]
                 )
                 amplitudes[i] = trace_amplitude(
-                    x, times=times[tile], window=windows[i], multiplicity=g, widths=None
+                    x,
+                    times=safe_times[tile],
+                    window=windows[i],
+                    multiplicity=g,
+                    widths=None,
                 )
             if norm:
                 powers = np.abs(amplitudes * factors[:, None]) ** 2 / norm
+        tile_changes = {} if changes is not None else None
         power = estimate_power(
             amplitudes,
             dimension=d,
@@ -366,7 +382,25 @@ def estimate(rows: Run, *, statistic, uncertainty: str) -> Estimate:
             complete_rows=complete_rows,
             increments=increments,
             window_deficits=window_deficits,
+            changes=tile_changes,
         )
+        if changes is not None:
+            for grid_position in changes:
+                j = grid_position - start
+                if 0 <= j < times[tile].size:
+                    selected = {
+                        name: delta[:, j].copy()
+                        for name, delta in tile_changes.items()
+                        if name not in ("plateau", "offset")
+                    }
+                    if "plateau" in tile_changes:
+                        for key in ("plateau", "offset"):
+                            selected[key] = float(tile_changes[key][0, j])
+                    if selected and windows is not None:
+                        selected["dephasing"] = float(
+                            (factors**2 @ window_deficits[:, j]) / (norm * len(mapped))
+                        )
+                    changes[grid_position] = selected
         for name, values in series.items():
             values[tile] = getattr(power, name)
         if norm:

@@ -325,14 +325,20 @@ def measure(draw: Draw, *, plan, workspace=None) -> Observation:
         raise ValueError("Expected a delay plan")
     check_input(draw, plan)
     H = draw.matrix
-    scale = float(np.abs(H).max())
     reduced = plan.route == "auto"
     origin = _common_origin(plan)
-    matrix = H.copy(order="F")
+    dtype = np.result_type(H.dtype, np.float64) if plan.widened else H.dtype
+    matrix = H.astype(dtype, order="F")
     if origin:
         matrix[np.diag_indices(len(H))] -= origin
     solved = solves.eigensystem(matrix, vectors=reduced)
     del matrix
+    return _observation(draw, plan, workspace, solved, origin)
+
+
+def _observation(draw, plan, workspace, solved, origin):
+    H = draw.matrix
+    scale = float(np.abs(H).max())
     packed = np.full(plan.packed_shape, np.nan)
     evidence = np.full(plan.evidence_shape, np.nan)
     levels = np.full(plan.dimension, np.nan)
@@ -342,9 +348,14 @@ def measure(draw: Draw, *, plan, workspace=None) -> Observation:
             projected = None
             if plan.route == "auto":
                 with np.errstate(over="raise", invalid="raise"):
-                    projected = contacts.project(solved.vectors, plan.contacts).astype(
-                        complex, copy=False
-                    )
+                    if plan.widened:
+                        projected = solved.vectors.conj().T @ plan.contacts.matrix.astype(
+                            complex
+                        )
+                    else:
+                        projected = contacts.project(
+                            solved.vectors, plan.contacts
+                        ).astype(complex, copy=False)
         except FloatingPointError:
             reason = "projection"
         else:

@@ -99,9 +99,24 @@ def local_widths(ensemble, centers, widths, *, scale=None):
         normalized = (
             widths[valid] * (ensemble.dimension * density[valid]) / divisor[valid]
         )
-    if not np.all(np.isfinite(normalized)):
-        raise FloatingPointError("Unrepresentable normalized pole width")
-    return normalized, valid
+    lost = (widths[valid] > 0) & (
+        (normalized < np.finfo(float).tiny)
+        | ~np.isfinite(normalized)
+        | (widths[valid] * density[valid] < np.finfo(float).tiny)
+    )
+    indices = np.flatnonzero(valid)
+    for i in np.flatnonzero(lost):
+        k = indices[i]
+        exact = (
+            Fraction(widths[k])
+            * ensemble.dimension
+            * Fraction(density[k])
+            / Fraction(divisor[k])
+        )
+        normalized[i] = _representable(exact)
+    keep = np.isfinite(normalized)
+    valid[indices[~keep]] = False
+    return normalized[keep], valid
 
 
 def normalization_for(run, index, identifier):
@@ -254,6 +269,20 @@ def histogram(
     )
 
 
+def _complex_bins(p, ensemble, x, y):
+    widths, valid = local_widths(ensemble, p.poles.real, p.widths)
+    centers = p.poles.real[valid] / ensemble.spectral_radius
+    inside = (centers >= x[0]) & (centers <= x[-1])
+    detail = dict(
+        excluded_values=int((~valid).sum()),
+        zero_width_count=int((inside & (widths == 0)).sum()),
+        outside_centers=int((~inside).sum()),
+        underflow=int((inside & (widths > 0) & (widths < y[0])).sum()),
+        overflow=int((inside & (widths > y[-1])).sum()),
+    )
+    return np.histogram2d(centers, widths, bins=(x, y))[0].astype(np.int64), detail
+
+
 def complex_histogram(run, *, opening, edges, width_edges):
     poles = select(run, opening)
     x = grid(edges, edges=True)
@@ -269,20 +298,20 @@ def complex_histogram(run, *, opening, edges, width_edges):
     zero = excluded = under = over = outside = 0
     for row, i in enumerate(positions):
         p = poles[i]
-        widths, valid = local_widths(ensemble, p.poles.real, p.widths)
-        centers = p.poles.real[valid] / ensemble.spectral_radius
-        excluded += int((~valid).sum())
-        inside = (centers >= x[0]) & (centers <= x[-1])
-        zero += int((inside & (widths == 0)).sum())
-        outside += int((~inside).sum())
-        under += int((inside & (widths > 0) & (widths < y[0])).sum())
-        over += int((inside & (widths > y[-1])).sum())
-        bins = np.histogram2d(centers, widths, bins=(x, y))[0].astype(np.int64)
+        bins, detail = _complex_bins(p, ensemble, x, y)
+        zero += detail["zero_width_count"]
+        excluded += detail["excluded_values"]
+        outside += detail["outside_centers"]
+        under += detail["underflow"]
+        over += detail["overflow"]
         occupied += bins
         totals[row] = bins @ representatives
         per_bin[row] = bins.sum(axis=1)
     mass = divide(occupied, occupied.sum())
     mean, error = ratio(totals, per_bin)
+    constant = np.count_nonzero(occupied, axis=1) == 1
+    mean[constant] = representatives[occupied[constant].argmax(axis=1)]
+    error[constant & np.isfinite(error)] = 0.0
     area = np.diff(x)[:, None] * np.diff(y)
     values = dict(
         edges=x,

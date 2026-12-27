@@ -1,10 +1,16 @@
 from . import ensemble_store, presentation, sampling
 from . import store as objects
+from .calibration import calibrate
 from .draws import Sequence, draw
 from .ensemble import ensemble
+from .ensemble_execution import execute_ensemble
+from .ensemble_planning import plan_ensemble
+from .ensemble_recovery import cleanup_ensemble
 from .ensemble_store import Comparison, EnsembleResult
 from .families import spectra
+from .intervals import test_performance, validate_intervals
 from .plans import EXPERIMENTS, capacity, plan
+from .precision import assess
 from .records import Result, Run, StagedSample
 from .sampling import sample
 from .store import check_reference, save
@@ -17,6 +23,13 @@ __all__ = [
     "draw",
     "sample",
     "ensemble",
+    "plan_ensemble",
+    "execute_ensemble",
+    "cleanup_ensemble",
+    "assess",
+    "calibrate",
+    "validate_intervals",
+    "test_performance",
     "continue_sequence",
     "save",
     "load",
@@ -62,11 +75,13 @@ def attach(run, result):
 
 def plot(estimate, *, predictions, axes, quantity=None, **settings):
     if isinstance(estimate, EnsembleResult):
-        if quantity is not None or settings:
+        if (quantity is not None and estimate.metadata.get("version") != 2) or settings:
             raise ValueError(
                 "Use the saved ensemble quantity. Other observables require a new run"
             )
-        return ensemble_store.plot(estimate, predictions=predictions, axes=axes)
+        return ensemble_store.plot(
+            estimate, predictions=predictions, axes=axes, quantity=quantity
+        )
     return presentation.plot(
         estimate, predictions=predictions, axes=axes, quantity=quantity, **settings
     )

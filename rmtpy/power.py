@@ -24,6 +24,9 @@ class Window:
     width: float = 1.0
     weight_change: float = 0.0
     scatter: float = 0.0
+    core: int = 0
+    total_offset: float = 0.0
+    power_offset: float = 0.0
 
 
 def window_spec(window):
@@ -105,7 +108,7 @@ def level_weights(levels, *, window, correction=None) -> Window:
         inside = (
             (x >= left) & (x <= right) if window["closed"] else (x > left) & (x < right)
         )
-        return Window(inside.astype(float), 0.0)
+        return Window(inside.astype(float), 0.0, core=int(inside.sum()))
     center, width = float(window["center"]), float(window["width"])
     if correction is not None and np.any(correction):
         resolved = [Fraction(a) + Fraction(b) for a, b in zip(x, correction, strict=True)]
@@ -127,9 +130,29 @@ def level_weights(levels, *, window, correction=None) -> Window:
             offset = -0.5 * scaled * scaled
     delta = np.expm1(logs)
     total = float(delta.sum())
-    delta -= total / len(x)
+    centered = delta - total / len(x)
+    scatter = float(centered @ centered)
+    weights = np.exp(logs)
+    tail = weights < 0.5
+    core = len(x) - int(tail.sum())
+    if core == len(x):
+        change = total
+        excess = -core * scatter
+    else:
+        changes = np.where(tail, weights, delta)
+        change = float(changes.sum())
+        excess = 2 * core * weights[tail].sum() + change**2 - core * (changes @ changes)
     return Window(
-        np.exp(logs), float(offset), pivot, center, width, total, float(delta @ delta)
+        weights,
+        float(offset),
+        pivot,
+        center,
+        width,
+        total,
+        scatter,
+        core,
+        change,
+        float(excess),
     )
 
 
@@ -217,6 +240,10 @@ def common_weights(windows):
 def phase_origin(levels):
     lo = min(x.min() for x in levels)
     hi = max(x.max() for x in levels)
+    if lo > 0 and all(x.min() == lo for x in levels):
+        return lo
+    if hi < 0 and all(x.max() == hi for x in levels):
+        return hi
     return 0.5 * lo + 0.5 * hi if lo > 0 or hi < 0 else 0.0
 
 
@@ -224,6 +251,10 @@ def _weight_changes(windows, factors, totals):
     if not windows or windows[0].pivot is None:
         return None
     d = len(windows[0].weights)
+    core = windows[0].core
+    if core and all(w.core == core for w in windows) and factors.min() > 0.5:
+        offsets = np.array([w.total_offset for w in windows])
+        return core * np.expm1(_scale_logs(windows)) + factors * offsets
     if totals.min() <= 0.5 * d:
         return None
     loss = np.array([w.weight_change for w in windows])
@@ -256,6 +287,7 @@ def estimate_power(
     complete_rows: tuple[np.ndarray, np.ndarray] | None = None,
     increments=None,
     window_deficits=None,
+    changes=None,
 ) -> Power:
     _check_blocks(dimension, multiplicity)
     if uncertainty != "delete_draw":
@@ -297,7 +329,11 @@ def estimate_power(
         windows=window,
         deletions=True,
         single=None,
+        coordinates=changes,
     )
+    if changes is not None:
+        for name in ("ordinary", "connected"):
+            changes[name] = summary.changes[name][:, 0]
     values = summary.values
     return Power(
         ordinary=values["ordinary"][0],
@@ -416,6 +452,14 @@ def paired_power(
     )
 
 
+def _cross_products(amplitudes, dominant):
+    others = amplitudes.sum(axis=0) - amplitudes
+    others[dominant] = amplitudes[:dominant].sum(axis=0) + amplitudes[dominant + 1 :].sum(
+        axis=0
+    )
+    return (amplitudes.conj() * others).real
+
+
 def _statistics(
     rows,
     *,
@@ -427,6 +471,7 @@ def _statistics(
     windows,
     deletions,
     single,
+    coordinates=None,
 ):
     n = len(rows)
     if windows is None:
@@ -446,20 +491,42 @@ def _statistics(
     variation = spread = powers
     weight_changes = _weight_changes(windows, factors, totals)
     values = dict(ordinary=ordinary)
+    residual = None
+    observations = {}
     if deficits is not None:
         scaled = deficits * factors[:, None, None] ** 2
         coherent = powers.sum(axis=0) > 0.5 * (totals @ totals)
         if windows is None:
             values["deficit"] = scaled.sum(axis=0) / denominator
             ordinary[coherent] = 1 - values["deficit"][coherent]
+        else:
+            core = windows[0].core
+            if core and all(w.core == core for w in windows):
+                offset = np.array([w.power_offset for w in windows])
+                residual = offset[:, None, None] - deficits
+            elif weight_changes is not None:
+                core = dimension
+                scatter = np.array([w.scatter for w in windows])
+                residual = -dimension * scatter[:, None, None] - deficits
+            if residual is not None:
+                variation = np.where(
+                    coherent, residual * factors[:, None, None] ** 2, powers
+                )
+                if coordinates is not None:
+                    coordinates["plateau"] = np.where(
+                        coherent, core / (dimension * multiplicity), 0.0
+                    )
+                    coordinates["offset"] = variation.sum(axis=0) / denominator
+            if coordinates is not None:
+                observations["dephasing"] = scaled
         if weight_changes is not None:
-            offset = weight_changes * (2 * dimension + weight_changes)
+            offset = weight_changes * (2 * core + weight_changes)
             spread = np.where(coherent, offset[:, None, None] - scaled, powers)
-            scatter = dimension * factors**2 * np.array([w.scatter for w in windows])
-            variation = np.where(coherent, -scatter[:, None, None] - scaled, powers)
         elif np.all(totals == totals[0]) and np.all(normalizers == normalizers[0]):
-            variation = spread = np.where(coherent, -scaled, powers)
-    observations = dict(ordinary=variation)
+            spread = np.where(coherent, -scaled, powers)
+            if residual is None:
+                variation = spread
+    observations["ordinary"] = variation
     if contrast is not None:
         observations["contrast"] = contrast * factors[:, None] ** 2
         values["contrast"] = observations["contrast"].sum(axis=0) / denominator
@@ -494,13 +561,24 @@ def _statistics(
                 rebuild.add(int(factors.argmax()))
             for i in rebuild:
                 remaining[i] = 1.0
+        sparse = bool(
+            rebuild
+            and windows[0].pivot is not None
+            and normalizers[dominant] > 0.75 * denominator
+        )
         for name, data in observations.items():
             shape = (n,) + (1,) * (data.ndim - 1)
             ratio = data.sum(axis=0) / denominator
             changes[name] = (
                 normalizers.reshape(shape) * ratio - data
             ) / remaining.reshape(shape)
-        if n > 2:
+        if sparse and n > 2:
+            products = _cross_products(amplitudes, dominant)
+            cross = products.sum(axis=0) / denominator
+            changes["connected"] = changes["ordinary"] - (
+                normalizers[:, None, None] * cross - 2 * products
+            ) / ((n - 2) * remaining[:, None, None])
+        elif n > 2:
             changes["connected"] = (
                 (n - 1) * normalizers[:, None, None] * plugin - n * fluctuations
             ) / ((n - 2) * remaining[:, None, None])
@@ -522,12 +600,35 @@ def _statistics(
                 deletions=False,
                 single=None,
             ).values
-            for name in observations:
-                changes[name][i] = reduced[name] - values[name]
+            scales, weights, _ = common_weights(retained)
+            norm = dimension * multiplicity * weights.sum()
+            squared = scales[:, None, None] ** 2
+            changes["ordinary"][i] = reduced["ordinary"] - ordinary
+            if residual is not None:
+                refit = (squared * residual[keep]).sum(axis=0) / norm
+                changes["ordinary"][i, coherent] = (
+                    refit - variation.sum(axis=0) / denominator
+                )[coherent]
+            if "dephasing" in observations:
+                changes["dephasing"][i] = (squared * deficits[keep]).sum(
+                    axis=0
+                ) / norm - scaled.sum(axis=0) / denominator
+            if contrast is not None:
+                changes["contrast"][i] = reduced["contrast"] - values["contrast"]
             if n > 2:
-                changes["connected"][i] = reduced["connected"] - plugin * (n - 1) / (
-                    n - 2
-                )
+                if sparse:
+                    pairs = _cross_products(
+                        rows[keep] * scales[:, None, None], int(weights.argmax())
+                    )
+                    changes["connected"][i] = changes["ordinary"][i] - (
+                        pairs.sum(axis=0) / norm - cross
+                    ) / (n - 2)
+                else:
+                    changes["connected"][i] = reduced["connected"] - plugin * (n - 1) / (
+                        n - 2
+                    )
+    if "dephasing" in changes:
+        coordinates["phase_changes"] = changes.pop("dephasing")[:, 0]
     for name, delta in changes.items():
         values[name + "_se"] = deletion_error(delta)
     if windows is None and deficits is not None:

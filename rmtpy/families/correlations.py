@@ -89,11 +89,13 @@ def _estimate(n, scales, moments):
 
 def _summary(x, y, *, groups):
     data = grouped.support(x, y, groups=groups)
+    totals = grouped.reductions(data["labels"], data["sizes"], _moments, x, y)
+    return summarize(data, totals)
+
+
+def summarize(data, totals):
     sizes = data["sizes"]
-    full, *others = (
-        _estimate(n, scales, values)
-        for n, scales, values in grouped.reductions(data["labels"], sizes, _moments, x, y)
-    )
+    full, *others = (_estimate(*row) for row in totals)
     for key in ("normal", "normal_plugin", "anomalous", "anomalous_plugin"):
         real, imag = (
             grouped.DeleteGroups(point, (row[key][i] for row in others), sizes)
