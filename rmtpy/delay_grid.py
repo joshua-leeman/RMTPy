@@ -391,6 +391,12 @@ class Cell:
 
 
 def _simple(plan, stat, packed):
+    """Return an exact numerator and divisor for one packed lossless Q.
+
+    The first C entries are physical diagonal delays in 1/E. trace denotes tr Q/C.
+    contrast denotes Q_aa−Q_bb for the ordered channel pair. The latter is distinct
+    from a paired change of opening.
+    """
     if stat["observable"] == "trace":
         c = plan.contacts.channels
         return sum(Fraction(x) for x in packed[:c]), c

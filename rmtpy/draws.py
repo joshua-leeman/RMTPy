@@ -84,6 +84,13 @@ def draw_index(index: int) -> int:
 
 @dataclass(frozen=True)
 class Sequence:
+    """Identify an indexed family of random inputs.
+
+    master_seed and stream are unsigned 128-bit integers. Draw from the bound
+    sequence on the returned plan. A positive index names one realization. Reusing
+    the same inputs across settings pairs the observations.
+    """
+
     master_seed: int
     _: KW_ONLY
     stream: int = 0
@@ -194,6 +201,17 @@ def _generator(words: tuple[int, ...]) -> np.random.Generator:
 def draw(
     sequence: Sequence, *, index: int, frame: bool = False, out: np.ndarray | None = None
 ) -> Draw:
+    """Construct one indexed input from a bound sequence.
+
+    Use a positive unsigned 64-bit index. Return a Draw with its input identity.
+    For generated matrices, optional out must own writable Fortran-contiguous D ×
+    D storage of the required dtype. The Draw references that buffer. Poisson
+    returns levels alone or, with frame=True, also an independent matrix whose
+    eigenvectors define the frame. Levels alone and a fixed delay matrix forbid
+    out. A fixed matrix admits only index 1.
+
+    Reject an unbound sequence, an inappropriate frame or an incompatible buffer.
+    """
     from .ensembles import MATRIX_BUILDERS
     from .plans import normal_scale
 

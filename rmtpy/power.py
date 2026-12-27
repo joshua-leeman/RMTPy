@@ -176,6 +176,15 @@ def _arguments(x, times, multiplicity, window):
 
 
 def complete_power(levels, *, times, multiplicity):
+    """Return the complete trace, ordinary power and its deficit on one level vector.
+
+    Include all D levels, including both members of each doublet. The Fourier
+    phase is −x t. Raw E uses physical t in 1/E. Mapped x uses its own conjugate
+    coordinate. multiplicity checks divisibility of D without rescaling time.
+
+    The power is |Z/D|². Near unity the centered phase deviations retain the small
+    deficit. Invalid block sizes and nonfinite phase products raise ValueError.
+    """
     phases = _arguments(levels, times, multiplicity, None)
     trace = np.exp(-1j * phases).sum(axis=1)
     ordinary = np.abs(trace / phases.shape[1]) ** 2
@@ -473,6 +482,18 @@ def _statistics(
     single,
     coordinates=None,
 ):
+    """Reduce aligned trace amplitudes with a shared normalization across draws.
+
+    Complete powers use D². A window uses phase −x t/g and denominator D g times
+    the retained mean of Σ w², with D counted before windowing. For a Gaussian, w =
+    exp(−(x−center)²/(2 width²)) in the chosen coordinate. Pool both sums before
+    dividing.
+
+    Ordinary power uses the mean squared modulus. Connected power uses the complex
+    sample variance with divisor n−1 where supported. Return PairedPower with
+    values and any requested deletion changes. Zero pooled weight is invalid. A
+    deletion may lose support even when the full estimate exists.
+    """
     n = len(rows)
     if windows is None:
         factors = np.ones(n)
@@ -482,6 +503,7 @@ def _statistics(
         factors, diagonal, _ = common_weights(windows)
         normalizers = dimension * multiplicity * diagonal
         totals = factors * np.array([w.weights.sum() for w in windows])
+    # Sum squared weights over the cohort before dividing, including in deletions.
     denominator = normalizers.sum()
     if not denominator > 0:
         raise ValueError("Require positive pooled squared weight")

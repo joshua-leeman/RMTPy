@@ -119,6 +119,16 @@ def _modal(q, model):
 
 
 def _adjust(rows, t, model):
+    """Compute transmission-adjusted time delays at one setting.
+
+    For mode j divide q_j by Σ_a |u_aj|² T_a in the diagonal model. The mean model
+    uses the arithmetic channel mean instead. Return values and flags indexed by
+    observation and mode. Missing T, unresolved mode dependence, a nonpositive
+    divisor or unrepresentable arithmetic can withhold a value.
+
+    This adjustment describes a model for means. It does not identify formation
+    events or their probability law.
+    """
     n = len(t)
     values = np.full((len(rows), n), np.nan)
     flags = np.zeros(values.shape, int)
@@ -133,6 +143,7 @@ def _adjust(rows, t, model):
                 sum(Fraction(w) * v for w, v in zip(weights, t, strict=True))
                 for weights in data["weights"]
             ]
+            # Require equal T across active channels in an unresolved group.
             for group in np.unique(data["group"][data["resolution"] != 0]):
                 mask = data["group"] == group
                 active = np.any(data["basis"][:, mask] != 0, axis=1)

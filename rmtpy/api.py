@@ -1,3 +1,12 @@
+"""Measure observables on indexed Hamiltonians and reopen their estimates.
+
+EXPERIMENTS lists the eight family names accepted by plan. Bind the physical
+preparation there. For a fixed number of realizations use ensemble with a
+store and, for grids, a separate scratch directory. Read estimates with their
+support and error status. Attach compatible predictions later without sampling
+again. Row analysis requires a separately saved sample.
+"""
+
 from . import ensemble_store, presentation, sampling
 from . import store as objects
 from .calibration import calibrate
@@ -54,12 +63,24 @@ def _verify_run(run):
 
 
 def load(id: str, *, store):
+    """Verify and return the object named by id in store.
+
+    An ensemble- ID retrieves a compact parent. A comparison- ID also resolves its
+    parent. Other IDs use the saved row store. Missing, damaged or incompatible
+    records fail validation. Reopening draws no new Hamiltonians.
+    """
     if isinstance(id, str) and id.startswith(("ensemble-", "comparison-")):
         return ensemble_store.load(id, store=store)
     return objects.load(id, store=store)
 
 
 def pool(runs):
+    """Combine compatible row samples into a staged union.
+
+    Accept saved runs or complete staged samples. Preserve parent IDs and original
+    indices. Reject overlapping inputs, incompatible preparations and compact
+    summaries. Save the returned sample separately if the union is to persist.
+    """
     pieces = tuple(runs)
     for piece in pieces:
         if isinstance(piece, EnsembleResult | Comparison):
@@ -68,12 +89,33 @@ def pool(runs):
 
 
 def attach(run, result):
+    """Publish one compatible calculation and return its saved ID.
+
+    Supply the verified numerical parent and a matching Comparison for compact data
+    or Result for retained rows. Publication checks the binding and leaves the
+    parent unchanged. If a write fails, reopen the parent and resolve any
+    conflicting evidence before retrying the same attachment.
+    """
     if isinstance(run, EnsembleResult):
         return ensemble_store.attach(run, result)
     return objects.attach(run, result)
 
 
 def plot(estimate, *, predictions, axes, quantity=None, **settings):
+    """Draw an estimate and compatible predictions on the supplied axes.
+
+    Pass an iterable of predictions, empty for data alone. For a compact grid name
+    the saved quantity explicitly. The default selects the first stored key.
+    Missing values leave gaps and finite descriptive errors give bars. Return the
+    artists on the compact path.
+
+    In a delay request, observable="adjusted" selects the transmission-adjusted
+    time delay. Identify the model and units when reporting the result.
+
+    A compact scalar takes no quantity. Additional display settings belong to
+    supported row displays. A mismatched prediction or unknown grid key is
+    rejected.
+    """
     if isinstance(estimate, EnsembleResult):
         if (quantity is not None and estimate.metadata.get("version") != 2) or settings:
             raise ValueError(
@@ -88,6 +130,18 @@ def plot(estimate, *, predictions, axes, quantity=None, **settings):
 
 
 def export(result, *, selection, destination, **settings):
+    """Write the selected data to a new destination.
+
+    Use selection='values_and_errors' for compact summaries or attached
+    comparisons. Grid CSV rows identify the parent, quantity, coordinate, units
+    and status. Measurement rows include support and descriptive SE where
+    available. Missing numeric entries are blank.
+
+    Compact value export returns None. selection='precision' returns the path for
+    a parent with a saved precision report. Compact exports reject existing files.
+    Use fresh paths for row exports too. A retained width result can overwrite its
+    destination. Available selections depend on the family.
+    """
     if isinstance(result, EnsembleResult | Comparison):
         if settings:
             raise ValueError("No additional settings for an ensemble result")
@@ -98,11 +152,25 @@ def export(result, *, selection, destination, **settings):
 
 
 def continue_sequence(run: Run, *, sequence: Sequence, count: int) -> StagedSample:
+    """Stage count additional draws after a named saved prefix.
+
+    Supply a Run and a sequence represented by exactly indices 1 through N in the
+    original environment. Return only the new staged suffix. A gap, foreign
+    sequence or changed environment prevents continuation. Compact checkpoint
+    recovery uses ensemble instead.
+    """
     _verify_run(run)
     return sampling.continue_sequence(run, sequence=sequence, count=count)
 
 
 def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
+    """Calculate an unsaved result from a verified row Run.
+
+    Choose a statistic dictionary supported by the measured fields. Use
+    uncertainty='delete_group' for ordered correlations and enhancement and
+    'delete_draw' for whole-Hamiltonian deletion where supported. References must
+    satisfy the family binding rules. Compact results cannot supply missing rows.
+    """
     _verify_run(run)
     if run.plan.experiment == "delays":
         from . import delay_results
@@ -177,6 +245,21 @@ def estimate(run: Run, *, statistic, uncertainty: str) -> Result:
 def predict(
     run: Run | EnsembleResult, *, model, reference: Run | None
 ) -> Result | Comparison:
+    """Build a compatible prediction without publishing it.
+
+    For a compact grid, pass a supported law and quantity in model and
+    reference=None. A fixed comparator must also identify its parent, units,
+    source and aligned values. Return a Comparison that can be attached
+    separately.
+
+    For a compact scalar use a fixed model with matching measurement_id, units and
+    selectors, a source and a finite value. An estimated compact reference needs a
+    suitable design at measurement time.
+
+    For a saved Run, supply the family model and any permitted saved calibration
+    Run. Return a row-based Result. Unsupported laws or mismatched references fail
+    independently of the numerical parent.
+    """
     if isinstance(run, EnsembleResult):
         return ensemble_store.predict(run, model=model, reference=reference)
     _verify_run(run)
@@ -232,6 +315,12 @@ def predict(
 
 
 def histogram(run: Run, **settings):
+    """Calculate a histogram from retained spectral or resonance data.
+
+    For spectra, supply edges to obtain a Histogram. For poles, choose an
+    observable, opening and edges to obtain a ResonanceResult. Compact parents and
+    unavailable coordinates cannot supply the required measurements.
+    """
     _verify_run(run)
     if run.plan.experiment == "resonances":
         from .families.pole_statistics import histogram
@@ -241,6 +330,12 @@ def histogram(run: Run, **settings):
 
 
 def coefficient_statistics(run: Run, **settings):
+    """Calculate coefficient summaries from a retained spectral or pole run.
+
+    For spectra, give degree and grid to obtain Coefficients. For a resonance
+    coefficient histogram, give opening, positive degree and edges to obtain a
+    ResonanceResult. Both paths require compatible retained measurements.
+    """
     _verify_run(run)
     if run.plan.experiment == "resonances":
         from .families.pole_statistics import histogram
@@ -259,6 +354,14 @@ def compare_transmission(
     prediction_id,
     transmission_opening,
 ):
+    """Attach a transmission overlay to a saved resonance run.
+
+    Supply the two row-run IDs and the transmission estimate and prediction IDs in
+    one store. Use zero-based opening positions. Match the generation law, signed
+    physical contacts, opening selections and energy coverage. Return the new
+    attachment ID. Incompatible or stale inputs fail. The series retain separate
+    errors.
+    """
     from .theory.resonances import compare_transmission
 
     return compare_transmission(

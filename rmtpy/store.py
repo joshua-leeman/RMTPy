@@ -936,6 +936,12 @@ def _publish(store: Path, manifest: dict, arrays: dict) -> str:
 
 
 def save(data: StagedSample, *, store) -> Run:
+    """Publish a validated row sample and reopen it as a Run.
+
+    Verify the allocations, receipts and ancestry. Saving a derived sample may also
+    copy its numerical parents into this store. Invalid or conflicting provenance
+    stops publication. This operation persists realization data.
+    """
     if not isinstance(data, StagedSample):
         raise TypeError("Save a complete numerical sample")
     _validate_for_publication(data)

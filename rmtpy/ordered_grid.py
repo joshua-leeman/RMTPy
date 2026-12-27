@@ -10,6 +10,16 @@ from .transmission_moments import scaled_components
 
 
 def _selection(plan, stat, key):
+    """Map ordered channel requests to measured amplitude slots.
+
+    For zero-based (a,b,c,d) use X=S_ab at the first endpoint and Y=S_cd at the
+    second. reverse swaps endpoints while preserving channel labels. Normal
+    covariance conjugates Y and anomalous covariance uses Y directly. Enhancement
+    needs the two diagonals and S_ab at the center.
+
+    Return the reduction module, moment degrees and ordered endpoint-slot
+    selections. The plan must already contain every requested slot.
+    """
     indices = {slot: i for i, slot in enumerate(plan.slots)}
     if key[0] == "center":
         return ordered, (1, 1, 2), [((0, i),) for i in range(len(indices))]
@@ -45,6 +55,7 @@ class Block:
         ]
 
     def accept(self, index, amplitudes):
+        # A missing observation must leave later Hamiltonians in their original groups.
         group = (index - 1) % self.groups
         d, components = scaled_components(
             amplitudes[i][j] for slots in self.slots for i, j in slots

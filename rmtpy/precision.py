@@ -493,6 +493,12 @@ def report(m, v, r, *, trial=False):
 
 
 def assess(result, *, precision):
+    """Evaluate a precision request against a verified compact parent.
+
+    Match quantity, zero-based positions and units to stored values. Return the
+    report without updating the parent. Missing support and unsupported interval
+    claims remain explicit. Unavailable fields or incompatible units are rejected.
+    """
     if not isinstance(result, EnsembleResult):
         raise ValueError("Select a compact numerical parent")
     verify(result)

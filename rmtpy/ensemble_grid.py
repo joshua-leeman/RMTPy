@@ -92,6 +92,14 @@ def finite(x):
 
 
 def series(x, point, se, retained, *, axis, units, status=None, se_status=None):
+    """Package one curve with separate point and uncertainty support.
+
+    Supply coordinates, aligned estimates, optional deletion errors and a
+    broadcastable retained count. Return a dictionary of lists with axis and
+    units. Nonfinite estimates and errors become None. A missing error can mean no
+    request, no support or an unsupported deletion. Preserve explicit family
+    statuses.
+    """
     values = list(map(finite, point))
     errors = list(map(finite, se)) if se is not None else [None] * len(values)
     counts = np.broadcast_to(retained, (len(values),)).tolist()
@@ -582,7 +590,16 @@ def plot(result, predictions, axes, quantity):
         and any(a < b for a, b in zip(x, x[1:], strict=False))
         and any(a > b for a, b in zip(x, x[1:], strict=False))
     )
-    artists = list(axes.plot(x, y, "." if unordered else ".-", label=key))
+    curve_label = key
+    if (
+        result.metadata["plan"]["experiment"] == "delays"
+        and result.metadata["statistic"]["observable"] == "adjusted"
+        and "_T_" not in key
+        and "_reference" not in key
+    ):
+        model = result.metadata["statistic"]["model"]
+        curve_label = f"Transmission-adjusted time delay\n({model}) · {key}"
+    artists = list(axes.plot(x, y, "." if unordered else ".-", label=curve_label))
     mask = np.isfinite(y) & np.isfinite(se)
     if mask.any():
         artists.append(

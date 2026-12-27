@@ -27,6 +27,12 @@ def local_spacing(generation, center):
 
 
 def endpoints(center, gaps, scale):
+    """Convert full signed gaps into physical separations and energy pairs.
+
+    Return the outer product of the setting scales with gaps and the corresponding
+    endpoints in the order center−Δ/2, center+Δ/2. The last axis indexes the two
+    endpoints. Reject overflow or any collapse of required distinct probes.
+    """
     with np.errstate(over="ignore", under="ignore"):
         physical = np.multiply.outer(scale, gaps)
         half = physical / 2

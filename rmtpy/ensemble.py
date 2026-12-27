@@ -853,6 +853,29 @@ def ensemble(
     adaptive=False,
     retention="automatic",
 ):
+    """Reduce count indexed Hamiltonians to a saved compact estimate.
+
+    Use indices 1 through count. Choose a self-contained statistic dictionary for
+    a grid, or the family’s scalar selectors. A grid or precision request requires
+    explicit scratch. Use existing writable directories with neither inside the
+    other. The working directory cannot itself be scratch.
+
+    The returned EnsembleResult carries id, metadata and values. Each grid
+    quantity has aligned x, estimate, se, retained, status and se_status vectors
+    plus axis and units. A missing error can accompany a usable estimate. See
+    metadata for the requested count and failures. Errors describe variation under
+    the recorded deletion method.
+
+    With scratch, the default thresholds are 32 draws or 30 seconds. Elapsed time
+    is checked between batches. resume=True requires matching work. retries counts
+    additional tries within limits. A scientific refusal stays with its input.
+    Check the execution ledger separately from point support.
+
+    After verification, automatic retention releases the checkpoint and receipt.
+    The receipt policy keeps completion evidence and manual keeps the completed
+    checkpoint as well. Invalid selectors, insufficient capacity and conflicting
+    checkpoints stop the request. Preserve unfinished work and recovery fragments.
+    """
     system = environment()
     memory = ensemble_resources.memory_limit(max_memory, reserve)
     spec, selection = prepare(

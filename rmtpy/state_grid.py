@@ -65,6 +65,17 @@ def _selection(data, count):
 
 
 def request(plan, count, statistic):
+    """Validate a population statistic and return its normalized selections.
+
+    Use kind='populations'. Each pair [i, j] in contrasts requests survival at
+    time position i minus survival at position j. Both positions are zero-based
+    and distinct. The output delta_survival follows pair order. With a law, the
+    separate contrast curve compares observed and predicted survival.
+
+    states and reference select one-based Hamiltonian indices for measured or
+    fixed calibration. Their union must cover the request. An unsupported frame,
+    benchmark or incomplete design is rejected.
+    """
     d = statistic.copy()
     kind = d.pop("kind", None)
     law = d.pop("law", None)

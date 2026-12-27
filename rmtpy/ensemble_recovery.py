@@ -309,6 +309,13 @@ def completed(root, key, store, retention, space=None, expected=None):
 
 
 def cleanup_ensemble(result, *, scratch):
+    """Release completed work for one verified compact result.
+
+    Supply the original scratch root. Return True after reconciling the matching
+    completion receipt or False if none exists. The published result remains in its
+    store. Changed checkpoints, foreign files or inconsistent publications stop
+    cleanup. This function cannot discard an unfinished run.
+    """
     if not isinstance(result, storage.EnsembleResult):
         raise ValueError("Supply a verified ensemble result")
     storage.verify(result)
@@ -365,6 +372,7 @@ def workspace(scratch, store, state, space, resume, retention, initialize):
         final = root / f".complete-{state.work}-{result.id[9:]}-{space.committed}"
         if final.exists() or final.is_symlink():
             raise FileExistsError("Completion receipt already exists")
+        # Bind the verified publication and checkpoint before releasing temporary data.
         work.rename(final)
         storage._sync(root)
         _finish(

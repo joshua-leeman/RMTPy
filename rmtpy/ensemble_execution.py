@@ -195,6 +195,20 @@ def _supervise(payload, threads, deadline, memory):
 
 
 def execute_ensemble(schedule, *, resume=False, max_attempts=None):
+    """Execute the selected local schedule under supervision.
+
+    Recheck identity and available resources. For a continuation use resume=True
+    and the original schedule. max_attempts can tighten the planned bound. Give
+    enough attempts to finish every missing index.
+
+    Return a verified EnsembleResult. Capture execution now for elapsed time,
+    workers, memory and shortfalls. A later load restores the scientific record
+    only.
+
+    An altered or infeasible schedule, inadequate capacity, worker failure or
+    timeout can interrupt execution. Preserve evidence and check for a completed
+    publication before retrying.
+    """
     start = monotonic()
     schedule.verify()
     if type(resume) is not bool:

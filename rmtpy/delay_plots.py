@@ -184,7 +184,10 @@ def _energy(result, m, scale, uncertainty, axes, xlim, ylim):
     order = np.argsort(result.times, kind="stable")
     x = result.times[order]
     y = result.values["mean"][m, order] / scale
-    label = f"{result.method} · m = {result.details['multipliers'][m]:g}"
+    name = result.method
+    if name == "adjusted":
+        name = f"Transmission-adjusted time delay\n({result.details['model']})"
+    label = f"{name} · m = {result.details['multipliers'][m]:g}"
     label += _adjusted_errors(result, uncertainty)
     (line,) = ax.plot(x, y, "o-", label=label)
     if uncertainty:
@@ -270,7 +273,7 @@ def plot(
     symbol = "t" if result.coordinate == "raw" else r"\tau"
     title = result.method.replace("_", " ").capitalize()
     if result.method == "adjusted":
-        title += f" ({result.details['model']})"
+        title = f"Transmission-adjusted time delay\n({result.details['model']})"
     title += f" · {result.coordinate} · m = {result.details['multipliers'][m]:g} · $E = {result.times[e]}$"
     title += _adjusted_errors(result, uncertainty)
     color = "#947BC4" if result.method == "adjusted" else "#E2A338"

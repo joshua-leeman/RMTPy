@@ -397,6 +397,13 @@ def _collect(plan: Plan, assignments, receipts) -> StagedSample:
 
 
 def sample(plan: Plan, *, indices, workers: int, store=None) -> StagedSample:
+    """Stage observations and failure records for the requested draw indices.
+
+    Pass a validated plan, distinct positive indices and a positive worker count.
+    store participates in the capacity check. Return a StagedSample with
+    allocations and receipts. Use save for durable rows. Invalid indices or
+    insufficient resources stop sampling.
+    """
     validate_plan(plan)
     workers = unsigned(workers, bits=32, name="workers")
     if not isinstance(indices, Sized):

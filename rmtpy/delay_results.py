@@ -100,6 +100,18 @@ def _limit_fields(values):
 
 
 def _limit(run, *, strength, slot, steps):
+    """Build a separate two-sided comparison for a singular direct delay slot.
+
+    Use a fixed one-channel row run, zero-based opening and energy positions and
+    at least three decreasing positive steps in E for distinct probes on both
+    sides. The certificate requires a diagonal Hamiltonian with one visible level
+    and a dark level at the requested energy. Unsupported or unverified limits
+    raise ValueError. Arithmetic can raise FloatingPointError.
+
+    Return a delay_limit result for separate attachment. Preserve the failed
+    direct point, reason and attempted support. The limit contributes no
+    observation to the direct series.
+    """
     plan = run.plan
     energy = _failed_point(run, strength, slot)
     B = plan.contacts.matrix.astype(complex) * plan.multipliers[strength]

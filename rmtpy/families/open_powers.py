@@ -134,6 +134,17 @@ class View:
 
 
 def _view(solutions, levels, details, times, window, precision):
+    """Prepare the pole and center traces of one opening for common arguments.
+
+    Keep every algebraic contribution. For z = E − iΓ/2 the raw pole contributes
+    exp(−iEu) exp(−Γu/2) and its center contributes exp(−iEu). Full width Γ has
+    energy units. For t ≥ 0 use u = t for a complete trace and u = t/g for a
+    window with one resolved multiplicity g.
+
+    Return a View and update details with mapping, support and damping status.
+    Mixed multiplicity can veto a window. A nonlinear coordinate without a usable
+    width map can withhold damping even when center data remain usable.
+    """
     groups = [s.multiplicity if s.valid else None for s in solutions]
     surviving = set(groups) - {None}
     g = surviving.pop() if len(surviving) == 1 else 0
@@ -152,6 +163,7 @@ def _view(solutions, levels, details, times, window, precision):
                 details["damping"] = "unrepresentable_width"
                 widths[i] = np.zeros_like(x)
     details.setdefault("damping", "ok")
+    # Only a window needs a common resolved multiplicity across draws at this opening.
     divisor = 1 if window is None else g
     details.update(
         multiplicity=g or None,

@@ -103,6 +103,12 @@ def _se(moment):
 
 
 def _histogram(batch, boundaries):
+    """Count widths on supplied boundaries in the current physical scale.
+
+    Return counts in left-closed, right-open bins and counts of zeros, underflow
+    and overflow. The final right edge belongs to overflow. Zero is a separate
+    diagnostic and may also lie in a bin.
+    """
     cumulative = np.searchsorted(np.sort(batch), boundaries, side="left")
     return np.diff(cumulative), [
         int((batch == 0).sum()),
@@ -118,6 +124,7 @@ def _refit(samples, edges):
             samples[:, 0], edges, "mean"
         )
         return details, values["counts"], scales, deleted
+    # Pool levels for the scale and omit whole Hamiltonians for the error.
     pooled = samples.ravel()
     divisor = stats._average(pooled, len(pooled)) if n else None
     reason = (

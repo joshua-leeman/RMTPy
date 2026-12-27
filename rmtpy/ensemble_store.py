@@ -199,6 +199,14 @@ def write(path, payload, space, *, replace):
 
 @dataclass(frozen=True)
 class EnsembleResult:
+    """Represent an ensemble summary bound to a store and content ID.
+
+    Read the plan, method, support and provenance from metadata and the selected
+    estimates from values. Keep both mappings unchanged. The execution report and
+    publication events describe this invocation and are omitted on reload. The
+    compact record cannot reconstruct individual observations.
+    """
+
     id: str
     store: Path
     metadata: dict

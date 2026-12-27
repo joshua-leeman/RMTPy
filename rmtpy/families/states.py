@@ -29,6 +29,13 @@ def _population_tiles(levels, vectors, *, owner, **settings):
 def populations(
     levels, vectors, *, initial_index, times, tile=128, evolution="native", owner=None
 ):
+    """Return basis populations for the evolution of one pure basis state.
+
+    Use the complete raw eigensystem and a zero-based initial_index. For each
+    physical time t, the corresponding column contains |⟨i|exp(−iHt)|initial⟩|² in
+    basis order. The result has shape (D, number of times). Keep both members of a
+    pair on the same physical clock. tile limits the time block.
+    """
     dimension, count = len(levels), len(times)
     result = np.empty((dimension, count))
     completed = np.zeros(count, dtype=bool)

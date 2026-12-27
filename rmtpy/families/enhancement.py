@@ -105,6 +105,17 @@ def _summary(aa, bb, ab, *, groups):
 
 
 def summarize(data, totals):
+    """Reduce full and group-omitted moments for one ordered channel direction.
+
+    Use √(V_aa V_bb)/V_ab with centered complex variances. The plug-in uses the
+    full sample. F uses group-size-weighted pseudovalues. Bias is plug-in minus F.
+    A missing or nonpositive denominator can prevent the ratio or its deletion
+    analysis.
+
+    Update and return data with the estimates and denominator diagnostics,
+    together with the ratio summary for paired calculations. Use the retained
+    counts per group. F needs at least three occupied groups and usable omissions.
+    """
     sizes = data["sizes"]
     groups = len(sizes)
     terms = [_ratio_terms(*row) for row in totals]

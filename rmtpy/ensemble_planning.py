@@ -349,6 +349,23 @@ def plan_ensemble(
     retention="automatic",
     **selection,
 ):
+    """Evaluate feasible compact calculations without sampling.
+
+    Specify a count, a precision request or resource bounds. Supply existing
+    separate store and scratch directories and pass the scientific selection as
+    for ensemble. measurements here contains matching timing evidence. budget can
+    restrict cores, max_memory, max_bytes, max_inodes, max_attempts, seconds and
+    core_seconds.
+
+    Return an EnsembleSchedule. Check selected, count, shortfall, forecast and
+    candidate reasons before execution. If the planner selects no configuration,
+    the schedule reports count zero. Explicit limits cannot enlarge detected
+    capacity.
+
+    Invalid settings raise before execution. Timing comparisons depend on the
+    workload and regime. A cost forecast describes allocated work under the stated
+    model.
+    """
     if scratch is None:
         raise ValueError("Specify explicit scratch for the planned run")
     store, scratch = directory(store), directory(scratch)

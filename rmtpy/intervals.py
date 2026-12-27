@@ -271,6 +271,14 @@ def validate_intervals(
     scope="pointwise",
     conditional=None,
 ):
+    """Compare prespecified independent trial intervals with a target in matching units.
+
+    count is the planned number of trials. Separate the nominal interval level from
+    confidence in the coverage bound. Pointwise scoring counts unavailable
+    intervals against coverage by default. Return criteria, results, retry
+    accounting and a trial digest. Inconsistent attempts or target dimensions are
+    invalid.
+    """
     criteria = policy(level, shortfall, confidence, scope, conditional)
     values = target.get("value") if type(target) is dict else None
     n = size(len(values)) if type(values) in (tuple, list) else 1
@@ -316,6 +324,14 @@ def test_performance(
     wrong_sign=0.01,
     confidence=0.95,
 ):
+    """Score an interval rule under a null and a signed displacement.
+
+    Provide independent trial records and planned counts for each population. An
+    interval must strictly exclude the null to decide a direction. Return counts
+    and separate bounds for false positives, correct direction at the effect and
+    confidently wrong direction. Inconclusive and unavailable attempts remain in
+    the denominator. Reject zero or unresolved effects.
+    """
     null = number(null)
     effect = number(effect)
     units = label(units)

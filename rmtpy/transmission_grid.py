@@ -107,6 +107,17 @@ def _score(kind, x, n, q, correction, imag):
 
 
 def _estimate(table, kind, correction, imag, paired, conditional):
+    """Return the selected block estimate and deletion variance.
+
+    For diagonal transmission the plug-in is 1−|mean S_aa|². With correction=1 use
+    products from distinct Hamiltonians, equivalently adding the complex sample
+    variance divided by n. Keep out-of-range estimates visible.
+
+    A paired table uses the first block minus the second on common support. With
+    conditional=True subtract the same reference in the point but omit its
+    deletion variation. Insufficient rows give missing components. A corrected
+    point needs two rows and its deletion variance needs three.
+    """
     n, q = table.count, table.scale
     if n <= correction:
         return None, None
@@ -116,6 +127,7 @@ def _estimate(table, kind, correction, imag, paired, conditional):
     if paired:
         other, second = _score(kind, x[width:], n, q, correction, imag)
         numerator -= other
+        # Subtract a conditional reference only in the point estimate.
         weights += (0,) * width if conditional else tuple(-w for w in second)
     elif kind != "cov":
         background = width // 2 if kind == "sum_T" else 1

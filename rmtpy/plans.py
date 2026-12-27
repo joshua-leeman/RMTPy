@@ -238,6 +238,12 @@ def ensemble_for(generation: Generation):
 
 
 def capacity(plan: Plan, *, workers: int, count: int) -> dict[str, int]:
+    """Estimate byte requirements for a row sample at the given count and worker count.
+
+    Return a mapping for workers, receipts, staging, inference and storage. These
+    component estimates include temporary costs. Reservation and measured peaks are
+    separate. Use plan_ensemble to budget compact work.
+    """
     d, t = plan.dimension, len(plan.times)
     active = min(count, workers)
     matrix = 16 * d * d
@@ -533,6 +539,24 @@ def plan(
     max_memory: int | None = None,
     _prepared_id: str | None = None,
 ) -> Plan:
+    """Bind an observable family and its measurement settings to an indexed sequence.
+
+    Supply an ensemble instance, generation record or supported parameter mapping,
+    an experiment from EXPERIMENTS and its measurements. Give fields in the
+    required order and coordinate='raw'. Raw levels and probe energies share the
+    energy unit E. Contact columns have units √E and multipliers scale amplitudes.
+    State times use 1/E with ℏ=1.
+
+    Return a validated Plan or family subtype. No Hamiltonians are drawn. A fixed
+    matrix is restricted to delays with Sequence(0). Leave _prepared_id to
+    preparation replay.
+
+    Width-based gaps require verified placement before sampling. A failed grouped
+    solve may switch to a verified full solve of the same equations. The probe
+    record preserves the switch. Incompatible sequences or fields are rejected.
+    max_memory bounds the preliminary capacity check. Size the full calculation
+    separately.
+    """
     if experiment not in EXPERIMENTS:
         raise ValueError(f"Unknown experiment {experiment!r}")
     if not isinstance(sequence, Sequence):

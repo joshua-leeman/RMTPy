@@ -120,6 +120,14 @@ def _records(trials, design, request, sig, commitments):
 
 
 def calibrate(prototype, *, precision: dict, trials, target, design):
+    """Score a fixed-count procedure on independent validation trials.
+
+    Supply a compact prototype, precision specification, trial records, target and
+    prespecified design. The caller must ensure independence from tuning and
+    application data. Return evidence binding the procedure, criteria, trial
+    digest, retries and scores. Reject mismatched designs or a procedure already
+    carrying evidence.
+    """
     from .precision import prepare, signature
 
     m = _verified(prototype)

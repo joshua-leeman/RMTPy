@@ -6,6 +6,13 @@ from ..records import Observation, WidthPlan
 
 
 def intensities(vectors, plan):
+    """Project closed eigenvectors onto the selected physical contact columns.
+
+    For eigenvector u and column W_a return |m u†W_a|² in E. Axes follow
+    multiplier, selected state and selected channel order. For a total, sum
+    intensities across all channels after this step. Nonfinite selected widths or
+    requested totals raise FloatingPointError.
+    """
     start = plan.states[0]
     stop = start + len(plan.states)
     states = (

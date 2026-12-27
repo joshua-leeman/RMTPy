@@ -27,6 +27,7 @@ def _resolve_redistribution(rows, values, initial, partner, strata):
         return
     point, error = values[name], values[name + "_se"]
     n, dimension, _ = rows.shape
+    # Partner leakage counts as escaped mass even with a zero residual.
     divisor = dimension - 1 - int(partner is not None)
     if dimension == 2:
         return
@@ -438,6 +439,23 @@ def joint_statistics(
     survival_slope=None,
     epsilon=float_info.epsilon,
 ):
+    """Estimate populations, state contrasts and supported whole-draw errors.
+
+    rows has axes Hamiltonian, basis, physical time. initial and partner label
+    basis slots. state_ids and reference_ids determine shared and disjoint
+    cohorts. Refit measured calibration in each applicable deletion and hold fixed
+    calibration constant.
+
+    For nonseed i subtract all escaped mass divided by D−1 from p_i. With a
+    partner and D > 2 the allowed variant uses D−2, zeros the seed and partner
+    slots and retains partner leakage in the escaped mass. The allowed residuals
+    sum to minus that leakage.
+
+    Return a mapping of values and diagnostics. Preserve small displacements
+    before rounding the displayed means. A trace veto, unresolved KL mass at a
+    predicted zero or a vanishing baseline can invalidate different outputs. A
+    singleton stratum can prevent a deletion error.
+    """
     trace = _trace_unresolved(rows, epsilon)
     p = rows.mean(axis=0)
     calibration = powers.mean(axis=0) if powers is not None else fixed
